@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Novosapiens/naqsha/main/schema/settings.schema.json",
+  "title": "Naqsha: a ready step's settings",
+  "description": "What the steps after a workflow's ready step need. The ready step is a Woodpecker plugin step (image: naqsha) and these are its settings. An extension (the extension setting) adds kinds of its own: its schema's properties join these, at the top and under hints.",
+  "type": "object",
+  "$ref": "#/$defs/needs",
+  "unevaluatedProperties": false,
+  "properties": {
+    "extension": {
+      "description": "A command, run from the checkout's root, that checks and explains the kinds this schema doesn't know. It is run with schema, check or explain after its own words.",
+      "type": "string",
+      "minLength": 1
+    },
+    "placeholder": {
+      "description": "A value a secret holds while it isn't really set, such as the one a tool writes into Woodpecker's secret store in its place. A secret holding it is missing.",
+      "type": "string",
+      "minLength": 1
+    },
+    "secrets": {
+      "description": "Each secret the steps after ready are handed, under the variable name they get it as. Use from_secret, as in the steps' environment.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Z_][A-Z0-9_]*$" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from_secret"],
+            "properties": { "from_secret": { "type": "string", "minLength": 1 } }
+          }
+        ]
+      }
+    },
+    "hints": {
+      "description": "Needs the steps do without: a missing one is only noted.",
+      "type": "object",
+      "$ref": "#/$defs/needs",
+      "unevaluatedProperties": false
+    }
+  },
+  "$defs": {
+    "needs": {
+      "description": "The kinds of need, at the top of the settings and under hints. An extension's schema adds its properties here.",
+      "properties": {
+        "services": {
+          "description": "Services the steps call. A URL (http or https) is checked to answer; a name is the extension's to check.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^([a-z][a-z0-9-]*|https?://\\S+)$" }
+        },
+        "images": {
+          "description": "Images the steps start. A reference with a registry, a tag or a digest is checked to be pullable; a bare name is the extension's to check.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "configs": {
+          "description": "Each tool's own config file, which holds its project-wide options, by the tool's name: a path from the checkout's root, or a list of them.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "additionalProperties": {
+            "oneOf": [
+              { "$ref": "#/$defs/path" },
+              { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/path" } }
+            ]
+          }
+        },
+        "options": {
+          "description": "The options a step passes a tool for its run alone, by the tool's name: said on the map, beside the tool's config file.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "files": {
+          "description": "Other files the steps read: paths from the checkout's root.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/path" }
+        },
+        "history": {
+          "description": "full: the clone has the repo's whole history.",
+          "enum": ["full"]
+        },
+        "machine": {
+          "description": "What the machine the steps run on must be: darwin or linux, and awake, a way to keep it awake (caffeinate or systemd-inhibit).",
+          "type": "array",
+          "items": { "enum": ["darwin", "linux", "awake"] }
+        },
+        "uses": {
+          "description": "How much of each place with a limit the steps take: a number, or <least>-<most>. Said on the map; a tool that counts the places reads it.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "integer", "minimum": 1 },
+              { "type": "string", "pattern": "^[1-9][0-9]*(-[1-9][0-9]*)?$" }
+            ]
+          }
+        },
+        "leaves": {
+          "description": "What the steps leave behind. Said on the map.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+        },
+        "alone": {
+          "description": "Things only one step may use at a time. Said on the map.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+        }
+      }
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^[^/\\s][^\\s]*$"
+    }
+  }
+}

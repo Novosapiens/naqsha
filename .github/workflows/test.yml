@@ -1,0 +1,23 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash
+      - name: Install jsonschema
+        run: npm install --global @sourcemeta/jsonschema
+      - name: Set up bats
+        id: bats
+        uses: bats-core/bats-action@3.0.1
+      - name: Tests
+        env:
+          BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+        run: bats tests

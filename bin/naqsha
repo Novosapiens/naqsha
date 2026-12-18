@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# naqsha: Naqsha, a CI map for Woodpecker. A workflow's first step, ready, is a Woodpecker
+# plugin step whose settings say what the steps after it need; this program is that plugin, and the
+# command that prints and checks the map. Its one statement of the format is
+# schema/settings.schema.json; README.md is its reference.
+#
+#   naqsha            as a plugin (no arguments): reads its settings from the PLUGIN_* variables
+#                     Woodpecker gives it, checks each need in the checkout (CI_WORKSPACE, else this
+#                     folder), and exits 1 when one is missing, naming each, so Woodpecker starts no
+#                     step after it
+#   naqsha explain [<dir>] [--base <url>]
+#                     every workflow in <dir> (default .woodpecker), its steps and their needs, each
+#                     config file as a link to it (under <url>, else the origin remote's GitHub page,
+#                     else a path)
+#   naqsha lint [<dir>]
+#                     checks every workflow in <dir> starts with a ready step and that its settings
+#                     are what the schema allows; exits 1 when one isn't
+#   naqsha schema [<extension>]
+#                     the schema, with the extension's kinds added
+#
+# The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
+# placeholder setting's value), services given as a URL (they answer) and images given with a
+# registry, tag or digest (they can be pulled, with crane, skopeo or docker). options, uses, leaves
+# and alone are said on the map. Every other kind, and a service or image given by a bare name, is
+# the extension's: the command the extension setting names, run from the checkout's root as
+#   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
+#   <extension> check     reads {needs, hints} as JSON on stdin, prints a line per need, exits 1
+#                         when one is missing and 2 for one it can't read; each secret is in its
+#                         environment, under its name
+#   <extension> explain   reads the same, prints a line per need, for the map
+# Exits 2 for settings it can't read, or a tool it can't run (yq to read the files, jsonschema to
+# check them against the schema). It uses bash, jq, git and curl.
+# shellcheck disable=SC2016,SC2310,SC2311 # $ in single quotes is jq's; no set -e here: each function's status is read where it is called
+set -uo pipefail
+
+NQ_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+NQ_SCHEMA="${NQ_HOME}/schema/settings.schema.json"
+# Seconds a service or a registry gets to answer.
+NQ_ANSWER_SECONDS=${NAQSHA_ANSWER_SECONDS:-15}
+
+# What is missing, one "<need>: <why>" each, and whether the need being checked is a hint.
+NQ_MISSING=()
+NQ_HINT=false
+
+nq_usage() {
+  sed -n '7,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+nq_fail() {
+  echo "naqsha: $*" >&2
+  exit 2
+}
+
+nq_ok() { echo "ready: ${1}: ${2:-ok}"; }
+
+# nq_missing <need> <why> <fix>: the need isn't there; a hint's is only noted.
+nq_missing() {
+  if ${NQ_HINT}; then
+    echo "ready: note: ${1}: ${2}; the steps run without it"
+    return 0
+  fi
+  echo "ready: MISSING ${1}: ${2}. To fix it: ${3}"
+  NQ_MISSING+=("${1}")
+}
+
+# nq_ext_run <root> <extension> <word>: runs the extension's command with <word> after it, from
+# <root>, stdin passed on.
+nq_ext_run() {
+  local root=$1 words=()
+  read -ra words <<<"$2"
+  [[ ${#words[@]} -gt 0 ]] || return 2
+  (cd "${root}" && "${words[@]}" "$3")
+}
+
+# nq_schema <root> <extension>: the schema, with the properties the extension's schema names
+# added to the kinds of need. Exits 2 when the extension's schema can't be had.
+nq_schema() {
+  local root=$1 ext=$2 more
+  if [[ -z ${ext} ]]; then
+    cat "${NQ_SCHEMA}"
+    return 0
+  fi
+  more=$(nq_ext_run "${root}" "${ext}" schema </dev/null) || nq_fail "the extension (${ext}) gave no schema"
+  jq --argjson more "${more:-null}" '.["$defs"].needs.properties += ($more.properties // {})' "${NQ_SCHEMA}" 2>/dev/null \
+    || nq_fail "the extension's schema (${ext} schema) isn't a JSON object with properties"
+}
+
+# NQ_JQ: the jq definitions the commands share:
+#   nq_steps      a workflow's steps, as a list, whether written as a list or a map
+#   nq_is_ready   whether a step is the ready step: named ready, its image this plugin
+#   nq_props      the schema's top properties and its kinds of need, as one object
+#   nq_parts      a ready step's settings as [{hint, needs}]: the top and its hints
+NQ_JQ='
+  def nq_steps: (.steps // []) | if type == "object" then to_entries | map(.value + {name: .key}) else . end;
+  def nq_image_name: tostring | split("/") | last | split("@")[0] | split(":")[0];
+  def nq_is_ready: .name == "ready" and ((.image // "") | nq_image_name) == "naqsha";
+  def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
+  def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
+  def nq_bare: test("^[a-z][a-z0-9-]*$");
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .hints)
+    | if .services then .services |= map(select(nq_bare)) else . end
+    | if .images then .images |= map(select(nq_bare)) else . end
+    | with_entries(select(.value != [] and .value != {} and .value != null));
+  def nq_ext: {needs: nq_theirs, hints: (.hints // {} | nq_theirs)};'
+
+# nq_from_env <schema>: the settings Woodpecker handed the plugin, as one JSON object, read back
+# from its PLUGIN_<NAME> variables by the schema: a list Woodpecker joined with commas is split, a
+# map is its JSON, a number a number. A variable no property of the schema names is printed on
+# stderr, and it returns 2.
+nq_from_env() {
+  jq -nc --slurpfile s "$1" "${NQ_JQ}"'
+    ($s[0] | nq_props) as $p
+    | [$p | to_entries[] | {env: ("PLUGIN_" + (.key | gsub("[.-]"; "_") | ascii_upcase)), key: .key,
+        type: (.value.type // (if .value.enum then "string" else "object" end))}] as $known
+    | [$ENV | to_entries[] | select(.key | startswith("PLUGIN_"))] as $vars
+    | [$vars[] | .key as $k | select([$known[] | select(.env == $k)] == [])  | .key] as $unknown
+    | if $unknown != [] then {unknown: $unknown}
+      else {settings: ([$vars[] | .key as $k | .value as $v | ($known[] | select(.env == $k)) as $d
+        | {key: $d.key, value: (
+            if $d.type == "array" then
+              (if ($v | startswith("[")) then ($v | fromjson)
+               elif $v == "" then []
+               else $v | split(",") end)
+            elif $d.type == "object" then ($v | fromjson)
+            elif $d.type == "integer" or $d.type == "number" then ($v | tonumber)
+            else $v end)}] | from_entries)} end'
+}
+
+# nq_secrets_check <settings>: each secret is set, and isn't the placeholder.
+nq_secrets_check() {
+  local name value placeholder
+  placeholder=$(jq -r '.placeholder // ""' <<<"$1")
+  while IFS= read -r name; do
+    [[ -n ${name} ]] || continue
+    value=$(jq -r --arg n "${name}" '.secrets[$n] // ""' <<<"$1")
+    if [[ -z ${value} ]]; then
+      nq_missing "secret ${name}" "it is empty" "Set ${name}'s secret in Woodpecker."
+    elif [[ -n ${placeholder} && ${value} == "${placeholder}" ]]; then
+      nq_missing "secret ${name}" "it holds only the placeholder (${placeholder}), not a real value" "Set ${name}'s secret in Woodpecker."
+    else
+      nq_ok "secret ${name}" "set"
+    fi
+  done < <(jq -r '.secrets // {} | keys[]' <<<"$1" || true)
+}
+
+# nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
+# NQ_HTTP.
+NQ_HTTP=000
+nq_answers() {
+  NQ_HTTP=$(curl -sS -L -m "${NQ_ANSWER_SECONDS}" -o /dev/null -w '%{http_code}' "$1" 2>/dev/null) || NQ_HTTP=${NQ_HTTP:-000}
+  [[ ${NQ_HTTP} != 000 && ${NQ_HTTP} != 5?? ]]
+}
+
+# nq_image <ref>: the image can be pulled: its registry gives its manifest, asked with the first
+# of crane, skopeo and docker on PATH. With none of them, a note.
+nq_image() {
+  local ref=$1 need="image $1" rc=0
+  if command -v crane >/dev/null 2>&1; then
+    crane manifest "${ref}" >/dev/null 2>&1 || rc=$?
+  elif command -v skopeo >/dev/null 2>&1; then
+    skopeo inspect --raw "docker://${ref}" >/dev/null 2>&1 || rc=$?
+  elif command -v docker >/dev/null 2>&1; then
+    docker manifest inspect "${ref}" >/dev/null 2>&1 || rc=$?
+  else
+    echo "ready: note: ${need}: not checked: no crane, skopeo or docker here to ask its registry"
+    return 0
+  fi
+  if [[ ${rc} -eq 0 ]]; then nq_ok "${need}" "its registry has it"
+  else nq_missing "${need}" "its registry doesn't give it" "Check the image's name, tag or digest, and that its registry answers."; fi
+}
+
+# nq_machine <darwin|linux|awake>: this machine's system, or a way to keep it awake.
+nq_machine() {
+  local os
+  if [[ $1 == awake ]]; then
+    if command -v caffeinate >/dev/null 2>&1 || command -v systemd-inhibit >/dev/null 2>&1; then
+      nq_ok "machine awake" "it can be kept awake"
+    else
+      nq_missing "machine awake" "no caffeinate or systemd-inhibit here, so the machine may sleep while the steps run" "Run the workflow's agent on a machine with caffeinate (macOS) or systemd-inhibit (systemd)."
+    fi
+    return 0
+  fi
+  os=$(uname -s) || os=unknown
+  if [[ ${os,,} == "$1" ]]; then nq_ok "machine $1" "it is ${os}"
+  else nq_missing "machine $1" "this machine is ${os}" "Run the workflow on an agent whose machine is ${1} (its labels)."; fi
+}
+
+# nq_part_check <root> <needs>: the kinds this program checks, in one part of the settings.
+nq_part_check() {
+  local root=$1 needs=$2 tool path shallow item history
+  while IFS=$'\t' read -r tool path; do
+    [[ -n ${tool} ]] || continue
+    if [[ -f "${root}/${path}" ]]; then nq_ok "config ${tool}" "${path} is in the checkout"
+    else nq_missing "config ${tool}" "the checkout has no ${path}, the file ${tool} reads its options from" "Add ${path} with ${tool}'s options, or take it off the ready step's configs."; fi
+  done < <(jq -r '.configs // {} | to_entries[] | .key as $t | (.value | if type == "array" then .[] else . end) | "\($t)\t\(.)"' <<<"${needs}" || true)
+  while IFS= read -r path; do
+    [[ -n ${path} ]] || continue
+    if [[ -e "${root}/${path}" ]]; then nq_ok "file ${path}" "in the checkout"
+    else nq_missing "file ${path}" "the checkout has no ${path}" "Add ${path}, or take it off the ready step's files."; fi
+  done < <(jq -r '.files // [] | .[]' <<<"${needs}" || true)
+  history=$(jq -r '.history // ""' <<<"${needs}")
+  if [[ ${history} == full ]]; then
+    shallow=$(git -C "${root}" rev-parse --is-shallow-repository 2>/dev/null) || shallow=unknown
+    if [[ ${shallow} == false ]]; then nq_ok "history full" "the clone has it"
+    else nq_missing "history full" "the clone is cut short" "Clone the whole history: no depth on the workflow's clone step (partial: false)."; fi
+  fi
+  while IFS= read -r item; do
+    [[ -z ${item} ]] || nq_machine "${item}"
+  done < <(jq -r '.machine // [] | .[]' <<<"${needs}" || true)
+  while IFS= read -r item; do
+    [[ -n ${item} ]] || continue
+    # shellcheck disable=SC2310 # its status is the test
+    if nq_answers "${item}"; then nq_ok "service ${item}" "it answers"
+    else nq_missing "service ${item}" "it doesn't answer (HTTP ${NQ_HTTP})" "Start the service, or check this machine's network, then run the pipeline again."; fi
+  done < <(jq -r "${NQ_JQ}"' .services // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
+  while IFS= read -r item; do
+    [[ -z ${item} ]] || nq_image "${item}"
+  done < <(jq -r "${NQ_JQ}"' .images // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
+}
+
+# nq_ext_check <root> <settings>: the extension's kinds (nq_ext: every kind this program doesn't
+# check, and the services and images given by a bare name), checked by the extension, with each
+# secret in its environment. Returns 0, 1 when it finds one missing, 2 when it can't run.
+nq_ext_check() {
+  local root=$1 settings=$2 ext theirs kinds name value rc=0
+  ext=$(jq -r '.extension // ""' <<<"${settings}")
+  theirs=$(jq -c "${NQ_JQ}"' nq_ext' <<<"${settings}") || return 2
+  if [[ -z ${ext} ]]; then
+    # uses, leaves and alone are said on the map, and need no extension.
+    kinds=$(jq -r '[.needs, .hints | del(.uses, .leaves, .alone) | keys[]] | unique | join(", ")' <<<"${theirs}")
+    if [[ -n ${kinds} ]]; then
+      echo "naqsha: the settings name kinds only an extension checks (${kinds}), and no extension is set" >&2
+      return 2
+    fi
+    return 0
+  fi
+  kinds=$(jq -r '[.needs, .hints | keys[]] | join(", ")' <<<"${theirs}")
+  [[ -n ${kinds} ]] || return 0
+  (
+    while IFS= read -r name; do
+      [[ ${name} =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+      value=$(jq -j --arg n "${name}" '.secrets[$n] // ""' <<<"${settings}"; printf x)
+      export "${name}=${value%x}"
+    done < <(jq -r '.secrets // {} | keys[]' <<<"${settings}" || true)
+    nq_ext_run "${root}" "${ext}" check <<<"${theirs}"
+  ) || rc=$?
+  case ${rc} in
+    0) return 0 ;;
+    1) NQ_MISSING+=("the extension's needs (above)"); return 0 ;;
+    *) echo "naqsha: the extension (${ext}) couldn't check its needs (exit status ${rc})" >&2; return 2 ;;
+  esac
+}
+
+# nq_check <root> <settings> <workflow>: every need of the settings. Returns 1 when one is
+# missing, 2 when the settings can't be read.
+nq_check() {
+  local root=$1 settings=$2 workflow=$3 part needs count names rc=0
+  NQ_MISSING=() NQ_HINT=false
+  nq_secrets_check "${settings}"
+  while IFS= read -r part; do
+    [[ -n ${part} ]] || continue
+    NQ_HINT=$(jq -r .hint <<<"${part}")
+    needs=$(jq -c .needs <<<"${part}")
+    nq_part_check "${root}" "${needs}"
+  done < <(jq -c "${NQ_JQ}"' nq_parts[]' <<<"${settings}" || true)
+  NQ_HINT=false
+  nq_ext_check "${root}" "${settings}" || rc=$?
+  [[ ${rc} -eq 0 ]] || return "${rc}"
+  count=${#NQ_MISSING[@]}
+  if [[ ${count} -eq 0 ]]; then
+    echo "ready: ${workflow} has all it needs"
+    return 0
+  fi
+  local IFS=';'
+  names=${NQ_MISSING[*]}
+  echo "ready: ${workflow} doesn't run: ${count} of its needs missing: ${names//;/; }"
+  return 1
+}
+
+# nq_plugin: the ready step, as Woodpecker runs it.
+nq_plugin() {
+  local root=${CI_WORKSPACE:-${PWD}} ext schema read settings unknown
+  ext=${PLUGIN_EXTENSION:-}
+  schema=$(mktemp) || nq_fail "couldn't make a temporary file"
+  nq_schema "${root}" "${ext}" >"${schema}" || { rm -f "${schema}"; exit 2; }
+  read=$(nq_from_env "${schema}")
+  rm -f "${schema}"
+  [[ -n ${read} ]] || nq_fail "couldn't read the step's settings"
+  unknown=$(jq -r '.unknown // [] | map(ltrimstr("PLUGIN_") | ascii_downcase) | join(", ")' <<<"${read}")
+  [[ -z ${unknown} ]] || nq_fail "settings the schema doesn't know: ${unknown}"
+  settings=$(jq -c .settings <<<"${read}")
+  nq_check "${root}" "${settings}" "${CI_WORKFLOW_NAME:-this workflow}"
+}
+
+# nq_yq: fails, saying why, when there's no yq to read the workflow files with.
+nq_yq() {
+  command -v yq >/dev/null 2>&1 || nq_fail "yq is needed to read the workflow files (https://github.com/mikefarah/yq)"
+}
+
+# nq_read <dir>: every workflow file in <dir> as one JSON array of {file, doc}, each YAML alias
+# written out.
+nq_read() {
+  local dir=$1 f doc obj docs=()
+  [[ -d ${dir} ]] || nq_fail "no folder ${dir}"
+  nq_yq
+  for f in "${dir}"/*.yml "${dir}"/*.yaml; do
+    [[ -f ${f} ]] || continue
+    doc=$(yq -o=json -I=0 'explode(.)' "${f}" 2>/dev/null) || nq_fail "${f##*/} isn't YAML yq can read"
+    obj=$(jq -cn --arg file "${f##*/}" --argjson doc "${doc:-null}" '{file: $file, doc: $doc}') || nq_fail "${f##*/} isn't YAML yq can read"
+    docs+=("${obj}")
+  done
+  if [[ ${#docs[@]} -eq 0 ]]; then echo '[]'; return 0; fi
+  printf '%s\n' "${docs[@]}" | jq -sc .
+}
+
+# nq_lint <dir>: each workflow with a clone starts with the ready step, followed by another step,
+# and the ready step's settings are what the schema (and its extension's) allows.
+nq_lint() {
+  local dir=${1:-.woodpecker} root flows problems=() line file settings ext schema instance said n=0
+  dir=${dir%/}
+  root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
+  flows=$(nq_read "${dir}") || exit 2
+  command -v jsonschema >/dev/null 2>&1 \
+    || nq_fail "jsonschema is needed to check the settings against the schema (https://github.com/sourcemeta/jsonschema)"
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | if ($d.skip_clone // false) == true or $s == [] then empty
+      elif ($s[0] | nq_is_ready | not) then "\($f): has no ready step first: start its steps with one named ready, image naqsha, whose settings say what the steps after it need"
+      elif ($s | length) < 2 then "\($f): its ready step has no step after it to check the needs of"
+      elif ($s[0] | has("commands") or has("entrypoint") or has("environment")) then "\($f): its ready step has commands, an entrypoint or an environment: a plugin step has only settings (secrets go under settings.secrets)"
+      else empty end' <<<"${flows}" || true)
+  schema=$(mktemp) || nq_fail "couldn't make a temporary file"
+  instance=$(mktemp) || nq_fail "couldn't make a temporary file"
+  while IFS=$'\t' read -r file settings; do
+    [[ -n ${file} ]] || continue
+    n=$((n + 1))
+    ext=$(jq -r '.extension // ""' <<<"${settings}")
+    if ! nq_schema "${root}" "${ext}" >"${schema}"; then
+      problems+=("${file}: the extension's schema can't be had (${ext} schema)")
+      continue
+    fi
+    printf '%s\n' "${settings}" >"${instance}"
+    if ! said=$(jsonschema validate "${schema}" "${instance}" 2>&1); then
+      problems+=("${file}: the ready step's settings aren't what the schema allows: ${said//$'\n'/ }")
+    fi
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | "\($f)\t\($s[0].settings // {} | tojson)"' <<<"${flows}" || true)
+  rm -f "${schema}" "${instance}"
+  if [[ ${#problems[@]} -gt 0 ]]; then
+    printf '%s\n' "${problems[@]}"
+    return 1
+  fi
+  echo "naqsha lint: ${n} ready steps, all as the schema says"
+}
+
+# nq_base <root>: where the links of explain point: the origin remote's GitHub page of the
+# checked-out files, else nothing (each link is then a path from the repo's root).
+nq_base() {
+  local url
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 0
+  url=${url%.git}
+  case ${url} in
+    git@github.com:*) url="https://github.com/${url#git@github.com:}" ;;
+    https://github.com/*) ;;
+    *) return 0 ;;
+  esac
+  printf '%s/blob/HEAD/\n' "${url}"
+}
+
+# NQ_EXPLAIN_JQ: one workflow's lines, given its {file, doc}, the folder's name ($dir) and the
+# links' base ($base); the extension's lines come after, marked "ext\t<{needs, hints}>".
+NQ_EXPLAIN_JQ="${NQ_JQ}"'
+  def link($p): "[\($p)](\($base)\($p))";
+  def kinds($h):
+    (if $h then " (the steps run without it)" else "" end) as $w
+    | (.configs // {} | to_entries[] | .key as $t | (.value | if type == "array" then .[] else . end)
+        | "config \($t): \(link(.))\($w)"),
+      (.options // {} | to_entries[] | "options of \(.key) for this run: \(.value)\($w)"),
+      (.files // [] | .[] | "file \(.): \(link(.))\($w)"),
+      (if .history == "full" then "history: the clone has the whole history\($w)" else empty end),
+      (.machine // [] | .[] | "machine: \(.)\($w)"),
+      (.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)"),
+      (.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)");
+  (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f
+  | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
+    "line\t  steps: \([$s[].name] | join(", "))",
+    ([$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
+      | select(.value | type == "object" and has("from_secret"))
+      | "line\t  step \($n): secret \(.key), Woodpecker'"'"'s \(.value.from_secret)"] | unique[]),
+    (if $s != [] and ($s[0] | nq_is_ready) then
+       ($s[0].settings // {}) as $r
+       | "line\t  needs, checked by ready before \([$s[1:][].name] | join(", ")):",
+         ($r.secrets // {} | to_entries[]
+           | "line\t    secret \(.key)\(if (.value | type) == "object" then ", Woodpecker'"'"'s \(.value.from_secret)" else "" end)"),
+         ($r | kinds(false) | "line\t    \(.)"),
+         ($r.hints // {} | kinds(true) | "line\t    \(.)"),
+         (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | tojson)" else empty end)
+     elif ($d.skip_clone // false) == true then "line\t  lists no needs: it has no clone, so nothing to check"
+     else "line\t  lists no needs: it has no ready step" end)'
+
+# nq_explain <dir> [--base <url>]: the map: every workflow, its steps and their needs.
+nq_explain() {
+  local dir=.woodpecker base="" based=false root flows kind text more ext
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
+      -*) nq_usage ;;
+      *) dir=${1%/}; shift ;;
+    esac
+  done
+  root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
+  ${based} || base=$(nq_base "${root}")
+  [[ -z ${base} || ${base} == */ ]] || base+=/
+  flows=$(nq_read "${dir}") || exit 2
+  while IFS=$'\t' read -r kind text more; do
+    case ${kind} in
+      line) printf '%s\n' "${text}" ;;
+      ext)
+        ext=${text}
+        nq_ext_run "${root}" "${ext}" explain <<<"${more}" | sed 's/^/    /' \
+          || echo "    (the extension, ${ext}, couldn't explain its needs)" ;;
+      *) ;;
+    esac
+  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" ".[] | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
+}
+
+case ${1:-} in
+  "") nq_plugin ;;
+  explain) shift; nq_explain "$@" ;;
+  lint) shift; [[ $# -le 1 ]] || nq_usage; nq_lint "$@" ;;
+  schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
+  -h | --help | help) nq_usage ;;
+  *) nq_usage ;;
+esac

@@ -1,0 +1,3 @@
+# Every optional check, and follow the files a script sources.
+enable=all
+external-sources=true

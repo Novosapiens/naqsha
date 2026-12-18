@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# fake-curl: stands in for curl in tests. Each line of $FAKE_CURL_RULES is
+#   <url glob> TAB <HTTP status> TAB <answer file> [TAB <headers file>]
+# and the first whose glob matches the URL answers: the answer goes to -o's file (else stdout), the
+# headers file (with an HTTP status line first) to -D's, and -w '%{http_code}' prints the status.
+# A glob starting with a method and a space ("PUT https://…") matches only a call with that
+# method (-X; GET without it).
+# No rule matches: curl's "couldn't connect" (exit 7, status 000). Each call's method, URL and
+# Authorization header go to $FAKE_CURL_LOG, a line each, then " body=<body>" when one is sent
+# (-d or --data*).
+# Given more than one URL it does as curl does: it fetches each in turn, the first -o
+# naming the first URL's file and so on, a URL with no -o left to stdout, and the last URL's
+# result is its exit status.
+urls=() outs=() heads="" write="" auth="" h="" method=GET data="" sent=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o) outs+=("$2"); shift ;;
+    -D) heads=$2; shift ;;
+    -w) write=$2; shift ;;
+    -H) h=$2; case ${h} in [Aa]uthorization:*) auth=${h#*: } ;; *) ;; esac; shift ;;
+    -X | --request) method=$2; shift ;;
+    -d | --data*) data=$2; sent=1; shift ;;
+    # The options curl reads a value after: their value isn't a URL.
+    --retry | --retry-delay | --retry-max-time | -m | --max-time | --connect-timeout \
+      | -u | --user | -A | --user-agent | -e | --referer | -F | --form | -T | --upload-file)
+      shift ;;
+    -*) ;;
+    *) urls+=("$1") ;;
+  esac
+  shift
+done
+
+# get <url> <file, empty for stdout>: one transfer; its status is curl's for it.
+get() {
+  local url=$1 out=$2 status=000 body="" hfile="" glob code file hf
+  [[ -z ${FAKE_CURL_LOG:-} ]] || printf '%s %s auth=%s%s\n' "${method}" "${url}" "${auth}" "${sent:+ body=${data}}" >> "${FAKE_CURL_LOG}"
+  if [[ -f ${FAKE_CURL_RULES:-} ]]; then
+    while IFS=$'\t' read -r glob code file hf; do
+      # shellcheck disable=SC2053  # the rule is a glob
+      if [[ ${glob} =~ ^[A-Z]+\  ]]; then [[ "${method} ${url}" == ${glob} ]] || continue
+      elif [[ ${url} != ${glob} ]]; then continue; fi
+      status=${code} body=${file} hfile=${hf}; break
+    done < "${FAKE_CURL_RULES}"
+  fi
+  if [[ ${status} == 000 ]]; then
+    [[ -z ${write} ]] || printf '%s' "${write//%\{http_code\}/000}"
+    echo "curl: (7) Failed to connect to ${url#*://}" >&2
+    return 7
+  fi
+  if [[ -n ${heads} ]]; then
+    { printf 'HTTP/2 %s\r\n' "${status}"; [[ -z ${hfile} ]] || cat "${hfile}"; printf '\r\n'; } > "${heads}"
+  fi
+  if [[ -n ${out} ]]; then cat "${body}" > "${out}"; else cat "${body}"; fi
+  [[ -z ${write} ]] || printf '%s' "${write//%\{http_code\}/${status}}"
+}
+
+[[ ${#urls[@]} -gt 0 ]] || urls=("")
+rc=0
+for i in "${!urls[@]}"; do
+  rc=0
+  get "${urls[i]}" "${outs[i]:-}" || rc=$?
+done
+exit "${rc}"
