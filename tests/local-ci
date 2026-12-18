@@ -11,6 +11,10 @@
 #   tests/local-ci            every check; exits 1 when one fails
 #   tests/local-ci --install  as a git pre-push hook in this clone (git push --no-verify skips it)
 set -euo pipefail
+# Run as a git hook, git exports GIT_DIR and others: unset, the tests' own git -C <dir> would commit
+# into the clone being pushed instead of into their own repositories.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r var; do unset "${var}"; done <<<"${git_vars}"
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cache="${root}/.cache/local-ci"
@@ -20,7 +24,9 @@ BATS_VERSION=v1.14.0 SUPPORT_VERSION=v0.3.0 ASSERT_VERSION=v2.2.4 JSONSCHEMA_VER
 if [[ ${1:-} == --install ]]; then
   hooks=$(git -C "${root}" rev-parse --git-path hooks)
   [[ ${hooks} == /* ]] || hooks="${root}/${hooks}"
-  printf '#!/usr/bin/env bash\n# Installed by tests/local-ci --install.\nexec "%s/tests/local-ci"\n' "${root}" >"${hooks}/pre-push"
+  # The hook is shared by every worktree of the clone, and git runs it at the top of the one being
+  # pushed: it runs that checkout's local-ci, and passes a branch that has none.
+  printf '#!/usr/bin/env bash\n# Installed by tests/local-ci --install.\n[[ -x tests/local-ci ]] || exit 0\nexec tests/local-ci\n' >"${hooks}/pre-push"
   chmod +x "${hooks}/pre-push"
   echo "local-ci: runs before each git push from this clone (${hooks}/pre-push)"
   exit 0
