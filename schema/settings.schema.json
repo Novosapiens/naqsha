@@ -33,6 +33,27 @@
         ]
       }
     },
+    "settings": {
+      "description": "Settings the steps after ready read from the project's config file, handed to them as one file. The ready step checks each key has a value, the file's or its schema's default, and writes them to `to` in the workspace, which the workflow's steps share, as one JSON object by key. Naqsha keeps nothing: the config file stays the one source of the values.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "keys"],
+      "properties": {
+        "file": { "description": "The config file, a JSON object: a path from the checkout's root.", "$ref": "#/$defs/path" },
+        "schema": {
+          "description": "The config file's JSON Schema, a path from the checkout's root: a key the file lacks gets the default the schema gives it, found through its properties and local $refs.",
+          "$ref": "#/$defs/path"
+        },
+        "keys": {
+          "description": "The settings handed over, each a dotted path into the file, such as ci.engine.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$" }
+        },
+        "to": { "description": "Where the values go, a path from the workspace's root (default .naqsha/settings.json).", "$ref": "#/$defs/path" }
+      }
+    },
     "hints": {
       "description": "Needs the steps do without: a missing one is only noted.",
       "type": "object",

@@ -108,3 +108,36 @@ woodpecker() {
   assert_output --partial 'ready: MISSING file a: '
   assert_output --partial 'ready: MISSING file b.txt: '
 }
+
+@test "Woodpecker's steps after ready read the settings it hands them, from the workspace they share" {
+  printf '{"ci": {"engine": "woodpecker"}}\n' >"${WS}/config.json"
+  printf '%s\n' '{"properties": {"ci": {"$ref": "#/$defs/ci"}}, "$defs": {"ci": {"properties": {"runners": {"default": 2}}}}}' \
+    >"${WS}/config.schema.json"
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      settings: {file: config.json, schema: config.schema.json, keys: [ci.engine, ci.runners]}
+  - name: after
+    image: bash
+    commands: [jq -c . .naqsha/settings.json]'
+  assert_success
+  assert_output --partial 'ready: setting ci.runners: the default config.schema.json gives'
+  assert_output --partial '{"ci.engine":"woodpecker","ci.runners":2}'
+}
+
+@test "Woodpecker starts no step after a ready step that finds a setting with no value" {
+  printf '{"ci": {}}\n' >"${WS}/config.json"
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      settings: {file: config.json, keys: [ci.engine]}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'ready: MISSING setting ci.engine'
+  refute_output --partial 'after ran'
+  assert [ ! -e "${WS}/.naqsha/settings.json" ]
+}

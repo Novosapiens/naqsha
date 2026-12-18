@@ -23,10 +23,12 @@
 #                     (Markdown, for the repo's AGENTS.md or CLAUDE.md)
 #
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
-# placeholder setting's value), services given as a URL (they answer) and images given with a
-# registry, tag or digest (they can be pulled, with crane, skopeo or docker). options, uses, leaves
-# and alone are said on the map. Every other kind, and a service or image given by a bare name, is
-# the extension's: the command the extension setting names, run from the checkout's root as
+# placeholder setting's value), settings (each key has a value in the config file, or its schema's
+# default, and they are written to one file the steps read), services given as a URL (they answer)
+# and images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
+# docker). options, uses, leaves and alone are said on the map. Every other kind, and a service or
+# image given by a bare name, is the extension's: the command the extension setting names, run
+# from the checkout's root as
 #   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
 #   <extension> check     reads {needs, hints} as JSON on stdin, prints a line per need, exits 1
 #                         when one is missing and 2 for one it can't read; each secret is in its
@@ -119,7 +121,7 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .hints)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .hints)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -163,6 +165,71 @@ nq_secrets_check() {
       nq_ok "secret ${name}" "set"
     fi
   done < <(jq -r '.secrets // {} | keys[]' <<<"$1" || true)
+}
+
+# NQ_SETTINGS_JQ: each key's value, given the config file ($c), its schema ($s, null for none) and
+# the keys ($keys), as [{key, value, from}]: from is "file", "default", or null with no value. A key
+# is a dotted path; the schema's default is found down its properties, through local $refs.
+NQ_SETTINGS_JQ='
+  def at($p): reduce ($p | split("."))[] as $k (.; if type == "object" then .[$k] else null end);
+  def deref($root): if type == "object" and ((.["$ref"] // "") | startswith("#/"))
+    then (.["$ref"] | ltrimstr("#/") | split("/")) as $at | $root | getpath($at) else . end;
+  def default($root; $p): reduce ($p | split("."))[] as $k ($root;
+    if . == null then null else (deref($root) | if type == "object" then (.properties // {})[$k] else null end) end)
+    | if . == null then null else deref($root) end
+    | if type == "object" and has("default") then {d: .default} else null end;
+  [$keys[] as $k | ($c | at($k)) as $v
+    | if $v != null then {key: $k, value: $v, from: "file"}
+      else (if $s == null then null else default($s; $k) end) as $d
+        | if $d != null then {key: $k, value: $d.d, from: "default"} else {key: $k, value: null, from: null} end
+      end]'
+
+# nq_settings <root> <settings>: the settings setting: each key has a value, the config file's or
+# its schema's default; when each does, they are written to its to file (default
+# .naqsha/settings.json) in the workspace, one JSON object by key, for the steps after ready.
+nq_settings() {
+  local root=$1 spec file schema to keys got key from count dir missing=0 s_arg=null
+  spec=$(jq -c '.settings // empty' <<<"$2")
+  [[ -n ${spec} ]] || return 0
+  file=$(jq -r '.file // ""' <<<"${spec}")
+  schema=$(jq -r '.schema // ""' <<<"${spec}")
+  to=$(jq -r '.to // ".naqsha/settings.json"' <<<"${spec}")
+  keys=$(jq -c '.keys // []' <<<"${spec}")
+  case /${to}/ in
+    */../* | //*) nq_missing "settings file ${to}" "it isn't a path inside the workspace" "Name a path from the workspace's root, with no .., as the settings' to."; return 0 ;;
+    *) ;;
+  esac
+  if ! jq -e 'type == "object"' "${root}/${file}" >/dev/null 2>&1; then
+    nq_missing "settings ${file}" "the checkout has no ${file} that is a JSON object" "Add ${file}, or name the config file the steps read as the settings' file."
+    return 0
+  fi
+  if [[ -n ${schema} ]]; then
+    if ! jq -e 'type == "object"' "${root}/${schema}" >/dev/null 2>&1; then
+      nq_missing "settings schema ${schema}" "the checkout has no ${schema} that is a JSON object" "Add ${schema}, or take it off the settings."
+      return 0
+    fi
+    s_arg=$(jq -c . "${root}/${schema}") || s_arg=null
+  fi
+  got=$(jq -c --argjson keys "${keys}" --argjson s "${s_arg}" '. as $c | '"${NQ_SETTINGS_JQ}" "${root}/${file}") \
+    || { nq_missing "settings ${file}" "its keys couldn't be read" "Check ${file} is JSON."; return 0; }
+  while IFS=$'\t' read -r key from; do
+    [[ -n ${key} ]] || continue
+    case ${from} in
+      file) nq_ok "setting ${key}" "from ${file}" ;;
+      default) nq_ok "setting ${key}" "the default ${schema} gives" ;;
+      *)
+        missing=1
+        nq_missing "setting ${key}" "${file} has no ${key}${schema:+, and ${schema} gives no default}" "Set ${key} in ${file}." ;;
+    esac
+  done < <(jq -r '.[] | "\(.key)\t\(.from // "")"' <<<"${got}" || true)
+  [[ ${missing} -eq 0 ]] || return 0
+  dir=$(dirname "${root}/${to}")
+  if ! mkdir -p "${dir}" || ! jq 'map({key, value}) | from_entries' <<<"${got}" >"${root}/${to}"; then
+    nq_missing "settings file ${to}" "it couldn't be written" "Check the workspace can be written to."
+    return 0
+  fi
+  count=$(jq length <<<"${got}")
+  nq_ok "settings ${to}" "${count} from ${file}, for the steps after ready"
 }
 
 # nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
@@ -282,6 +349,7 @@ nq_check() {
   local root=$1 settings=$2 workflow=$3 part needs count names rc=0
   NQ_MISSING=() NQ_HINT=false
   nq_secrets_check "${settings}"
+  nq_settings "${root}" "${settings}"
   while IFS= read -r part; do
     [[ -n ${part} ]] || continue
     NQ_HINT=$(jq -r .hint <<<"${part}")
@@ -454,6 +522,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
        | "line\t  needs, checked by ready before \([$s[1:][].name] | join(", ")):",
          ($r.secrets // {} | to_entries[]
            | "line\t    secret \(.key)\(if (.value | type) == "object" then ", Woodpecker'"'"'s \(.value.from_secret)" else "" end)"),
+         ($r.settings // empty | "line\t    settings from \(link(.file))\(if .schema then ", defaults from \(link(.schema))" else "" end), as \(.to // ".naqsha/settings.json"): \(.keys | join(", "))"),
          ($r | kinds(false) | "line\t    \(.)"),
          ($r.hints // {} | kinds(true) | "line\t    \(.)"),
          (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | tojson)" else empty end)
