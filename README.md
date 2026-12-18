@@ -60,6 +60,7 @@ Each secret the steps after `ready` get goes under `secrets`, under the variable
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
+So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
 
 ## An extension
@@ -98,7 +99,23 @@ The step is the ready step when it is named `ready` and its image's name, withou
 ## Tests
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
+With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
 CI runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
+`tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
+
+This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecker/test.yml), and it starts with a `ready` step.
+`tests/local-ci` runs it on this machine:
+1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
+2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, then again under macOS's `/bin/bash` (`tests/bash-3.2`).
+
+The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
+`tests/local-ci --install` runs it before each `git push` from your clone.
+
+What the tests found Woodpecker does:
+- A top-level list of plain values reaches the plugin joined with commas, so an item with a comma arrives as two.
+- A secret Woodpecker doesn't have stops the pipeline before `ready` runs, so `ready`'s secret check is for one that is set but empty, or holds the placeholder.
+- Woodpecker substitutes `${...}` in the file itself, without the secrets, so a step that reads a secret in its shell writes `$${NAME}`.
 
 ## Releases
 

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# bash-3.2: the tests again, with the program run under macOS's own /bin/bash (3.2), where there is
+# one; a note and success where there isn't. A step of .woodpecker/test.yml, and of tests/local-ci.
+set -euo pipefail
+version=$(/bin/bash -c 'echo "${BASH_VERSION}"' 2>/dev/null) || version=""
+if [[ ${version} != [123].* ]]; then
+  echo "bash-3.2: no bash 3 at /bin/bash here (${version:-none}): nothing to run"
+  exit 0
+fi
+echo "bash-3.2: the tests, the program under /bin/bash ${version}"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+NAQSHA_TEST_BASH=/bin/bash exec bats tests

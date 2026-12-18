@@ -1,0 +1,110 @@
+#!/usr/bin/env bats
+# Naqsha in Woodpecker itself: each test runs a workflow with woodpecker-cli exec on the local
+# backend, where a plugin step's image is a program on PATH, so image: naqsha is this repo's
+# bin/naqsha. Woodpecker compiles the workflow, hands the ready step its settings as it does in
+# production (PLUGIN_<NAME>, from_secret resolved), and starts no step after a failed one.
+# Skipped where there's no woodpecker-cli; tests/local-ci builds one.
+load helpers
+
+setup() {
+  command -v woodpecker-cli >/dev/null 2>&1 || skip "no woodpecker-cli on PATH (tests/local-ci builds one)"
+  naqsha_setup
+  export PATH="${NAQSHA_ROOT}/bin:${PATH}"
+  WS="${BATS_TEST_TMPDIR}/ws"
+  mkdir -p "${WS}/.woodpecker"
+  git -C "${WS}" init -q
+  git -C "${WS}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
+  printf 'build --jobs=4\n' >"${WS}/.bazelrc"
+}
+
+# woodpecker <yaml> [<secrets yaml>]: the workflow, run by woodpecker-cli exec in the checkout, with
+# those secrets in Woodpecker's store (a file: --secrets keeps quotes as part of a value).
+woodpecker() {
+  printf '%s\n' "$1" >"${WS}/.woodpecker/w.yml"
+  printf '%s\n' "${2:-{\}}" >"${BATS_TEST_TMPDIR}/secrets.yml"
+  cd "${WS}" || return 1
+  run woodpecker-cli exec --backend-engine local --secrets-file "${BATS_TEST_TMPDIR}/secrets.yml" .woodpecker/w.yml
+}
+
+@test "Woodpecker runs the ready step as a plugin, and the steps after it when every need is there" {
+  # $${...}: Woodpecker substitutes ${...} in the file itself, without the secrets; $$ leaves it to
+  # the step's shell.
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      configs: {bazel: .bazelrc}
+      files: [.bazelrc]
+      history: full
+      uses: {runners: 2, cache: 1-5}
+      secrets: &secrets
+        GH_TOKEN: {from_secret: gh_token}
+  - name: after
+    image: bash
+    environment: *secrets
+    commands: ['"'"'echo "after ran, its token $${#GH_TOKEN} long"'"'"']' 'gh_token: abc'
+  assert_success
+  assert_output --partial 'ready: secret GH_TOKEN: set'
+  assert_output --partial 'ready: config bazel: .bazelrc is in the checkout'
+  assert_output --partial 'ready: w has all it needs'
+  assert_output --partial 'after ran, its token 3 long'
+  refute_output --partial abc
+}
+
+@test "Woodpecker starts no step after a ready step that finds a need missing" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings: {configs: {shellcheck: .shellcheckrc}}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'ready: MISSING config shellcheck: the checkout has no .shellcheckrc'
+  refute_output --partial 'after ran'
+}
+
+@test "Woodpecker hands the plugin a secret that is set but empty, and ready fails on it" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      secrets: {GH_TOKEN: {from_secret: gh_token}}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]' 'gh_token: ""'
+  assert_failure
+  assert_output --partial 'ready: MISSING secret GH_TOKEN: it is empty'
+  refute_output --partial 'after ran'
+}
+
+@test "Woodpecker itself refuses a secret it doesn't have, before ready runs" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      secrets: {GH_TOKEN: {from_secret: gh_token}}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'secret "gh_token" not found'
+  refute_output --partial 'ready:'
+}
+
+@test "Woodpecker joins a top-level list with commas, so an item with one reaches the plugin as two (lint catches it)" {
+  : >"${WS}/a,b.txt"
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      files: ["a,b.txt"]
+      configs: {tool: "a,b.txt"}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'ready: config tool: a,b.txt is in the checkout'
+  assert_output --partial 'ready: MISSING file a: '
+  assert_output --partial 'ready: MISSING file b.txt: '
+}

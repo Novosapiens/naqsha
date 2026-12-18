@@ -199,8 +199,11 @@ nq_machine() {
     fi
     return 0
   fi
+  local lower
   os=$(uname -s) || os=unknown
-  if [[ ${os,,} == "$1" ]]; then nq_ok "machine $1" "it is ${os}"
+  # tr, not ${os,,}: macOS's own bash is 3.2.
+  lower=$(printf '%s' "${os}" | tr '[:upper:]' '[:lower:]') || lower=${os}
+  if [[ ${lower} == "$1" ]]; then nq_ok "machine $1" "it is ${os}"
   else nq_missing "machine $1" "this machine is ${os}" "Run the workflow on an agent whose machine is ${1} (its labels)."; fi
 }
 
@@ -290,9 +293,11 @@ nq_check() {
     echo "ready: ${workflow} has all it needs"
     return 0
   fi
-  local IFS=';'
-  names=${NQ_MISSING[*]}
-  echo "ready: ${workflow} doesn't run: ${count} of its needs missing: ${names//;/; }"
+  # A loop, not IFS and ${NQ_MISSING[*]}: macOS's bash 3.2 joins those differently.
+  local name
+  names=""
+  for name in "${NQ_MISSING[@]}"; do names+="${names:+; }${name}"; done
+  echo "ready: ${workflow} doesn't run: ${count} of its needs missing: ${names}"
   return 1
 }
 
@@ -359,6 +364,13 @@ nq_lint() {
       problems+=("${file}: the extension's schema can't be had (${ext} schema)")
       continue
     fi
+    # Woodpecker hands a top-level list of plain values to the plugin joined with commas, so an
+    # item with a comma in it would reach the plugin as more than one.
+    while IFS= read -r line; do
+      [[ -n ${line} ]] && problems+=("${file}: ${line}")
+    done < <(jq -r 'to_entries[] | select(.value | type == "array" and all(.[]; type != "object" and type != "array"))
+      | .key as $k | .value[] | strings | select(contains(","))
+      | "the ready step'"'"'s \($k) has an item with a comma (\(.)): Woodpecker joins the items of a list with commas, so the plugin would read it as more than one; name it without a comma"' <<<"${settings}" || true)
     printf '%s\n' "${settings}" >"${instance}"
     if ! said=$(jsonschema validate "${schema}" "${instance}" 2>&1); then
       problems+=("${file}: the ready step's settings aren't what the schema allows: ${said//$'\n'/ }")

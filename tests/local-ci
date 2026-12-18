@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# local-ci: this repo's own Woodpecker pipeline, .woodpecker/test.yml, run here by woodpecker-cli
+# exec on the local backend, with this checkout's bin/ first on PATH so its ready step (image:
+# naqsha) is bin/naqsha. Before it, naqsha lint and woodpecker-cli lint check .woodpecker/.
+# The pipeline runs ShellCheck, then the tests under the bash on PATH and, where there is one, under
+# macOS's own /bin/bash (3.2); tests/woodpecker.bats runs naqsha in Woodpecker itself.
+# bats, its libraries, jsonschema and woodpecker-cli are fetched or built once, pinned, into
+# .cache/local-ci (git ignores it); yq too, when it isn't on PATH. Building needs go. ShellCheck and
+# jq come from PATH. Without go, it runs the pipeline's commands itself.
+#
+#   tests/local-ci            every check; exits 1 when one fails
+#   tests/local-ci --install  as a git pre-push hook in this clone (git push --no-verify skips it)
+set -euo pipefail
+# Run as a git hook, git exports GIT_DIR and others: unset, the tests' own git -C <dir> would commit
+# into the clone being pushed instead of into their own repositories.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r var; do unset "${var}"; done <<<"${git_vars}"
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cache="${root}/.cache/local-ci"
+cd "${root}"
+BATS_VERSION=v1.14.0 SUPPORT_VERSION=v0.3.0 ASSERT_VERSION=v2.2.4 JSONSCHEMA_VERSION=17.3.3 YQ_VERSION=v4.55.1 WOODPECKER_VERSION=v3.21.0
+
+if [[ ${1:-} == --install ]]; then
+  hooks=$(git -C "${root}" rev-parse --git-path hooks)
+  [[ ${hooks} == /* ]] || hooks="${root}/${hooks}"
+  # The hook is shared by every worktree of the clone, and git runs it at the top of the one being
+  # pushed: it runs that checkout's local-ci, and passes a branch that has none.
+  printf '#!/usr/bin/env bash\n# Installed by tests/local-ci --install.\n[[ -x tests/local-ci ]] || exit 0\nexec tests/local-ci\n' >"${hooks}/pre-push"
+  chmod +x "${hooks}/pre-push"
+  echo "local-ci: runs before each git push from this clone (${hooks}/pre-push)"
+  exit 0
+fi
+
+# fetch <repo> <tag>: a bats-core repository at a tag, into the cache.
+fetch() {
+  [[ -d "${cache}/$1" ]] || git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "https://github.com/bats-core/$1.git" "${cache}/$1" 2>/dev/null
+}
+mkdir -p "${cache}"
+fetch bats-core "${BATS_VERSION}"
+fetch bats-support "${SUPPORT_VERSION}"
+fetch bats-assert "${ASSERT_VERSION}"
+if ! command -v jsonschema >/dev/null 2>&1 && [[ ! -x "${cache}/npm/node_modules/.bin/jsonschema" ]]; then
+  npm install --silent --prefix "${cache}/npm" "@sourcemeta/jsonschema@${JSONSCHEMA_VERSION}" >/dev/null
+fi
+if ! command -v yq >/dev/null 2>&1 && [[ ! -x "${cache}/bin/yq" ]]; then
+  command -v go >/dev/null 2>&1 || { echo "local-ci: needs yq (brew install yq), or go to build it" >&2; exit 2; }
+  GOBIN="${cache}/bin" go install "github.com/mikefarah/yq/v4@${YQ_VERSION}"
+fi
+if [[ ! -x "${cache}/bin/woodpecker-cli" ]] && command -v go >/dev/null 2>&1; then
+  GOBIN="${cache}/bin" go install "go.woodpecker-ci.org/woodpecker/v3/cmd/cli@${WOODPECKER_VERSION}"
+  mv "${cache}/bin/cli" "${cache}/bin/woodpecker-cli"
+fi
+export PATH="${root}/bin:${cache}/bats-core/bin:${cache}/npm/node_modules/.bin:${cache}/bin:${PATH}" BATS_LIB_PATH="${cache}"
+
+failed=()
+echo "== naqsha lint"
+naqsha lint .woodpecker || failed+=("naqsha lint")
+if command -v woodpecker-cli >/dev/null 2>&1; then
+  echo "== woodpecker-cli lint"
+  woodpecker-cli lint .woodpecker || failed+=("woodpecker-cli lint")
+  echo "== The pipeline, in woodpecker-cli exec"
+  woodpecker-cli exec --backend-engine local .woodpecker/test.yml || failed+=("the pipeline")
+else
+  echo "local-ci: no go to build woodpecker-cli: running the pipeline's commands here, and skipping tests/woodpecker.bats" >&2
+  shellcheck bin/naqsha tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 || failed+=(ShellCheck)
+  bats tests || failed+=("tests")
+  tests/bash-3.2 || failed+=("tests under /bin/bash")
+fi
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+  printf 'local-ci: FAILED: %s\n' "${failed[@]}"
+  exit 1
+fi
+echo "local-ci: all passed"
