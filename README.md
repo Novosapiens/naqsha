@@ -78,9 +78,21 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
-| `naqsha explain [<dir>] [--base <url>]` | The map: every workflow in `<dir>` (default `.woodpecker`), its steps and their needs, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path |
-| `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, and settings the schema (with the extension's kinds) doesn't allow |
+| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), its steps and their needs, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
+| `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, and a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
+| `naqsha agents` | Prints what to tell the coding agents that work on a repo's CI, for its `AGENTS.md` or `CLAUDE.md` |
+
+## Agents read the map first
+
+The map is the one place a repo's CI says what it needs, so an agent that changes CI starts there.
+`naqsha agents >> AGENTS.md` (or `CLAUDE.md`) tells it to:
+- read the map (`naqsha explain --json`)
+- change the `ready` step's settings before the steps that use them
+- run `naqsha lint` before committing
+- fix the need a failed `ready` step names, not work around it
+
+`lint` holds the map to the steps: a secret a step gets that `ready` doesn't list fails it, so a change that skips the map doesn't pass.
 
 The plugin needs `bash`, `jq`, `git` and `curl`; `explain` and `lint` read the files with [yq](https://github.com/mikefarah/yq), and `lint` checks them with [jsonschema](https://github.com/sourcemeta/jsonschema).
 

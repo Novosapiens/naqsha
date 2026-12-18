@@ -8,15 +8,18 @@
 #                     Woodpecker gives it, checks each need in the checkout (CI_WORKSPACE, else this
 #                     folder), and exits 1 when one is missing, naming each, so Woodpecker starts no
 #                     step after it
-#   naqsha explain [<dir>] [--base <url>]
+#   naqsha explain [<dir>] [--base <url>] [--json]
 #                     every workflow in <dir> (default .woodpecker), its steps and their needs, each
 #                     config file as a link to it (under <url>, else the origin remote's GitHub page,
-#                     else a path)
+#                     else a path); with --json, as one JSON object, for a program or an agent
 #   naqsha lint [<dir>]
-#                     checks every workflow in <dir> starts with a ready step and that its settings
-#                     are what the schema allows; exits 1 when one isn't
+#                     checks every workflow in <dir> starts with a ready step, that its settings
+#                     are what the schema allows, and that each secret a later step gets is in its
+#                     secrets; exits 1 when one isn't
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
+#   naqsha agents     what to tell the coding agents that work on a repo's CI: read the map first
+#                     (Markdown, for the repo's AGENTS.md or CLAUDE.md)
 #
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
 # placeholder setting's value), services given as a URL (they answer) and images given with a
@@ -43,7 +46,7 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -331,6 +334,17 @@ nq_lint() {
       elif ($s | length) < 2 then "\($f): its ready step has no step after it to check the needs of"
       elif ($s[0] | has("commands") or has("entrypoint") or has("environment")) then "\($f): its ready step has commands, an entrypoint or an environment: a plugin step has only settings (secrets go under settings.secrets)"
       else empty end' <<<"${flows}" || true)
+  # The map is the one place a workflow's secrets are said: each one a step after ready gets (by
+  # from_secret, in its environment or settings) is in the ready step's secrets.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready))
+    | [$s[0].settings.secrets // {} | .[] | objects | .from_secret] as $listed
+    | $s[1:][] | .name as $n
+    | [(.environment, .settings) | .. | objects | select(has("from_secret")) | .from_secret | strings] | unique[]
+    | . as $x | select(any($listed[]; . == $x) | not)
+    | "\($f): step \($n) gets the secret \($x) (from_secret), which the ready step'"'"'s secrets don'"'"'t list: add it there, so ready checks it before \($n) runs"' <<<"${flows}" || true)
   schema=$(mktemp) || nq_fail "couldn't make a temporary file"
   instance=$(mktemp) || nq_fail "couldn't make a temporary file"
   while IFS=$'\t' read -r file settings; do
@@ -371,6 +385,22 @@ nq_base() {
 
 # NQ_EXPLAIN_JQ: one workflow's lines, given its {file, doc}, the folder's name ($dir) and the
 # links' base ($base); the extension's lines come after, marked "ext\t<{needs, hints}>".
+# NQ_EXPLAIN_JSON_JQ: the map as one JSON object, given the files, the folder's name ($dir) and the
+# links' base ($base). A secret written into the file as a value is said only to be set there.
+NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
+  {base: $base, workflows: [.[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | ($s != [] and ($s[0] | nq_is_ready)) as $ready
+    | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: (($d.skip_clone // false) != true),
+       steps: [$s[].name],
+       step_secrets: [$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
+         | select(.value | type == "object" and has("from_secret"))
+         | {step: $n, variable: .key, from_secret: .value.from_secret}],
+       ready: (if $ready then
+         {before: [$s[1:][].name],
+          settings: (($s[0].settings // {}) | if .secrets then .secrets |= map_values(
+            if type == "object" then {from_secret: .from_secret} else "set in the file" end) else . end)}
+         else null end)}]}'
+
 NQ_EXPLAIN_JQ="${NQ_JQ}"'
   def link($p): "[\($p)](\($base)\($p))";
   def kinds($h):
@@ -400,12 +430,39 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
      elif ($d.skip_clone // false) == true then "line\t  lists no needs: it has no clone, so nothing to check"
      else "line\t  lists no needs: it has no ready step" end)'
 
-# nq_explain <dir> [--base <url>]: the map: every workflow, its steps and their needs.
+# nq_agents: what to tell the coding agents that work on a repo's CI, as Markdown.
+nq_agents() {
+  cat <<'AGENTS'
+## CI: read the map first
+
+This repo's CI is Woodpecker, and Naqsha is its map: each workflow in `.woodpecker/` starts with a
+step named `ready` whose settings list everything the steps after it need: config files, files,
+secrets, services, images, the clone's history and the machine.
+
+Before you change, debug or run anything in CI:
+
+1. Read the map: `naqsha explain --json` (or `naqsha explain` for people). Find the workflow you are
+   working on, its steps, and what its `ready` step says they need.
+2. Change the map first. A new secret, config file, file, service or image goes in the `ready`
+   step's settings, then into the step that uses it. A secret goes under `settings.secrets`, with
+   `from_secret`, and reaches the steps through a YAML anchor.
+3. Run `naqsha lint` before you commit. It fails on a workflow without a `ready` step first, a
+   `ready` step with commands, settings the schema doesn't allow, and a secret a step gets that
+   `ready` doesn't list.
+4. When a pipeline fails at `ready`, its log names each missing need and how to fix it. Fix that
+   need; don't work around it in the steps after `ready`.
+
+What each setting means: `naqsha schema`.
+AGENTS
+}
+
+# nq_explain <dir> [--base <url>] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false root flows kind text more ext
+  local dir=.woodpecker base="" based=false json=false root flows kind text more ext
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
+      --json) json=true; shift ;;
       -*) nq_usage ;;
       *) dir=${1%/}; shift ;;
     esac
@@ -414,6 +471,10 @@ nq_explain() {
   ${based} || base=$(nq_base "${root}")
   [[ -z ${base} || ${base} == */ ]] || base+=/
   flows=$(nq_read "${dir}") || exit 2
+  if ${json}; then
+    jq --arg dir "${dir##*/}" --arg base "${base}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}"
+    return
+  fi
   while IFS=$'\t' read -r kind text more; do
     case ${kind} in
       line) printf '%s\n' "${text}" ;;
@@ -431,6 +492,7 @@ case ${1:-} in
   explain) shift; nq_explain "$@" ;;
   lint) shift; [[ $# -le 1 ]] || nq_usage; nq_lint "$@" ;;
   schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
+  agents) shift; [[ $# -eq 0 ]] || nq_usage; nq_agents ;;
   -h | --help | help) nq_usage ;;
   *) nq_usage ;;
 esac
