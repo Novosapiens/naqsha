@@ -593,3 +593,44 @@ EXT
   assert_output '"Runs the tests."
 [{"need":"configs.bazel","path":["configs","bazel"],"why":"Bazel builds the tests."},{"need":"files[\".bazelrc\"]","path":["files",".bazelrc"],"why":null}]'
 }
+
+@test "lint names a reason given as a list, and still checks the workflows after it" {
+  workflow a 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      files: [a.txt, a.txt]
+      why: {files: [a reason in a list]}
+  - name: test
+    image: bash
+    commands: [make test]'
+  workflow b 'steps:
+  - name: ready
+    image: naqsha
+    settings: {configs: {bazel: .bazelrc}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  refute_output --partial 'jq: error'
+  assert_line "a.yml: the ready step's why.files[0] names no need it has: take it off why, or add the need"
+  assert_equal "$(grep -c 'need files\["a.txt"\] has no reason' <<<"${output}")" 1
+  assert_line --regexp "^b\.yml: its ready step doesn't say what the workflow does"
+  assert_line --regexp "^b\.yml: the ready step's need configs\.bazel has no reason"
+}
+
+@test "explain shows a workflow whose does isn't a sentence, without it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: 5, configs: {bazel: .bazelrc}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  refute_line --partial 'does:'
+  assert_line '    config bazel: [.bazelrc](https://example.test/r/.bazelrc)'
+}

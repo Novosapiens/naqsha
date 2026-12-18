@@ -142,7 +142,7 @@ NQ_JQ='
       else [$k] end;
   def nq_need_paths: (del(.does, .why, .extension, .placeholder, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
-  def nq_path_name: .[0] + (.[1:] | map(if test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
+  def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;'
 
 # nq_from_env <schema>: the settings Woodpecker handed the plugin, as one JSON object, read back
@@ -461,7 +461,7 @@ nq_lint() {
     [[ -n ${line} ]] && problems+=("${line}")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
-    | [$r | nq_need_paths] as $needs
+    | [$r | nq_need_paths] | unique as $needs
     | (if ($r.does | type) == "string" and ($r.does | test("\\S")) then empty
        else "\($f): its ready step doesn'"'"'t say what the workflow does: add does, one plain sentence on what its steps do" end),
       ($needs[] | . as $p | select($r | nq_why($p) == null)
@@ -569,7 +569,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$s[].name] | join(", "))",
-    (if $s != [] and ($s[0] | nq_is_ready) and (($s[0].settings.does // "") | test("\\S")) then "line\t  does: \($s[0].settings.does)" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
     ([$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
       | select(.value | type == "object" and has("from_secret"))
       | "line\t  step \($n): secret \(.key), Woodpecker'"'"'s \(.value.from_secret)"] | unique[]),
