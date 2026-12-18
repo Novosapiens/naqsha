@@ -7,11 +7,24 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    # macOS runs the program under its own bash, 3.2, as a Woodpecker agent there would.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            bash: ""
+          - os: macos-15
+            bash: /bin/bash
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
+        if: runner.os == 'Linux'
         run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash
+      - name: Install yq (macOS)
+        if: runner.os == 'macOS'
+        run: command -v yq || brew install yq
       - name: Install jsonschema
         run: npm install --global @sourcemeta/jsonschema
       - name: Set up bats
@@ -20,4 +33,5 @@ jobs:
       - name: Tests
         env:
           BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+          NAQSHA_TEST_BASH: ${{ matrix.bash }}
         run: bats tests
