@@ -141,3 +141,22 @@ woodpecker() {
   refute_output --partial 'after ran'
   assert [ ! -e "${WS}/.naqsha/settings.json" ]
 }
+
+@test "Woodpecker hands the plugin does and why, which it takes as the map's, and runs the steps after it" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Prints that the step after ready ran.
+      configs: {bazel: .bazelrc}
+      files: [.bazelrc]
+      why:
+        configs: {bazel: "Bazel reads its options from it, with a comma, and a colon: here."}
+        files: {.bazelrc: the step after ready reads it.}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_success
+  assert_output --partial 'ready: w has all it needs'
+  assert_output --partial 'after ran'
+}

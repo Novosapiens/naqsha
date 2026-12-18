@@ -2,7 +2,8 @@
 # Naqsha: a workflow's ready step is a Woodpecker plugin whose settings say what the steps after it
 # need. As the plugin it checks each need in the checkout and fails, naming each missing one, so
 # Woodpecker starts no step after it; a hint is only noted; kinds it doesn't know go to the
-# extension its settings name. explain prints the map, lint holds .woodpecker/ to the schema.
+# extension its settings name. explain prints the map, with what each workflow does and why each
+# need is there; lint holds .woodpecker/ to the schema, and each need to a reason.
 # Each plugin test plays Woodpecker: the settings, handed to the program as Woodpecker hands them
 # (PLUGIN_<NAME>: a list joined with commas, a map as JSON), in a checkout of its own (CI_WORKSPACE).
 # Stand-ins: curl (fake-curl) for the services; an extension script that knows one kind, widgets.
@@ -264,11 +265,17 @@ steps:
   - name: ready
     image: example.test/tools/naqsha:1
     settings:
+      does: Runs the tests.
       configs: {bazel: .bazelrc}
       uses: {runners: 2, cache: 1-5}
       settings: {file: config.json, keys: [ci.engine]}
       extension: ./ext
       widgets: [here]
+      why:
+        configs: {bazel: Bazel builds the tests.}
+        uses: {runners: two runners at once, cache: room for the downloads}
+        settings: the tests read the engine to call
+        widgets: {here: the tests start the widget}
   - name: test
     image: bash
     commands: [make test]'
@@ -340,8 +347,10 @@ steps:
   - name: ready
     image: naqsha
     settings:
+      does: Runs the tests.
       secrets: &secrets
         GH_TOKEN: {from_secret: gh_token}
+      why: {secrets: {GH_TOKEN: the tests read the repo through GitHub}}
   - name: test
     image: bash
     environment: *secrets
@@ -401,7 +410,7 @@ steps:
   workflow test 'steps:
   - name: ready
     image: naqsha
-    settings: {configs: {bazel: .bazelrc}}
+    settings: {does: Runs the tests., configs: {bazel: .bazelrc}, why: {configs: {bazel: Bazel builds the tests.}}}
   - name: test
     image: bash
     commands: [make test]'
@@ -413,7 +422,7 @@ steps:
   assert_success
   run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha/bin/naqsha" explain "${WS}/.woodpecker"
   assert_success
-  assert_line '    config bazel: [.bazelrc](.bazelrc)'
+  assert_line '    config bazel: [.bazelrc](.bazelrc) — Bazel builds the tests.'
 }
 
 @test "a release is one file that runs alone, as the plugin and as each command" {
@@ -424,7 +433,12 @@ steps:
   workflow test 'steps:
   - name: ready
     image: naqsha
-    settings: {configs: {bazel: .bazelrc}, extension: ./ext, widgets: [here]}
+    settings:
+      does: Runs the tests.
+      configs: {bazel: .bazelrc}
+      extension: ./ext
+      widgets: [here]
+      why: {configs: {bazel: Bazel builds the tests.}, widgets: {here: the tests start the widget}}
   - name: test
     image: bash
     commands: [make test]'
@@ -468,4 +482,155 @@ steps:
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_failure 1
   assert_line --regexp "^test\.yml: the ready step's settings aren't what the schema allows"
+}
+
+@test "the plugin takes does and why as the map's, checks the needs alone, and hands the extension neither" {
+  cat >"${WS}/ext" <<'EXT'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {"widgets": {"type": "array", "items": {"type": "string"}}}}' ;;
+  check) jq -r '"ext: handed \(.needs | keys | join(","))"' ;;
+  *) exit 2 ;;
+esac
+EXT
+  plugin '{"does": "Runs the tests.", "configs": {"bazel": ".bazelrc"}, "extension": "./ext", "widgets": ["here"],
+    "why": {"configs": {"bazel": "Bazel builds the tests."}, "widgets": {"here": "the tests start it"}}}'
+  assert_success
+  assert_line 'ready: config bazel: .bazelrc is in the checkout'
+  assert_line 'ext: handed widgets'
+  assert_line 'ready: test has all it needs'
+}
+
+@test "lint fails on a ready step that doesn't say what its workflow does, or has a need with no reason, naming each" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      configs: {bazel: .bazelrc}
+      files: [.bazelrc]
+      history: full
+      secrets: {GH_TOKEN: {from_secret: gh_token}}
+      hints: {services: [https://traces.example.test]}
+      why: {configs: {bazel: Bazel builds the tests.}, history: "  "}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its ready step doesn't say what the workflow does: add does, one plain sentence on what its steps do"
+  assert_line "test.yml: the ready step's need files[\".bazelrc\"] has no reason: add why.files[\".bazelrc\"], a plain sentence on why the steps need it"
+  assert_line --regexp "^test\.yml: the ready step's need history has no reason: "
+  assert_line --regexp "^test\.yml: the ready step's need secrets\.GH_TOKEN has no reason: "
+  assert_line --regexp "^test\.yml: the ready step's need hints\.services\[\"https://traces\.example\.test\"\] has no reason: "
+  refute_line --partial 'configs.bazel'
+  refute_line --partial "aren't what the schema allows"
+}
+
+@test "lint fails on a reason that names no need the ready step has, so a need taken off takes its reason with it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      configs: {bazel: .bazelrc}
+      why: {configs: {bazel: Bazel builds the tests., shellcheck: ShellCheck checks the scripts.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "test.yml: the ready step's why.configs.shellcheck names no need it has: take it off why, or add the need"
+}
+
+@test "explain says what each workflow does, and each need's reason beside it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests on the files a change touched.
+      configs: {bazel: .bazelrc}
+      history: full
+      uses: {runners: 2}
+      leaves: [report]
+      secrets: {GH_TOKEN: {from_secret: gh_token}}
+      hints: {services: [https://traces.example.test]}
+      why:
+        configs: {bazel: Bazel builds the tests.}
+        history: the tests compare the change with main.
+        uses: {runners: the tests run in two runners at once.}
+        leaves: {report: the next step posts it.}
+        secrets: {GH_TOKEN: the tests read the repo through GitHub.}
+        hints: {services: {"https://traces.example.test": each step sends its trace there.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  assert_line '  does: Runs the tests on the files a change touched.'
+  assert_line "    secret GH_TOKEN, Woodpecker's gh_token — the tests read the repo through GitHub."
+  assert_line '    config bazel: [.bazelrc](https://example.test/r/.bazelrc) — Bazel builds the tests.'
+  assert_line '    history: the clone has the whole history — the tests compare the change with main.'
+  assert_line '    uses runners: 2 — the tests run in two runners at once.'
+  assert_line '    leaves report — the next step posts it.'
+  assert_line '    service https://traces.example.test (the steps run without it) — each step sends its trace there.'
+}
+
+@test "explain --json gives each workflow's does and each need with its reason, null where it has none" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      configs: {bazel: .bazelrc}
+      files: [.bazelrc]
+      why: {configs: {bazel: Bazel builds the tests.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" explain "${WS}/.woodpecker" --json
+  assert_success
+  run jq -c '.workflows[0].ready | .does, .needs' <<<"${output}"
+  assert_output '"Runs the tests."
+[{"need":"configs.bazel","path":["configs","bazel"],"why":"Bazel builds the tests."},{"need":"files[\".bazelrc\"]","path":["files",".bazelrc"],"why":null}]'
+}
+
+@test "lint names a reason given as a list, and still checks the workflows after it" {
+  workflow a 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      files: [a.txt, a.txt]
+      why: {files: [a reason in a list]}
+  - name: test
+    image: bash
+    commands: [make test]'
+  workflow b 'steps:
+  - name: ready
+    image: naqsha
+    settings: {configs: {bazel: .bazelrc}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  refute_output --partial 'jq: error'
+  assert_line "a.yml: the ready step's why.files[0] names no need it has: take it off why, or add the need"
+  assert_equal "$(grep -c 'need files\["a.txt"\] has no reason' <<<"${output}")" 1
+  assert_line --regexp "^b\.yml: its ready step doesn't say what the workflow does"
+  assert_line --regexp "^b\.yml: the ready step's need configs\.bazel has no reason"
+}
+
+@test "explain shows a workflow whose does isn't a sentence, without it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: 5, configs: {bazel: .bazelrc}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  refute_line --partial 'does:'
+  assert_line '    config bazel: [.bazelrc](https://example.test/r/.bazelrc)'
 }

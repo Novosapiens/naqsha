@@ -6,8 +6,17 @@ steps:
   - name: ready
     image: naqsha
     settings:
+      does: Checks Naqsha's scripts with ShellCheck, then runs its tests on the program, on a release's one file, and under macOS's bash 3.2.
       configs: {shellcheck: .shellcheckrc}
       files: [schema/settings.schema.json, build/release, tests/fake-curl, tests/helpers.bash, tests/bash-3.2]
+      why:
+        configs: {shellcheck: ShellCheck reads the checks it turns on and off from it.}
+        files:
+          schema/settings.schema.json: the program reads its schema from it when it runs from the repo.
+          build/release: tests-release builds a release's one file with it.
+          tests/fake-curl: the tests answer for the services with it, so none is called.
+          tests/helpers.bash: every test file loads it.
+          tests/bash-3.2: tests-bash-3.2 runs the tests under macOS's bash with it.
   - name: shellcheck
     image: bash
     commands:

@@ -6,9 +6,11 @@ It checks what each workflow's steps need before they run, and prints the map of
 This README is the reference: what a ready step's settings may say, what the plugin checks, and the commands that print and check the map.
 
 Each workflow in `.woodpecker/` says what its steps need before they run: config files, secrets, services, the clone's history, the machine.
+It also says what its steps do, and why each need is there.
 Its first step, `ready`, is a Woodpecker plugin step: `image` is this plugin, and its `settings` are the needs.
 When one is missing, the step fails and names each one, and Woodpecker starts no step after it.
 So a missing key or an unset service is found in seconds, with its fix, not at the end of a long step.
+And when a system goes, the map still says what the steps did with it.
 
 The one statement of the format is [`schema/settings.schema.json`](schema/settings.schema.json).
 
@@ -19,6 +21,7 @@ steps:
   - name: ready
     image: naqsha
     settings:
+      does: Builds the project and runs its tests on the files a change touched.
       configs: {bazel: [.bazelrc, .github/ci.bazelrc], shellcheck: .shellcheckrc}
       options: {shellcheck: -f json1}
       files: [.mergify.yml]
@@ -32,6 +35,19 @@ steps:
       placeholder: not-set-yet
       hints: {services: [https://traces.example.com]}
       extension: tools/ci-needs
+      why:
+        configs:
+          bazel: Bazel builds the project and runs its tests.
+          shellcheck: ShellCheck checks the scripts the tests run.
+        options: {shellcheck: the step reads ShellCheck's findings as JSON.}
+        files: {.mergify.yml: the tests check the merge queue's rules.}
+        history: the tests compare the change with the main branch.
+        machine: {linux: the tests' tools are built for Linux., awake: a long run must not stop when the machine sleeps.}
+        services: {"https://status.example.com/health": the tests call the status service.}
+        images: {"ghcr.io/example/tools:1.2.3": the steps start from the tools' image.}
+        uses: {runners: the tests run in two runners at once., cache: the downloads are kept in the cache.}
+        secrets: {GH_TOKEN: the tests read the repo through GitHub.}
+        hints: {services: {"https://traces.example.com": each step sends its trace there.}}
   - name: test
     image: bash
     environment: *secrets
@@ -40,6 +56,25 @@ steps:
 
 A plugin step has no `commands` or `environment`.
 Each secret the steps after `ready` get goes under `secrets`, under the variable name they get it as; a YAML anchor shares it with them.
+
+## Why each need is there
+
+`does` is one plain sentence: what the workflow's steps do.
+`why` holds a plain sentence for each need, in the needs' own shape:
+
+| A need given as | Its reason is at | Example |
+| --- | --- | --- |
+| A map's key (`configs`, `options`, `uses`, `secrets`) | `why.<kind>.<key>` | `why.configs.bazel` |
+| A list's item (`files`, `machine`, `services`, `images`, `leaves`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
+| One value (`history`, `settings`) | `why.<kind>` | `why.history` |
+| A hint | the same, under `why.hints` | `why.hints.services."https://traces.example.com"` |
+
+An extension's kinds follow the same shape: a map's key, a list's item, or one value.
+A kind with a list of paths (`configs: {bazel: [.bazelrc, .github/ci.bazelrc]}`) has one reason for the tool.
+
+The plugin doesn't check `does` or `why`: they are for the map.
+`naqsha lint` fails on a ready step without `does`, on a need with no reason, and on a reason that names no need.
+So a need taken off takes its reason with it, and the map never says a step needs what it doesn't.
 
 ## Settings
 
@@ -59,6 +94,8 @@ Each secret the steps after `ready` get goes under `secrets`, under the variable
 | `settings` | Settings the steps read from the project's config file: `{file, schema, keys, to}` | Each key has a value, the file's or the schema's default; then they are written to `to` for the steps |
 | `hints` | Needs the steps do without, of the kinds above | A missing one is only noted |
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
+| `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
+| `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
@@ -104,8 +141,8 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
-| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), its steps and their needs, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
-| `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, and a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list |
+| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
+| `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, and a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
 | `naqsha version` | Prints the release's version (`dev` in the repo) |
 | `naqsha agents` | Prints what to tell the coding agents that work on a repo's CI, for its `AGENTS.md` or `CLAUDE.md` |
@@ -117,7 +154,7 @@ The plugin needs `bash`, `jq`, `git` and `curl`; `explain` and `lint` read the f
 The map is the one place a repo's CI says what it needs, so an agent that changes CI starts there.
 `naqsha agents >> AGENTS.md` (or `CLAUDE.md`) tells it to:
 - read the map (`naqsha explain --json`)
-- change the `ready` step's settings before the steps that use them
+- change the `ready` step's settings before the steps that use them, each need with its reason
 - run `naqsha lint` before committing
 - fix the need a failed `ready` step names, not work around it
 
