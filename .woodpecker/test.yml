@@ -1,0 +1,28 @@
+# The tests, as Woodpecker runs them. tests/local-ci runs this with woodpecker-cli exec on the local
+# backend, with this checkout's bin/ first on PATH, so image: naqsha is bin/naqsha.
+when:
+  - event: [push, pull_request, manual]
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      configs: {shellcheck: .shellcheckrc}
+      files: [schema/settings.schema.json, build/release, tests/fake-curl, tests/helpers.bash, tests/bash-3.2]
+  - name: shellcheck
+    image: bash
+    commands:
+      - shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
+  - name: tests
+    image: bash
+    commands:
+      - bats tests
+  # The tests again on a release's one file, so a release is tested as it ships.
+  - name: tests-release
+    image: bash
+    commands:
+      - build/release 0.0.0 .cache/naqsha-release
+      - NAQSHA="$${PWD}/.cache/naqsha-release" bats tests
+  - name: tests-bash-3.2
+    image: bash
+    commands:
+      - tests/bash-3.2
