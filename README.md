@@ -107,7 +107,7 @@ This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecke
 `tests/local-ci` runs it on this machine:
 1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
 2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
-3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, then again under macOS's `/bin/bash` (`tests/bash-3.2`).
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, and again under macOS's `/bin/bash` (`tests/bash-3.2`).
 
 The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
 `tests/local-ci --install` runs it before each `git push` from your clone.

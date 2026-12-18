@@ -272,17 +272,11 @@ steps:
 }
 
 @test "the program runs from a copy of its own folder alone, with nothing of the repo around it" {
-  local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools" t at
+  local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools"
   mkdir -p "${alone}" "${tools}"
   mkdir -p "${alone}/naqsha"
   cp -RL "${NAQSHA_ROOT}/bin" "${NAQSHA_ROOT}/schema" "${alone}/naqsha/"
-  # Only the tools it names (bash, jq, yq, jsonschema, git, curl) and the system's basic ones.
-  for t in bash jq yq jsonschema git curl dirname mktemp cat sed grep rm uname; do
-    at=$(command -v "${t}") || fail "no ${t} for the test"
-    ln -s "${at}" "${tools}/${t}"
-  done
-  # jsonschema from npm is a node script: its interpreter comes with it.
-  if head -1 "$(command -v jsonschema)" | grep -q node; then ln -s "$(command -v node)" "${tools}/node"; fi
+  alone_tools "${tools}"
   workflow test 'steps:
   - name: ready
     image: naqsha
@@ -302,13 +296,10 @@ steps:
 }
 
 @test "a release is one file that runs alone, as the plugin and as each command" {
-  local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools" t at
+  local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools"
   mkdir -p "${alone}" "${tools}"
   "${NAQSHA_ROOT}/build/release" 1.2.3 "${alone}/naqsha"
-  for t in bash jq yq jsonschema git curl dirname mktemp cat sed grep rm uname; do
-    at=$(command -v "${t}") || fail "no ${t} for the test"
-    ln -s "${at}" "${tools}/${t}"
-  done
+  alone_tools "${tools}"
   workflow test 'steps:
   - name: ready
     image: naqsha
