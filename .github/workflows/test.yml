@@ -1,4 +1,6 @@
 name: test
+# The tests, on each pull request and on main: on bin/naqsha as it is in the repo, then on a
+# release's one file (build/release), so a release is tested as it ships.
 on:
   pull_request:
   push:
@@ -7,11 +9,24 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    # macOS runs the program under its own bash, 3.2, as a Woodpecker agent there would.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            bash: ""
+          - os: macos-15
+            bash: /bin/bash
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
-        run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash
+        if: runner.os == 'Linux'
+        run: shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
+      - name: Install yq (macOS)
+        if: runner.os == 'macOS'
+        run: command -v yq || brew install yq
       - name: Install jsonschema
         run: npm install --global @sourcemeta/jsonschema
       - name: Set up bats
@@ -20,4 +35,12 @@ jobs:
       - name: Tests
         env:
           BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+          NAQSHA_TEST_BASH: ${{ matrix.bash }}
         run: bats tests
+      - name: Tests on a release's one file
+        env:
+          BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+          NAQSHA_TEST_BASH: ${{ matrix.bash }}
+        run: |
+          build/release 0.0.0 "${RUNNER_TEMP}/naqsha"
+          NAQSHA="${RUNNER_TEMP}/naqsha" bats tests
