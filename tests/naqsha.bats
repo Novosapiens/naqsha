@@ -125,6 +125,46 @@ workflow() {
   assert_output --partial "settings the schema doesn't know: widgets"
 }
 
+@test "machine: the system the step runs on is checked, and a wrong one fails, naming it" {
+  stand_in uname 'echo Darwin'
+  plugin '{"machine": ["darwin"]}'
+  assert_success
+  assert_line 'ready: machine darwin: it is Darwin'
+  plugin '{"machine": ["linux"]}'
+  assert_failure 1
+  assert_line --regexp '^ready: MISSING machine linux: this machine is Darwin\. To fix it: '
+}
+
+@test "machine awake: a way to keep the machine awake passes" {
+  stand_in caffeinate 'exit 0'
+  plugin '{"machine": ["awake"]}'
+  assert_success
+  assert_line 'ready: machine awake: it can be kept awake'
+}
+
+@test "a comma in a path inside a map reaches the plugin whole: Woodpecker hands a map over as JSON" {
+  printf 'x\n' >"${WS}/a,b.conf"
+  plugin '{"configs": {"tool": "a,b.conf"}}'
+  assert_success
+  assert_line 'ready: config tool: a,b.conf is in the checkout'
+}
+
+@test "lint fails on a top-level list item with a comma, which Woodpecker would hand over as two" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      files: ["a,b.txt", ok.txt]
+      configs: {tool: "c,d.conf"}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^test\.yml: the ready step's files has an item with a comma \(a,b\.txt\): Woodpecker joins"
+  refute_output --partial 'c,d.conf'
+}
+
 @test "explain lists every workflow's steps with their needs, each config a link to its file" {
   workflow test 'labels: {lane: ci}
 steps:
@@ -240,6 +280,8 @@ steps:
     at=$(command -v "${t}") || fail "no ${t} for the test"
     ln -s "${at}" "${tools}/${t}"
   done
+  # jsonschema from npm is a node script: its interpreter comes with it.
+  if head -1 "$(command -v jsonschema)" | grep -q node; then ln -s "$(command -v node)" "${tools}/node"; fi
   workflow test 'steps:
   - name: ready
     image: naqsha

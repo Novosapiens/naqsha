@@ -60,6 +60,7 @@ Each secret the steps after `ready` get goes under `secrets`, under the variable
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
+So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
 
 ## An extension
@@ -92,6 +93,8 @@ A container image for the Docker and Kubernetes backends is to come.
 ## Tests
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
+With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
+`tests/local-ci` runs what CI runs, on this machine: ShellCheck, then the tests under the bash on `PATH` and under macOS's `/bin/bash`. It fetches its tools into `.cache/local-ci` the first time it runs. `tests/local-ci --install` runs it before each `git push` from your clone.
 
 ## License
 
