@@ -634,3 +634,156 @@ EXT
   refute_line --partial 'does:'
   assert_line '    config bazel: [.bazelrc](https://example.test/r/.bazelrc)'
 }
+
+# ci_ext: an extension that names paths of its own: a directory and a file.
+ci_ext() {
+  mkdir -p "${WS}/tools" "${WS}/ci/steps"
+  cat >"${WS}/tools/ci-ext" <<'EXT'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {}}' ;;
+  paths) printf '%s\n' ci/steps/ ./dagger.lock ;;
+  *) exit 2 ;;
+esac
+EXT
+  chmod +x "${WS}/tools/ci-ext"
+}
+
+@test "paths lists what the CI process depends on: the map, each file a need names, the extension and its own paths" {
+  ci_ext
+  mkdir -p "${WS}/schemas"
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      configs: {bazel: [.bazelrc, ci/bazelrc], shellcheck: .shellcheckrc}
+      files: ["odd[1].txt", schemas]
+      settings: {file: config.json, schema: config.schema.json, keys: [a]}
+      extension: tools/ci-ext
+      hints: {files: [notes.md]}
+  - name: test
+    image: bash
+    commands: [make test]'
+  workflow other 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs the rest., configs: {bazel: .bazelrc}, extension: ./ext}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_success
+  assert_output '.bazelrc
+.shellcheckrc
+.woodpecker/**
+ci/bazelrc
+ci/steps/**
+config.json
+config.schema.json
+dagger.lock
+ext
+notes.md
+odd\[1\].txt
+schemas/**
+tools/ci-ext'
+}
+
+@test "touches says whether a change touches the CI process, from the paths given or Woodpecker's CI_PIPELINE_FILES" {
+  ci_ext
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs the tests., configs: {bazel: .bazelrc}, extension: tools/ci-ext}
+  - name: test
+    image: bash
+    commands: [make test]'
+  cd "${WS}"
+  run "${NQ}" touches README.md src/main.c
+  assert_failure 1
+  assert_output "naqsha touches: none of the 2 changed paths is the CI process's"
+  run "${NQ}" touches README.md ci/steps/Dockerfile
+  assert_success
+  assert_output "naqsha touches: ci/steps/Dockerfile is the CI process's (ci/steps/**)"
+  CI_PIPELINE_FILES='["src/main.c", ".woodpecker/test.yml"]' run "${NQ}" touches
+  assert_success
+  assert_output "naqsha touches: .woodpecker/test.yml is the CI process's (.woodpecker/**)"
+  CI_PIPELINE_FILES='[]' run "${NQ}" touches
+  assert_success
+  assert_output --partial 'no list of the changed paths'
+}
+
+@test "lint fails on a trigger: ci-changes workflow whose when isn't the CI process's paths, and paths --write sets it" {
+  workflow test '# The map check: nightly, and when CI changes.
+when:
+  - event: cron
+    cron: nightly
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Checks the map.
+      trigger: ci-changes
+      configs: {bazel: .bazelrc}
+      why: {configs: {bazel: Bazel builds the tests.}}
+  - name: test
+    image: bash
+    commands: [make test]  # the slow one'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "test.yml: its ready step says trigger: ci-changes, but its when has no push or pull_request event, so a change to the CI process doesn't run it: add one with path.include the CI process's paths (naqsha paths --write sets it)"
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  assert_success
+  assert_output 'naqsha paths: test.yml runs on a push or pull request only when it changes one of 2 paths'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run grep -c -e '^# The map check' -e 'cron: nightly' -e '# the slow one' "${WS}/.woodpecker/test.yml"
+  assert_output 3
+  run yq -o=json -I=0 '.when' "${WS}/.woodpecker/test.yml"
+  assert_output '[{"event":"cron","cron":"nightly"},{"event":["push","pull_request"],"path":{"include":[".bazelrc",".woodpecker/**"]}}]'
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  assert_success
+  assert_output ''
+  # A need added without its path: lint names it; one the list has that isn't a need: too.
+  yq -i '.steps[0].settings.files = ["a.txt"] | .steps[0].settings.why.files = {"a.txt": "the tests read it"}
+    | .when[1].path.include += ["old.txt"]' "${WS}/.woodpecker/test.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "test.yml: a when on push or pull_request doesn't have the CI process's paths as its path.include; it lacks a.txt; it names old.txt, not the CI process's (naqsha paths --write sets it)"
+}
+
+@test "lint fails on a trigger: ci-changes workflow with no when, which runs on every change" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Checks the map., trigger: ci-changes}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output --regexp "^test\.yml: its ready step says trigger: ci-changes, but it has no when, so it runs on every change"
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  run yq -o=json -I=0 '.when' "${WS}/.woodpecker/test.yml"
+  assert_output '[{"event":["push","pull_request"],"path":{"include":[".woodpecker/**"]}},{"event":["cron","manual"]}]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "explain says a trigger: ci-changes workflow runs only when the CI process changes; the plugin takes trigger and hands the extension none" {
+  workflow test 'when: [{event: [push, pull_request], path: {include: [.woodpecker/**]}}]
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Checks the map., trigger: ci-changes}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  runs on a push or pull request only when it changes the CI process (trigger: ci-changes; naqsha paths)'
+  plugin '{"does": "Checks the map.", "trigger": "ci-changes", "extension": "./ext", "widgets": ["here"]}'
+  assert_success
+  assert_line 'ready: widget:here: ok'
+  assert_line 'ready: test has all it needs'
+}
