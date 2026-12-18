@@ -1,0 +1,48 @@
+name: release
+# Push a tag like v1.2.3 to release that version: the tests run on its one file, then the GitHub
+# release gets the file (naqsha, the program with its schema inside), and the plugin's image is
+# published as ghcr.io/novosapiens/naqsha:v1.2.3 and :latest. A release already made (by hand,
+# with build/release) keeps its file; the job then only adds the image.
+# The file downloads from a stable URL:
+#   https://github.com/Novosapiens/naqsha/releases/download/v1.2.3/naqsha
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+  packages: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install jsonschema
+        run: npm install --global @sourcemeta/jsonschema
+      - name: Set up bats
+        id: bats
+        uses: bats-core/bats-action@3.0.1
+      - name: Build the release's one file
+        run: build/release "${GITHUB_REF_NAME#v}" dist/naqsha
+      - name: Tests on it
+        env:
+          BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+        run: NAQSHA="${PWD}/dist/naqsha" bats tests
+      - name: Make the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 \
+            || gh release create "${GITHUB_REF_NAME}" dist/naqsha --generate-notes --verify-tag
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          labels: org.opencontainers.image.source=https://github.com/Novosapiens/naqsha
+          tags: |
+            ghcr.io/novosapiens/naqsha:${{ github.ref_name }}
+            ghcr.io/novosapiens/naqsha:latest

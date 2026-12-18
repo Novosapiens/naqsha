@@ -1,4 +1,6 @@
 name: test
+# The tests, on each pull request and on main: on bin/naqsha as it is in the repo, then on a
+# release's one file (build/release), so a release is tested as it ships.
 on:
   pull_request:
   push:
@@ -11,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
-        run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash
+        run: shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash
       - name: Install jsonschema
         run: npm install --global @sourcemeta/jsonschema
       - name: Set up bats
@@ -21,3 +23,9 @@ jobs:
         env:
           BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
         run: bats tests
+      - name: Tests on a release's one file
+        env:
+          BATS_LIB_PATH: ${{ steps.bats.outputs.lib-path }}
+        run: |
+          build/release 0.0.0 "${RUNNER_TEMP}/naqsha"
+          NAQSHA="${RUNNER_TEMP}/naqsha" bats tests

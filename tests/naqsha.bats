@@ -10,7 +10,8 @@ load helpers
 
 setup() {
   naqsha_setup
-  NQ="${NAQSHA_ROOT}/bin/naqsha"
+  # NAQSHA: the program under test, a release's one file when CI sets it; else the repo's.
+  NQ="${NAQSHA:-${NAQSHA_ROOT}/bin/naqsha}"
   ln -s "${BATS_TEST_DIRNAME}/fake-curl" "${BATS_TEST_TMPDIR}/bin/curl"
   export FAKE_CURL_RULES="${BATS_TEST_TMPDIR}/curl-rules" FAKE_CURL_LOG="${BATS_TEST_TMPDIR}/curl-log"
   : >"${FAKE_CURL_RULES}"
@@ -236,7 +237,7 @@ steps:
   mkdir -p "${alone}/naqsha"
   cp -RL "${NAQSHA_ROOT}/bin" "${NAQSHA_ROOT}/schema" "${alone}/naqsha/"
   # Only the tools it names (bash, jq, yq, jsonschema, git, curl) and the system's basic ones.
-  for t in bash jq yq jsonschema git curl dirname mktemp cat sed rm uname; do
+  for t in bash jq yq jsonschema git curl dirname mktemp cat sed grep rm uname; do
     at=$(command -v "${t}") || fail "no ${t} for the test"
     ln -s "${at}" "${tools}/${t}"
   done
@@ -256,4 +257,48 @@ steps:
   run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha/bin/naqsha" explain "${WS}/.woodpecker"
   assert_success
   assert_line '    config bazel: [.bazelrc](.bazelrc)'
+}
+
+@test "a release is one file that runs alone, as the plugin and as each command" {
+  local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools" t at
+  mkdir -p "${alone}" "${tools}"
+  "${NAQSHA_ROOT}/build/release" 1.2.3 "${alone}/naqsha"
+  for t in bash jq yq jsonschema git curl dirname mktemp cat sed grep rm uname; do
+    at=$(command -v "${t}") || fail "no ${t} for the test"
+    ln -s "${at}" "${tools}/${t}"
+  done
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {configs: {bazel: .bazelrc}, extension: ./ext, widgets: [here]}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run env -i PATH="${tools}" HOME="${HOME}" CI_WORKSPACE="${WS}" PLUGIN_CONFIGS='{"bazel": ".bazelrc"}' \
+    "${tools}/bash" "${alone}/naqsha"
+  assert_success
+  assert_line 'ready: config bazel: .bazelrc is in the checkout'
+  run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha" version
+  assert_output 1.2.3
+}
+
+@test "a release carries the repo's schema unchanged, and the repo's copy says it is dev" {
+  local out="${BATS_TEST_TMPDIR}/naqsha"
+  "${NAQSHA_ROOT}/build/release" 1.2.3 "${out}"
+  run "${out}" schema
+  assert_success
+  run diff <(jq -S . <<<"${output}") <(jq -S . "${NAQSHA_ROOT}/schema/settings.schema.json")
+  assert_success
+  run "${NAQSHA_ROOT}/bin/naqsha" version
+  assert_output dev
+}
+
+@test "a release isn't built without a version like 1.2.3" {
+  run "${NAQSHA_ROOT}/build/release" v1 "${BATS_TEST_TMPDIR}/naqsha"
+  assert_failure 2
+  assert_output --partial usage
+  assert [ ! -e "${BATS_TEST_TMPDIR}/naqsha" ]
 }

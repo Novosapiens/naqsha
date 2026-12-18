@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# build/release <version> <out>: writes the release's one file to <out>: bin/naqsha with its
+# version set and schema/settings.schema.json after its last line, so the program runs alone.
+set -euo pipefail
+
+[[ $# -eq 2 && $1 =~ ^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.-]+)?$ ]] \
+  || { echo "usage: build/release <version, as 1.2.3> <out>" >&2; exit 2; }
+version=$1 out=$2
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+grep -qx 'NAQSHA_VERSION=dev' "${root}/bin/naqsha" \
+  || { echo "build/release: bin/naqsha has no NAQSHA_VERSION=dev line to set" >&2; exit 1; }
+jq -e 'type == "object"' "${root}/schema/settings.schema.json" >/dev/null \
+  || { echo "build/release: schema/settings.schema.json isn't a JSON object" >&2; exit 1; }
+
+{
+  sed "s/^NAQSHA_VERSION=dev\$/NAQSHA_VERSION=${version}/" "${root}/bin/naqsha"
+  echo __NAQSHA_SCHEMA__
+  cat "${root}/schema/settings.schema.json"
+} >"${out}"
+chmod +x "${out}"
