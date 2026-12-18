@@ -7,15 +7,21 @@ steps:
     image: naqsha
     settings:
       configs: {shellcheck: .shellcheckrc}
-      files: [schema/settings.schema.json, tests/fake-curl, tests/helpers.bash, tests/bash-3.2]
+      files: [schema/settings.schema.json, build/release, tests/fake-curl, tests/helpers.bash, tests/bash-3.2]
   - name: shellcheck
     image: bash
     commands:
-      - shellcheck bin/naqsha tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
+      - shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
   - name: tests
     image: bash
     commands:
       - bats tests
+  # The tests again on a release's one file, so a release is tested as it ships.
+  - name: tests-release
+    image: bash
+    commands:
+      - build/release 0.0.0 .cache/naqsha-release
+      - NAQSHA="$${PWD}/.cache/naqsha-release" bats tests
   - name: tests-bash-3.2
     image: bash
     commands:

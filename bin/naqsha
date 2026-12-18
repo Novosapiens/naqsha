@@ -2,8 +2,8 @@
 # naqsha: Naqsha, a CI map for Woodpecker. A workflow's first step, ready, is a Woodpecker
 # plugin step whose settings say what the steps after it need; this program is that plugin, and the
 # command that prints and checks the map. Its one statement of the format is
-# schema/settings.schema.json; README.md is its reference.
-#
+# schema/settings.schema.json; README.md is its reference. A release is this one file, with the
+# schema after its last line (build/release); run from the repo, it reads schema/.
 #   naqsha            as a plugin (no arguments): reads its settings from the PLUGIN_* variables
 #                     Woodpecker gives it, checks each need in the checkout (CI_WORKSPACE, else this
 #                     folder), and exits 1 when one is missing, naming each, so Woodpecker starts no
@@ -17,6 +17,7 @@
 #                     are what the schema allows; exits 1 when one isn't
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
+#   naqsha version    the release's version (dev, run from the repo)
 #
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
 # placeholder setting's value), services given as a URL (they answer) and images given with a
@@ -33,8 +34,13 @@
 # shellcheck disable=SC2016,SC2310,SC2311 # $ in single quotes is jq's; no set -e here: each function's status is read where it is called
 set -uo pipefail
 
-NQ_HOME=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# The release's version; build/release writes it.
+NAQSHA_VERSION=dev
+NQ_SELF=${BASH_SOURCE[0]}
+NQ_HOME=$(cd "$(dirname "${NQ_SELF}")/.." && pwd)
 NQ_SCHEMA="${NQ_HOME}/schema/settings.schema.json"
+# In a release, the schema follows this line, the file's last but the schema's.
+NQ_MARK=__NAQSHA_SCHEMA__
 # Seconds a service or a registry gets to answer.
 NQ_ANSWER_SECONDS=${NAQSHA_ANSWER_SECONDS:-15}
 
@@ -43,8 +49,20 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,20p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
+}
+
+# nq_own_schema: the schema this program carries: after the marker line in a release, else the
+# file in schema/.
+nq_own_schema() {
+  if grep -qx "${NQ_MARK}" "${NQ_SELF}" 2>/dev/null; then
+    sed "1,/^${NQ_MARK}\$/d" "${NQ_SELF}"
+  elif [[ -f ${NQ_SCHEMA} ]]; then
+    cat "${NQ_SCHEMA}"
+  else
+    nq_fail "no schema: neither a release's (after ${NQ_MARK}) nor ${NQ_SCHEMA}"
+  fi
 }
 
 nq_fail() {
@@ -78,11 +96,11 @@ nq_ext_run() {
 nq_schema() {
   local root=$1 ext=$2 more
   if [[ -z ${ext} ]]; then
-    cat "${NQ_SCHEMA}"
-    return 0
+    nq_own_schema
+    return
   fi
   more=$(nq_ext_run "${root}" "${ext}" schema </dev/null) || nq_fail "the extension (${ext}) gave no schema"
-  jq --argjson more "${more:-null}" '.["$defs"].needs.properties += ($more.properties // {})' "${NQ_SCHEMA}" 2>/dev/null \
+  nq_own_schema | jq --argjson more "${more:-null}" '.["$defs"].needs.properties += ($more.properties // {})' 2>/dev/null \
     || nq_fail "the extension's schema (${ext} schema) isn't a JSON object with properties"
 }
 
@@ -443,6 +461,9 @@ case ${1:-} in
   explain) shift; nq_explain "$@" ;;
   lint) shift; [[ $# -le 1 ]] || nq_usage; nq_lint "$@" ;;
   schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
+  version) echo "${NAQSHA_VERSION}" ;;
   -h | --help | help) nq_usage ;;
   *) nq_usage ;;
 esac
+# A release's schema follows this line, so nothing after it is run.
+exit

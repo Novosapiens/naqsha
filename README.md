@@ -82,25 +82,32 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | `naqsha explain [<dir>] [--base <url>]` | The map: every workflow in `<dir>` (default `.woodpecker`), its steps and their needs, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path |
 | `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, and settings the schema (with the extension's kinds) doesn't allow |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
+| `naqsha version` | Prints the release's version (`dev` in the repo) |
 
 The plugin needs `bash`, `jq`, `git` and `curl`; `explain` and `lint` read the files with [yq](https://github.com/mikefarah/yq), and `lint` checks them with [jsonschema](https://github.com/sourcemeta/jsonschema).
 
 ## Where Woodpecker finds it
 
-On Woodpecker's local backend, which runs steps as processes, a plugin step's `image` is the name of a program on the agent's `PATH`, run in the step's workspace: put `bin/naqsha` (with `schema/` beside it, as in this repo) on the agents' `PATH`.
-A container image for the Docker and Kubernetes backends is to come.
+Each [release](https://github.com/Novosapiens/naqsha/releases) has the program as one file, `naqsha`, with the schema inside it.
+A tag's release job also publishes the plugin's image, `ghcr.io/novosapiens/naqsha:v<version>`.
+
+- On Woodpecker's local backend, which runs steps as processes, a plugin step's `image` is the name of a program on the agent's `PATH`, run in the step's workspace: put the release's `naqsha` there (or `bin/naqsha`, with `schema/` beside it, as in this repo).
+- On the Docker or Kubernetes backend, `image` is the image, `ghcr.io/novosapiens/naqsha:v<version>`.
+
+The step is the ready step when it is named `ready` and its image's name, without registry, tag or digest, is `naqsha`.
 
 ## Tests
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
 With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
+CI runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
 `tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
 
 This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecker/test.yml), and it starts with a `ready` step.
 `tests/local-ci` runs it on this machine:
 1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
 2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
-3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, then again under macOS's `/bin/bash` (`tests/bash-3.2`).
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, and again under macOS's `/bin/bash` (`tests/bash-3.2`).
 
 The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
 `tests/local-ci --install` runs it before each `git push` from your clone.
@@ -109,6 +116,11 @@ What the tests found Woodpecker does:
 - A top-level list of plain values reaches the plugin joined with commas, so an item with a comma arrives as two.
 - A secret Woodpecker doesn't have stops the pipeline before `ready` runs, so `ready`'s secret check is for one that is set but empty, or holds the placeholder.
 - Woodpecker substitutes `${...}` in the file itself, without the secrets, so a step that reads a secret in its shell writes `$${NAME}`.
+
+## Releases
+
+`build/release <version> <out>` writes a release's one file: `bin/naqsha` with its version set and the schema after its last line.
+Pushing a tag `v<version>` runs the release job (`.github/workflows/release.yml`).
 
 ## License
 
