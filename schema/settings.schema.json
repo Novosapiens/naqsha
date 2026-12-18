@@ -2,11 +2,21 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/Novosapiens/naqsha/main/schema/settings.schema.json",
   "title": "Naqsha: a ready step's settings",
-  "description": "What the steps after a workflow's ready step need. The ready step is a Woodpecker plugin step (image: naqsha) and these are its settings. An extension (the extension setting) adds kinds of its own: its schema's properties join these, at the top and under hints.",
+  "description": "What the steps after a workflow's ready step need, what those steps do, and why each need is there. The ready step is a Woodpecker plugin step (image: naqsha) and these are its settings. An extension (the extension setting) adds kinds of its own: its schema's properties join these, at the top and under hints.",
   "type": "object",
   "$ref": "#/$defs/needs",
   "unevaluatedProperties": false,
+  "required": ["does"],
   "properties": {
+    "does": {
+      "description": "What this workflow's steps do: one plain sentence. Said on the map, so that when a system the steps use goes, the map still says what they did with it.",
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "why": {
+      "description": "Why each need is there, in the needs' own shape. A need given as a map's key or a list's item has its reason under that key or item (why.configs.bazel, why.files.<path>, why.secrets.GH_TOKEN); a need given as one value has it under its kind (why.history, why.settings). A hint's reason is under why.hints. naqsha lint fails on a need with no reason, and on a reason that names no need.",
+      "$ref": "#/$defs/why"
+    },
     "extension": {
       "description": "A command, run from the checkout's root, that checks and explains the kinds this schema doesn't know. It is run with schema, check or explain after its own words.",
       "type": "string",
@@ -127,6 +137,16 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
         }
+      }
+    },
+    "why": {
+      "description": "Reasons, each a plain sentence, at the paths of the needs they are for.",
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "pattern": "\\S" },
+          { "$ref": "#/$defs/why" }
+        ]
       }
     },
     "path": {
