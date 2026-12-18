@@ -94,6 +94,7 @@ A container image for the Docker and Kubernetes backends is to come.
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
 With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
+`tests/local-ci` runs what CI runs, on this machine: ShellCheck, then the tests under the bash on `PATH` and under macOS's `/bin/bash`. It fetches its tools into `.cache/local-ci` the first time it runs. `tests/local-ci --install` runs it before each `git push` from your clone.
 
 ## License
 

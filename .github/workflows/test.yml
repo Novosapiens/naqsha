@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: ShellCheck
         if: runner.os == 'Linux'
-        run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash
+        run: shellcheck bin/naqsha tests/fake-curl tests/helpers.bash tests/local-ci
       - name: Install yq (macOS)
         if: runner.os == 'macOS'
         run: command -v yq || brew install yq

@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034,SC2154 # bats sets BATS_*; naqsha.bats reads NAQSHA_ROOT
 # Shared by the tests: bats-support and bats-assert (found on BATS_LIB_PATH), and a bin folder of
 # stand-ins put first on PATH.
 bats_load_library bats-support
