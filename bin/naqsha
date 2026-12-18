@@ -20,10 +20,11 @@
 #
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
 # placeholder setting's value), settings (each key has a value in the config file, or its schema's
-# default, and they are written to one file the steps read), services given as a URL (they answer) and images given with a
-# registry, tag or digest (they can be pulled, with crane, skopeo or docker). options, uses, leaves
-# and alone are said on the map. Every other kind, and a service or image given by a bare name, is
-# the extension's: the command the extension setting names, run from the checkout's root as
+# default, and they are written to one file the steps read), services given as a URL (they answer)
+# and images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
+# docker). options, uses, leaves and alone are said on the map. Every other kind, and a service or
+# image given by a bare name, is the extension's: the command the extension setting names, run
+# from the checkout's root as
 #   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
 #   <extension> check     reads {needs, hints} as JSON on stdin, prints a line per need, exits 1
 #                         when one is missing and 2 for one it can't read; each secret is in its
@@ -202,9 +203,10 @@ nq_settings() {
   done < <(jq -r '.[] | "\(.key)\t\(.from // "")"' <<<"${got}" || true)
   [[ ${missing} -eq 0 ]] || return 0
   dir=$(dirname "${root}/${to}")
-  mkdir -p "${dir}" \
-    && jq 'map({key, value}) | from_entries' <<<"${got}" >"${root}/${to}" \
-    || { nq_missing "settings file ${to}" "it couldn't be written" "Check the workspace can be written to."; return 0; }
+  if ! mkdir -p "${dir}" || ! jq 'map({key, value}) | from_entries' <<<"${got}" >"${root}/${to}"; then
+    nq_missing "settings file ${to}" "it couldn't be written" "Check the workspace can be written to."
+    return 0
+  fi
   count=$(jq length <<<"${got}")
   nq_ok "settings ${to}" "${count} from ${file}, for the steps after ready"
 }
