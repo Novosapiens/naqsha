@@ -17,6 +17,10 @@
       "description": "Why each need is there, in the needs' own shape. A need given as a map's key or a list's item has its reason under that key or item (why.configs.bazel, why.files.<path>, why.secrets.GH_TOKEN); a need given as one value has it under its kind (why.history, why.settings). A hint's reason is under why.hints. naqsha lint fails on a need with no reason, and on a reason that names no need.",
       "$ref": "#/$defs/why"
     },
+    "trigger": {
+      "description": "ci-changes: the workflow runs on a push or pull request only when it changes the CI process: its when's path.include for those events is what naqsha paths prints (naqsha paths --write sets it), and naqsha lint fails when it isn't. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
+      "enum": ["ci-changes"]
+    },
     "extension": {
       "description": "A command, run from the checkout's root, that checks and explains the kinds this schema doesn't know. It is run with schema, check or explain after its own words.",
       "type": "string",

@@ -17,6 +17,14 @@
 #                     are what the schema allows, that it says what the workflow does and why each
 #                     need is there, and that each secret a later step gets is in its secrets;
 #                     exits 1 when one isn't
+#   naqsha paths [<dir>] [--write]
+#                     the paths the CI process depends on, as globs, one a line: <dir> itself,
+#                     each file a ready step's needs name, the extension's command and the paths it
+#                     names; with --write, set as path.include of each workflow whose ready step
+#                     says trigger: ci-changes, on its push and pull_request events
+#   naqsha touches [<dir>] [<path>...]
+#                     whether a change touches the CI process: exits 0 when one of the changed
+#                     paths (else Woodpecker's CI_PIPELINE_FILES) is one of naqsha paths, else 1
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
 #   naqsha version    the release's version (dev, run from the repo)
@@ -38,6 +46,8 @@
 #                         when one is missing and 2 for one it can't read; each secret is in its
 #                         environment, under its name
 #   <extension> explain   reads the same, prints a line per need, for the map
+#   <extension> paths     (optional) prints the paths, as globs, a line each, that the CI process
+#                         depends on and only it knows; a directory ending in / stands for all in it
 # Exits 2 for settings it can't read, or a tool it can't run (yq to read the files, jsonschema to
 # check them against the schema). It uses bash, jq, git and curl.
 # shellcheck disable=SC2016,SC2310,SC2311 # $ in single quotes is jq's; no set -e here: each function's status is read where it is called
@@ -58,7 +68,7 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,24p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,33p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -130,7 +140,7 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .hints, .does, .why)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .hints, .does, .why, .trigger)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -140,10 +150,22 @@ NQ_JQ='
       elif type == "object" then keys[] | [$k, .]
       elif type == "array" then .[] | [$k, tostring]
       else [$k] end;
-  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .hints) | nq_kind_paths),
+  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
-  def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;'
+  def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
+  def nq_files: (., .hints // {}) | (.configs // {} | .[] | if type == "array" then .[] else . end),
+    (.files // [] | .[]), (.settings // {} | .file, .schema) | strings;
+  def nq_trigger: (nq_steps) as $s | $s != [] and ($s[0] | nq_is_ready) and ($s[0].settings.trigger // "") == "ci-changes";
+  def nq_when_items: (.when // null) | if . == null then [] elif type == "array" then . else [.] end;
+  def nq_on_change: (.event // null) | if . == null then true
+    else [.] | flatten | any(. == "push" or . == "pull_request") end;
+  def nq_includes: (.path // null) | if type == "object" then .include // null else . end
+    | if . == null then [] elif type == "array" then . else [.] end | map(tostring) | unique;
+  def nq_when_with($paths): nq_when_items as $w
+    | if $w == [] then [{event: ["push", "pull_request"], path: {include: $paths}}, {event: ["cron", "manual"]}]
+      elif [$w[] | select(nq_on_change)] == [] then $w + [{event: ["push", "pull_request"], path: {include: $paths}}]
+      else [$w[] | if nq_on_change then .path = ((.path | if type == "object" then . else {} end) + {include: $paths}) else . end] end;'
 
 # nq_from_env <schema>: the settings Woodpecker handed the plugin, as one JSON object, read back
 # from its PLUGIN_<NAME> variables by the schema: a list Woodpecker joined with commas is split, a
@@ -426,11 +448,116 @@ nq_read() {
   printf '%s\n' "${docs[@]}" | jq -sc .
 }
 
+# nq_glob <root> <path> <literal>: a path as a glob for Woodpecker's path condition: without its
+# ./, a directory (ending in /, or one in the checkout) as all in it; a literal path (true) has
+# its glob characters escaped.
+nq_glob() {
+  local root=$1 path=$2
+  while [[ ${path} == ./* ]]; do path=${path#./}; done
+  [[ -n ${path} && ${path} != . ]] || return 0
+  if [[ $3 == true ]]; then
+    path=$(printf '%s' "${path}" | sed 's/[][*?{}\\]/\\&/g')
+  fi
+  if [[ ${path} == */ ]]; then path+='**'
+  elif [[ $3 == true && -d "${root}/${path}" ]]; then path+='/**'; fi
+  printf '%s\n' "${path}"
+}
+
+# nq_paths_json <dir> <flows>: the paths the CI process depends on, as one sorted JSON array of
+# globs: <dir> itself, each file every ready step's needs and hints name (configs, files, the
+# settings' file and schema), each word of an extension's command that is a file in the checkout,
+# and the paths the extension names (<extension> paths; one that doesn't know the word names none).
+nq_paths_json() {
+  local dir=$1 flows=$2 root ext word words path
+  root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
+  {
+    nq_glob "${root}" "${dir##*/}/" false
+    while IFS= read -r path; do
+      [[ -z ${path} ]] || nq_glob "${root}" "${path}" true
+    done < <(jq -r "${NQ_JQ}"' .[] | (.doc // {} | nq_steps) | select(. != [] and (.[0] | nq_is_ready))
+      | .[0].settings // {} | nq_files' <<<"${flows}" || true)
+    while IFS= read -r ext; do
+      [[ -n ${ext} ]] || continue
+      read -ra words <<<"${ext}"
+      for word in "${words[@]}"; do
+        [[ -f "${root}/${word}" ]] && nq_glob "${root}" "${word}" true
+      done
+      while IFS= read -r path; do
+        [[ -z ${path} ]] || nq_glob "${root}" "${path}" false
+      done < <(nq_ext_run "${root}" "${ext}" paths </dev/null 2>/dev/null || true)
+    done < <(jq -r "${NQ_JQ}"' [.[] | (.doc // {} | nq_steps) | select(. != [] and (.[0] | nq_is_ready))
+      | .[0].settings.extension // empty | strings] | unique[]' <<<"${flows}" || true)
+  } | jq -Rsc 'split("\n") | map(select(. != "")) | unique'
+}
+
+# nq_paths <dir> [--write]: the paths, a line each; with --write, set as path.include of each
+# push and pull_request event of each workflow whose ready step says trigger: ci-changes.
+nq_paths() {
+  local dir=.woodpecker write=false flows paths count file when
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --write) write=true; shift ;;
+      -*) nq_usage ;;
+      *) dir=${1%/}; shift ;;
+    esac
+  done
+  flows=$(nq_read "${dir}") || exit 2
+  paths=$(nq_paths_json "${dir}" "${flows}")
+  if ! ${write}; then
+    jq -r '.[]' <<<"${paths}"
+    return 0
+  fi
+  count=$(jq length <<<"${paths}")
+  while IFS=$'\t' read -r file when; do
+    [[ -n ${file} ]] || continue
+    NQ_WHEN=${when} yq -i '.when = (strenv(NQ_WHEN) | from_json) | (.when | ...) style=""' "${dir}/${file}" \
+      || nq_fail "couldn't write ${file}'s when"
+    echo "naqsha paths: ${file} runs on a push or pull request only when it changes one of ${count} paths"
+  done < <(jq -r --argjson paths "${paths}" "${NQ_JQ}"' .[] | select(.doc // {} | nq_trigger)
+    | (.doc | nq_when_with($paths)) as $w | select($w != (.doc | nq_when_items))
+    | "\(.file)\t\($w | tojson)"' <<<"${flows}" || true)
+}
+
+# nq_touches <dir> [<path>...]: exits 0 when one of the changed paths (else the JSON list in
+# CI_PIPELINE_FILES, Woodpecker's) is one of the CI process's paths, naming each; 1 when none is.
+# No list of changed paths, or an empty one, counts as touching it, as Woodpecker's on_empty does.
+nq_touches() {
+  local dir=.woodpecker flows paths glob changed=() path hit=false
+  if [[ $# -gt 0 && -d $1 ]]; then dir=${1%/}; shift; fi
+  if [[ $# -gt 0 ]]; then
+    changed=("$@")
+  elif [[ -n ${CI_PIPELINE_FILES:-} ]]; then
+    while IFS= read -r path; do
+      [[ -z ${path} ]] || changed+=("${path}")
+    done < <(jq -r '.[]? | strings' <<<"${CI_PIPELINE_FILES}" 2>/dev/null || true)
+  fi
+  if [[ ${#changed[@]} -eq 0 ]]; then
+    echo "naqsha touches: no list of the changed paths, so it counts as changing the CI process"
+    return 0
+  fi
+  flows=$(nq_read "${dir}") || exit 2
+  paths=$(nq_paths_json "${dir}" "${flows}")
+  for path in "${changed[@]}"; do
+    while IFS= read -r glob; do
+      # A glob's ** as bash's *: it matches across /, so it may count more as CI, never less.
+      # shellcheck disable=SC2053 # the glob is a pattern
+      if [[ ${path#./} == ${glob} ]]; then
+        echo "naqsha touches: ${path} is the CI process's (${glob})"
+        hit=true
+        break
+      fi
+    done < <(jq -r '.[]' <<<"${paths}" || true)
+  done
+  ${hit} && return 0
+  echo "naqsha touches: none of the ${#changed[@]} changed paths is the CI process's"
+  return 1
+}
+
 # nq_lint <dir>: each workflow with a clone starts with the ready step, followed by another step,
 # and the ready step's settings are what the schema (and its extension's) allows, say what the
 # workflow does, and give each need a reason under why, and no reason a need it doesn't have.
 nq_lint() {
-  local dir=${1:-.woodpecker} root flows problems=() line file settings ext schema instance said n=0
+  local dir=${1:-.woodpecker} root flows problems=() line file settings ext schema instance said paths n=0
   dir=${dir%/}
   root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
   flows=$(nq_read "${dir}") || exit 2
@@ -470,6 +597,22 @@ nq_lint() {
          $r.why | paths(scalars) | . as $q | select(any($needs[]; . == $q) | not)
          | "\($f): the ready step'"'"'s why.\(nq_path_name) names no need it has: take it off why, or add the need"
        else empty end)' <<<"${flows}" || true)
+  # A workflow whose ready step says trigger: ci-changes runs on a push or pull request only when it
+  # changes the CI process: its path.include there is naqsha paths, so a need added or taken off
+  # (or a path the extension adds) without it is caught here.
+  if jq -e "${NQ_JQ}"' any(.[]; .doc // {} | nq_trigger)' <<<"${flows}" >/dev/null; then
+    paths=$(nq_paths_json "${dir}" "${flows}")
+    while IFS= read -r line; do
+      [[ -n ${line} ]] && problems+=("${line}")
+    done < <(jq -r --argjson paths "${paths}" "${NQ_JQ}"' .[] | .file as $f | select(.doc // {} | nq_trigger)
+      | (.doc | nq_when_items) as $w | " (naqsha paths --write sets it)" as $fix
+      | if $w == [] then "\($f): its ready step says trigger: ci-changes, but it has no when, so it runs on every change: give it a when on push and pull_request with path.include the CI process'"'"'s paths\($fix)"
+        elif [$w[] | select(nq_on_change)] == [] then "\($f): its ready step says trigger: ci-changes, but its when has no push or pull_request event, so a change to the CI process doesn'"'"'t run it: add one with path.include the CI process'"'"'s paths\($fix)"
+        else $w[] | select(nq_on_change) | nq_includes as $inc | select($inc != $paths)
+          | ($paths - $inc | if . != [] then "; it lacks \(join(", "))" else "" end) as $l
+          | ($inc - $paths | if . != [] then "; it names \(join(", ")), not the CI process'"'"'s" else "" end) as $m
+          | "\($f): a when on push or pull_request doesn'"'"'t have the CI process'"'"'s paths as its path.include\($l)\($m)\($fix)" end' <<<"${flows}" || true)
+  fi
   schema=$(mktemp) || nq_fail "couldn't make a temporary file"
   instance=$(mktemp) || nq_fail "couldn't make a temporary file"
   while IFS=$'\t' read -r file settings; do
@@ -560,7 +703,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.machine // [] | .[] | "machine: \(.)\($w)\(because($r; $at + ["machine", .]))"),
       ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
-      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .hints, .does, .why, .extension, .placeholder)
+      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .hints, .does, .why, .extension, .placeholder, .trigger)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -570,6 +713,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$s[].name] | join(", "))",
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
+    (if $d | nq_trigger then "line\t  runs on a push or pull request only when it changes the CI process (trigger: ci-changes; naqsha paths)" else empty end),
     ([$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
       | select(.value | type == "object" and has("from_secret"))
       | "line\t  step \($n): secret \(.key), Woodpecker'"'"'s \(.value.from_secret)"] | unique[]),
@@ -604,8 +748,9 @@ Before you change, debug or run anything in CI:
    anchor. Keep `does`, the one sentence on what the workflow's steps do, true.
 3. Run `naqsha lint` before you commit. It fails on a workflow without a `ready` step first, a
    `ready` step with commands, settings the schema doesn't allow, a `ready` step without `does`, a
-   need with no reason under `why` or a reason with no need, and a secret a step gets that `ready`
-   doesn't list.
+   need with no reason under `why` or a reason with no need, a secret a step gets that `ready`
+   doesn't list, and a workflow with `trigger: ci-changes` whose `when` path list isn't the CI
+   process's paths: `naqsha paths --write` sets it.
 4. When a pipeline fails at `ready`, its log names each missing need and how to fix it. Fix that
    need; don't work around it in the steps after `ready`.
 
@@ -648,6 +793,8 @@ case ${1:-} in
   "") nq_plugin ;;
   explain) shift; nq_explain "$@" ;;
   lint) shift; [[ $# -le 1 ]] || nq_usage; nq_lint "$@" ;;
+  paths) shift; nq_paths "$@" ;;
+  touches) shift; nq_touches "$@" ;;
   schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
   version) echo "${NAQSHA_VERSION}" ;;
   agents) shift; [[ $# -eq 0 ]] || nq_usage; nq_agents ;;

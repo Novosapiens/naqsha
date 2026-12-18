@@ -160,3 +160,28 @@ woodpecker() {
   assert_output --partial 'ready: w has all it needs'
   assert_output --partial 'after ran'
 }
+
+@test "Woodpecker runs a trigger: ci-changes workflow whose when paths --write set, when it can't tell what changed" {
+  printf '%s\n' 'when: [{event: manual}]
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Prints that the step after ready ran.
+      trigger: ci-changes
+      configs: {bazel: .bazelrc}
+      why: {configs: {bazel: the step after ready reads it.}}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]' >"${WS}/.woodpecker/w.yml"
+  run naqsha paths "${WS}/.woodpecker" --write
+  assert_success
+  run naqsha lint "${WS}/.woodpecker"
+  assert_success
+  cd "${WS}" || return 1
+  printf '{}\n' >"${BATS_TEST_TMPDIR}/secrets.yml"
+  run woodpecker-cli exec --backend-engine local --secrets-file "${BATS_TEST_TMPDIR}/secrets.yml" .woodpecker/w.yml
+  assert_success
+  assert_output --partial 'ready: w has all it needs'
+  assert_output --partial 'after ran'
+}
