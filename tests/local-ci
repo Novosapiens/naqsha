@@ -63,7 +63,7 @@ if command -v woodpecker-cli >/dev/null 2>&1; then
   woodpecker-cli exec --backend-engine local .woodpecker/test.yml || failed+=("the pipeline")
 else
   echo "local-ci: no go to build woodpecker-cli: running the pipeline's commands here, and skipping tests/woodpecker.bats" >&2
-  shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 || failed+=(ShellCheck)
+  shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 || failed+=(ShellCheck)
   bats tests || failed+=("tests")
   if ! build/release 0.0.0 .cache/naqsha-release || ! NAQSHA="${PWD}/.cache/naqsha-release" bats tests; then
     failed+=("tests on a release")

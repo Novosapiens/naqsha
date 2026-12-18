@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# build/publish <version> [--image] [--dry-run]: makes release v<version> from this machine, as
+# GitHub Actions never runs for this repo. From a clean checkout of main, as origin has it:
+#   1. writes the release's one file to dist/naqsha (build/release) and runs tests/local-ci, which
+#      tests the program, a release's one file, and the program under macOS's bash 3.2
+#   2. tags v<version> and pushes the tag
+#   3. makes the GitHub release with the file, naqsha, at a stable URL:
+#        https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha
+#   4. with --image, builds the plugin's image (Dockerfile) and pushes it as
+#      ghcr.io/novosapiens/naqsha:v<version> and :latest, with this machine's docker, logged in
+#      to ghcr.io (docker login ghcr.io)
+# With --dry-run it stops after 1, and says what it would do. A step already done (the tag, the
+# release) is kept, so a run that stopped can be run again.
+set -euo pipefail
+
+usage() { echo "usage: build/publish <version, as 1.2.3> [--image] [--dry-run]" >&2; exit 2; }
+version="" image=false dry=false
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --image) image=true ;;
+    --dry-run) dry=true ;;
+    -*) usage ;;
+    *) [[ -z ${version} ]] || usage; version=$1 ;;
+  esac
+  shift
+done
+[[ ${version} =~ ^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || usage
+tag="v${version}" repo=Novosapiens/naqsha registry=ghcr.io/novosapiens/naqsha
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${root}"
+say() { echo "build/publish: $*"; }
+fail() { echo "build/publish: $*" >&2; exit 1; }
+
+# A release is main as origin has it, with nothing changed: what was tested is what ships.
+git fetch -q origin main --tags
+branch=$(git rev-parse --abbrev-ref HEAD)
+[[ ${branch} == main ]] || ${dry} || fail "on ${branch}, not main: a release is made from main"
+changed=$(git status --porcelain --untracked-files=no)
+[[ -z ${changed} ]] || fail "the checkout has changes: commit or drop them first"
+head=$(git rev-parse HEAD)
+main=$(git rev-parse origin/main)
+[[ ${head} == "${main}" ]] || ${dry} || fail "HEAD isn't origin/main: pull or push first"
+if tagged=$(git rev-parse -q --verify "refs/tags/${tag}^{commit}"); then
+  [[ ${tagged} == "${head}" ]] || fail "${tag} is already a tag, of ${tagged}, not of HEAD"
+fi
+
+mkdir -p dist
+build/release "${version}" dist/naqsha
+built=$(dist/naqsha version)
+[[ ${built} == "${version}" ]] || fail "dist/naqsha doesn't say it is ${version}"
+tests/local-ci || fail "tests/local-ci failed: nothing is published"
+
+if ${dry}; then
+  also=""
+  ! ${image} || also=", and push ${registry}:${tag} and :latest"
+  say "dry run: dist/naqsha is ${version}, and the tests passed. Without --dry-run it would push the tag ${tag}, and make the GitHub release with dist/naqsha${also}."
+  exit 0
+fi
+
+if [[ -z ${tagged:-} ]]; then
+  git tag -a "${tag}" -m "Naqsha ${version}"
+  say "tagged ${tag}"
+fi
+git push -q origin "refs/tags/${tag}"
+if gh release view "${tag}" -R "${repo}" >/dev/null 2>&1; then
+  say "the release ${tag} is already there: its file is kept"
+else
+  gh release create "${tag}" dist/naqsha -R "${repo}" --verify-tag --generate-notes
+  say "released ${tag}: https://github.com/${repo}/releases/download/${tag}/naqsha"
+fi
+if ${image}; then
+  docker build --label "org.opencontainers.image.source=https://github.com/${repo}" \
+    -t "${registry}:${tag}" -t "${registry}:latest" .
+  docker push "${registry}:${tag}"
+  docker push "${registry}:latest"
+  say "pushed ${registry}:${tag} and :latest"
+fi
