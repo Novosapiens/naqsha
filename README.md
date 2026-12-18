@@ -94,7 +94,21 @@ A container image for the Docker and Kubernetes backends is to come.
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
 With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
-`tests/local-ci` runs what CI runs, on this machine: ShellCheck, then the tests under the bash on `PATH` and under macOS's `/bin/bash`. It fetches its tools into `.cache/local-ci` the first time it runs. `tests/local-ci --install` runs it before each `git push` from your clone.
+`tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
+
+This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecker/test.yml), and it starts with a `ready` step.
+`tests/local-ci` runs it on this machine:
+1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
+2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, then again under macOS's `/bin/bash` (`tests/bash-3.2`).
+
+The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
+`tests/local-ci --install` runs it before each `git push` from your clone.
+
+What the tests found Woodpecker does:
+- A top-level list of plain values reaches the plugin joined with commas, so an item with a comma arrives as two.
+- A secret Woodpecker doesn't have stops the pipeline before `ready` runs, so `ready`'s secret check is for one that is set but empty, or holds the placeholder.
+- Woodpecker substitutes `${...}` in the file itself, without the secrets, so a step that reads a secret in its shell writes `$${NAME}`.
 
 ## License
 
