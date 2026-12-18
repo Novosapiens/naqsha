@@ -56,11 +56,36 @@ Each secret the steps after `ready` get goes under `secrets`, under the variable
 | `leaves`, `alone` | What the steps leave behind; what only one step may use at a time | Nothing: said on the map |
 | `secrets` | The secrets the steps get, under their variable names | Each is set, and isn't the `placeholder` |
 | `placeholder` | A value a secret holds while it isn't really set | |
+| `settings` | Settings the steps read from the project's config file: `{file, schema, keys, to}` | Each key has a value, the file's or the schema's default; then they are written to `to` for the steps |
 | `hints` | Needs the steps do without, of the kinds above | A missing one is only noted |
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
+
+## Handing the steps their settings
+
+A ready step can hand the steps after it the settings they read, so none of them opens the project's config file itself.
+
+```yaml
+settings:
+  file: .kit/config.json            # a JSON object, in the checkout
+  schema: config.schema.json        # optional: its JSON Schema, whose defaults fill a missing key
+  keys: [ci.engine, ci.bazel, repo] # dotted paths into the file
+  to: .naqsha/settings.json         # optional; this is the default
+```
+
+The plugin looks up each key in the file, and else the `default` the schema gives it, found down its `properties` and through local `$ref`s.
+A key with neither is missing, and the step fails naming it.
+When each has a value, they are written to `to`, a path inside the workspace, as one JSON object by key:
+
+```json
+{"ci.engine": "ssh://box", "ci.bazel": {"jobs": 8}, "repo": "owner/name"}
+```
+
+Woodpecker's steps share the workspace, so each step after ready reads its values there (`jq -r '.["ci.engine"]' .naqsha/settings.json`).
+Naqsha keeps nothing itself: the config file stays the one source of the values, and the file is made anew each run.
+Add `.naqsha/` to `.gitignore`.
 
 ## An extension
 

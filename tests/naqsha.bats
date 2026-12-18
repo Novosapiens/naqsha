@@ -102,6 +102,45 @@ workflow() {
   assert_line --regexp '^ready: MISSING secret GH_TOKEN: it holds only the placeholder \(not-kept\)'
 }
 
+@test "settings hands the steps each key's value, the config file's or its schema's default, as one file" {
+  printf '%s' '{"ci": {"engine": "ssh://box", "fast": false}}' >"${WS}/config.json"
+  printf '%s' '{"properties": {"ci": {"$ref": "#/$defs/ci"}}, "$defs": {"ci": {"properties": {"jobs": {"default": 4}}}}}' >"${WS}/schema.json"
+  plugin '{"settings": {"file": "config.json", "schema": "schema.json", "keys": ["ci.engine", "ci.fast", "ci.jobs"]}}'
+  assert_success
+  assert_line 'ready: setting ci.engine: from config.json'
+  assert_line 'ready: setting ci.jobs: the default schema.json gives'
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"ci.engine":"ssh://box","ci.fast":false,"ci.jobs":4}'
+}
+
+@test "settings writes to the file its to names" {
+  printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
+  plugin '{"settings": {"file": "config.json", "keys": ["repo"], "to": "out/run.json"}}'
+  assert_success
+  run jq -r '.repo' "${WS}/out/run.json"
+  assert_output 'o/r'
+}
+
+@test "a setting with no value and no default fails the ready step, naming it, and nothing is written" {
+  printf '%s' '{"ci": {}}' >"${WS}/config.json"
+  printf '%s' '{"properties": {"ci": {"properties": {"jobs": {"type": "integer"}}}}}' >"${WS}/schema.json"
+  plugin '{"settings": {"file": "config.json", "schema": "schema.json", "keys": ["ci.jobs"]}}'
+  assert_failure 1
+  assert_line --regexp '^ready: MISSING setting ci\.jobs: config\.json has no ci\.jobs, and schema\.json gives no default\. To fix it: Set ci\.jobs in config\.json\.$'
+  assert [ ! -e "${WS}/.naqsha/settings.json" ]
+}
+
+@test "settings with no config file, or a to outside the workspace, fails the ready step" {
+  plugin '{"settings": {"file": "gone.json", "keys": ["repo"]}}'
+  assert_failure 1
+  assert_line --regexp '^ready: MISSING settings gone\.json: the checkout has no gone\.json'
+  printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
+  plugin '{"settings": {"file": "config.json", "keys": ["repo"], "to": "../out.json"}}'
+  assert_failure 1
+  assert_line --regexp '^ready: MISSING settings file \.\./out\.json: it isn.t a path inside the workspace'
+  assert [ ! -e "${BATS_TEST_TMPDIR}/out.json" ]
+}
+
 @test "a setting the schema doesn't know is refused, named, before anything is checked" {
   plugin '{"configs": {"bazel": ".bazelrc"}, "gadgets": ["x"]}'
   assert_failure 2
@@ -136,6 +175,7 @@ steps:
       history: full
       secrets: &secrets
         GH_TOKEN: {from_secret: gh_token}
+      settings: {file: config.json, schema: schema.json, keys: [ci.engine, repo]}
       extension: ./ext
       widgets: [here]
       hints: {services: [https://status.example.test]}
@@ -158,6 +198,7 @@ steps:
   assert_line '    config bazel: [.bazelrc](https://example.test/r/.bazelrc)'
   assert_line '    config bazel: [.github/ci.bazelrc](https://example.test/r/.github/ci.bazelrc)'
   assert_line '    file .mergify.yml: [.mergify.yml](https://example.test/r/.mergify.yml)'
+  assert_line '    settings from [config.json](https://example.test/r/config.json), defaults from [schema.json](https://example.test/r/schema.json), as .naqsha/settings.json: ci.engine, repo'
   assert_line '    service https://status.example.test (the steps run without it)'
   assert_line '    widget here'
   assert_line 'gate (.woodpecker/gate.yml):'
@@ -184,6 +225,7 @@ steps:
     settings:
       configs: {bazel: .bazelrc}
       uses: {runners: 2, cache: 1-5}
+      settings: {file: config.json, keys: [ci.engine]}
       extension: ./ext
       widgets: [here]
   - name: test
@@ -256,4 +298,17 @@ steps:
   run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha/bin/naqsha" explain "${WS}/.woodpecker"
   assert_success
   assert_line '    config bazel: [.bazelrc](.bazelrc)'
+}
+
+@test "lint fails on settings with no keys, naming its workflow" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {settings: {file: config.json}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^test\.yml: the ready step's settings aren't what the schema allows"
 }
