@@ -271,6 +271,85 @@ steps:
   assert_line --regexp '^scripted\.yml: its ready step has commands'
 }
 
+@test "lint fails on a secret a step gets that the ready step's secrets don't list, and passes when they do" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      secrets: &secrets
+        GH_TOKEN: {from_secret: gh_token}
+  - name: test
+    image: bash
+    environment: *secrets
+    commands: [make test]
+  - name: publish
+    image: example.test/publish
+    settings: {token: {from_secret: npm_token}}
+  - name: deploy
+    image: bash
+    environment: {KEY: {from_secret: deploy_key}}
+    commands: [make deploy]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^test\.yml: step publish gets the secret npm_token \(from_secret\), which the ready step's secrets don't list"
+  assert_line --regexp "^test\.yml: step deploy gets the secret deploy_key \(from_secret\)"
+  refute_output --partial gh_token
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      secrets: &secrets
+        GH_TOKEN: {from_secret: gh_token}
+  - name: test
+    image: bash
+    environment: *secrets
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "explain --json gives the map as data for an agent, a secret's value never in it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      configs: {bazel: .bazelrc}
+      secrets:
+        GH_TOKEN: {from_secret: gh_token}
+        RAW: written-in-the-file
+  - name: test
+    image: bash
+    environment: {GH_TOKEN: {from_secret: gh_token}}
+    commands: [make test]'
+  workflow gate 'skip_clone: true
+steps:
+  - name: passed
+    image: bash
+    commands: [echo ok]'
+  run "${NQ}" explain "${WS}/.woodpecker" --json --base https://example.test/r/
+  assert_success
+  refute_output --partial written-in-the-file
+  run jq -c '.base, (.workflows[] | select(.workflow == "test") | .file, .steps, .step_secrets, .ready.before,
+    .ready.settings.configs, .ready.settings.secrets), (.workflows[] | select(.workflow == "gate") | [.clone, .ready])' <<<"${output}"
+  assert_success
+  assert_output '"https://example.test/r/"
+".woodpecker/test.yml"
+["ready","test"]
+[{"step":"test","variable":"GH_TOKEN","from_secret":"gh_token"}]
+["test"]
+{"bazel":".bazelrc"}
+{"GH_TOKEN":{"from_secret":"gh_token"},"RAW":"set in the file"}
+[false,null]'
+}
+
+@test "agents prints what to tell a repo's coding agents: read the map, change it first, lint" {
+  run "${NQ}" agents
+  assert_success
+  assert_line '## CI: read the map first'
+  assert_output --partial 'naqsha explain --json'
+  assert_output --partial 'naqsha lint'
+}
+
 @test "the program runs from a copy of its own folder alone, with nothing of the repo around it" {
   local alone="${BATS_TEST_TMPDIR}/alone" tools="${BATS_TEST_TMPDIR}/tools"
   mkdir -p "${alone}" "${tools}"
