@@ -240,7 +240,7 @@ A release is made from this machine, with `build/publish <version> [--image] [--
 1. It writes the release's one file to `dist/naqsha` and runs `tests/local-ci`; when a test fails, nothing is published.
 2. It tags `v<version>` and pushes the tag.
 3. It makes the GitHub release (`gh release create`) with the file, `naqsha`, at a stable URL: `https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha`.
-4. With `--image`, it builds the plugin's image (`Dockerfile`) and pushes it as `ghcr.io/novosapiens/naqsha:v<version>` and `:latest`, with this machine's `docker`, logged in to `ghcr.io`.
+4. With `--image`, it builds the plugin's image (`Dockerfile`) for `linux/amd64` and `linux/arm64`, and pushes it as `ghcr.io/novosapiens/naqsha:v<version>` and `:latest`, with this machine's `docker`, logged in to `ghcr.io`.
 
 `--dry-run` stops after the tests and says what it would do. A step already done (the tag, the release) is kept, so a run that stopped can be run again.
 

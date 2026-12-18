@@ -6,9 +6,9 @@
 #   2. tags v<version> and pushes the tag
 #   3. makes the GitHub release with the file, naqsha, at a stable URL:
 #        https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha
-#   4. with --image, builds the plugin's image (Dockerfile) and pushes it as
-#      ghcr.io/novosapiens/naqsha:v<version> and :latest, with this machine's docker, logged in
-#      to ghcr.io (docker login ghcr.io)
+#   4. with --image, builds the plugin's image (Dockerfile) for linux/amd64 and linux/arm64 and
+#      pushes it as ghcr.io/novosapiens/naqsha:v<version> and :latest, with this machine's docker
+#      (buildx), logged in to ghcr.io (docker login ghcr.io)
 # With --dry-run it stops after 1, and says what it would do. A step already done (the tag, the
 # release) is kept, so a run that stopped can be run again.
 set -euo pipefail
@@ -69,9 +69,12 @@ else
   say "released ${tag}: https://github.com/${repo}/releases/download/${tag}/naqsha"
 fi
 if ${image}; then
-  docker build --label "org.opencontainers.image.source=https://github.com/${repo}" \
+  # For linux/amd64 and linux/arm64 both, whatever this machine is: with a builder of its own, as
+  # docker's default one can't push an image for more than one platform.
+  docker buildx inspect naqsha-publish >/dev/null 2>&1 \
+    || docker buildx create --name naqsha-publish --driver docker-container >/dev/null
+  docker buildx build --builder naqsha-publish --platform linux/amd64,linux/arm64 --push \
+    --label "org.opencontainers.image.source=https://github.com/${repo}" \
     -t "${registry}:${tag}" -t "${registry}:latest" .
-  docker push "${registry}:${tag}"
-  docker push "${registry}:latest"
-  say "pushed ${registry}:${tag} and :latest"
+  say "pushed ${registry}:${tag} and :latest, for linux/amd64 and linux/arm64"
 fi
