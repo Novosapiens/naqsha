@@ -202,7 +202,7 @@ The map is the one place a repo's CI says what it needs, so an agent that change
 ## Where Woodpecker finds it
 
 Each [release](https://github.com/Novosapiens/naqsha/releases) has the program as one file, `naqsha`, with the schema inside it.
-A tag's release job also publishes the plugin's image, `ghcr.io/novosapiens/naqsha:v<version>`.
+A release made with `--image` also has the plugin's image, `ghcr.io/novosapiens/naqsha:v<version>` (see [Releases](#releases)).
 
 - On Woodpecker's local backend, which runs steps as processes, a plugin step's `image` is the name of a program on the agent's `PATH`, run in the step's workspace: put the release's `naqsha` there (or `bin/naqsha`, with `schema/` beside it, as in this repo).
 - On the Docker or Kubernetes backend, `image` is the image, `ghcr.io/novosapiens/naqsha:v<version>`.
@@ -212,10 +212,12 @@ The step is the ready step when it is named `ready` and its image's name, withou
 ## Tests
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
-With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; CI runs them so on macOS.
-CI runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
+With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; `tests/local-ci` runs them so on macOS.
+`tests/local-ci` runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
 `tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
 
+This repo has no hosted CI: GitHub Actions doesn't run for it, so a pull request's checks on GitHub are none.
+`tests/local-ci` is its CI, run before a merge and before a release.
 This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecker/test.yml), and it starts with a `ready` step.
 `tests/local-ci` runs it on this machine:
 1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
@@ -233,7 +235,14 @@ What the tests found Woodpecker does:
 ## Releases
 
 `build/release <version> <out>` writes a release's one file: `bin/naqsha` with its version set and the schema after its last line.
-Pushing a tag `v<version>` runs the release job (`.github/workflows/release.yml`).
+
+A release is made from this machine, with `build/publish <version> [--image] [--dry-run]`, from a clean checkout of `main` as `origin` has it:
+1. It writes the release's one file to `dist/naqsha` and runs `tests/local-ci`; when a test fails, nothing is published.
+2. It tags `v<version>` and pushes the tag.
+3. It makes the GitHub release (`gh release create`) with the file, `naqsha`, at a stable URL: `https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha`.
+4. With `--image`, it builds the plugin's image (`Dockerfile`) and pushes it as `ghcr.io/novosapiens/naqsha:v<version>` and `:latest`, with this machine's `docker`, logged in to `ghcr.io`.
+
+`--dry-run` stops after the tests and says what it would do. A step already done (the tag, the release) is kept, so a run that stopped can be run again.
 
 ## License
 

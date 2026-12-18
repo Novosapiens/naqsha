@@ -20,7 +20,7 @@ steps:
   - name: shellcheck
     image: bash
     commands:
-      - shellcheck bin/naqsha build/release tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
+      - shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
   - name: tests
     image: bash
     commands:
