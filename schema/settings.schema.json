@@ -53,6 +53,20 @@
         }
       }
     },
+    "rules": {
+      "description": "Rules the workflow's steps keep that its needs don't say, each a plain sentence (rule) with what holds the steps to it (by): a file from the checkout's root, as <file> or <file>: <name> (a test, a check), or none for a rule only said. naqsha lint checks each file is there and each name in it; explain marks a rule by none as kept by nothing; naqsha paths counts each file. Said on the map; the plugin doesn't check it.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rule", "by"],
+        "properties": {
+          "rule": { "type": "string", "pattern": "\\S" },
+          "by": { "type": "string", "pattern": "^(none|[^/\\s:][^\\s:]*(: \\S.*)?)$" }
+        }
+      }
+    },
     "runs": {
       "description": "The hand-written programs each step after ready goes through, by step name, in order after its command: each <file> or <file>: <name> (a function, a subcommand), a path from the checkout's root; a folder (ending in /) or a glob where the chain fans out. naqsha lint checks each file is there, each name is in its file, that the step's commands name the first, and each one's file names the next; naqsha paths counts each file as the CI process's. Said on the map; the plugin doesn't check it.",
       "type": "object",

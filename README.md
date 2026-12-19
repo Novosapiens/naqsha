@@ -126,6 +126,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
+| `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `trigger` | `ci-changes`: the workflow runs on a push or pull request only when it changes the CI process | Nothing; `lint` fails when its `when` isn't the CI process's paths (see below) |
 
@@ -163,6 +164,24 @@ images: [steps]
 `naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, and on a file `makes` names that isn't in the checkout.
 `naqsha paths` counts each of those files.
 The plugin notes an image given by a bare name with no extension, as one a workflow on the map makes; with an extension, the extension checks it, as before.
+
+## Rules the steps keep
+
+Some steps keep rules their needs don't say: they never push to `main`, a log never prints a secret.
+`rules` says them on the map, each with what holds the steps to it:
+
+```yaml
+rules:
+  - rule: The steps never push to main; they push only to their own branch.
+    by: "tests/ci/no-main-push.bats: no step pushes to main"
+  - rule: A step's log never prints a secret.
+    by: none
+```
+
+`by` is a file from the checkout's root (a test, a check), with the name in it after `: `, or `none`.
+A sentence with nothing behind it rots like a comment, so `naqsha lint` checks each file is there and each name is in it, and `explain` marks a rule `by: none` as kept by nothing: the map says which rules are only words.
+`naqsha paths` counts each `by` file.
+What an image must hold or lack is its spec's, under [`makes`](#images-a-workflow-makes), not a rule's.
 
 ## What a step runs
 
