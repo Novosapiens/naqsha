@@ -6,7 +6,8 @@
 # need is there; lint holds .woodpecker/ to the schema, and each need to a reason.
 # Each plugin test plays Woodpecker: the settings, handed to the program as Woodpecker hands them
 # (PLUGIN_<NAME>: a list joined with commas, a map as JSON), in a checkout of its own (CI_WORKSPACE).
-# Stand-ins: curl (fake-curl) for the services; an extension script that knows one kind, widgets.
+# Stand-ins: curl (fake-curl) for the services; an extension script that knows one kind, widgets,
+# and one builder, dagger (down when FAKE_DAGGER=down); podman and docker where a test needs them.
 load helpers
 
 setup() {
@@ -39,6 +40,9 @@ case $1 in
     for w in $(jq -r '.hints.widgets // [] | .[]' <<<"$in"); do echo "ready: note: widget:$w: a hint"; done
     exit "$rc" ;;
   explain) jq -r '.needs.widgets // [] | .[] | "widget \(.)"' ;;
+  builder)
+    if [[ $2 == dagger && ${FAKE_DAGGER:-up} == up ]]; then echo "a Dagger engine answers"; exit 0; fi
+    echo "no Dagger engine answers"; exit 1 ;;
   *) exit 2 ;;
 esac
 EOF
@@ -1178,6 +1182,54 @@ image() {
   assert_success
   assert_line 'ready: note: image steps: one a workflow on the map makes (makes.images); not checked here'
   assert_line 'ready: test has all it needs'
+}
+
+@test "builder: ready picks native when docker answers, and hands it to the steps in the settings file, beside the limits" {
+  # Issue: #25
+  stand_in podman 'exit 125'
+  stand_in docker '[[ $1 == info ]]'
+  plugin '{"limits": {"time": "10m"}, "makes": {"images": {"steps": {"build": "Dockerfile", "builder": ["native", "dagger"]}}}}'
+  assert_success
+  assert_line 'ready: builder steps: native (docker), the first of native, dagger that works here, in .naqsha/settings.json for the steps after ready'
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"limits":{"time":600},"builders":{"steps":{"builder":"native","program":"docker"}}}'
+}
+
+@test "builder: with no podman or docker answering, ready picks the next tool the extension says works, and says why" {
+  # Issue: #25
+  stand_in podman 'exit 125'
+  stand_in docker 'exit 1'
+  plugin '{"extension": "./ext", "makes": {"images": {"steps": {"build": "Dockerfile", "builder": ["native", "dagger"]}}}}'
+  assert_success
+  assert_line "ready: builder steps: dagger (a Dagger engine answers), the first of native, dagger that works here (native: podman doesn't answer (podman info), docker doesn't answer (docker info)), in .naqsha/settings.json for the steps after ready"
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"builders":{"steps":{"builder":"dagger"}}}'
+}
+
+@test "builder: when no tool on the list works, ready fails, naming each and why, and hands over no choice" {
+  # Issue: #25
+  stand_in podman 'exit 125'
+  stand_in docker 'exit 1'
+  export FAKE_DAGGER=down
+  plugin '{"extension": "./ext", "makes": {"images": {"steps": {"build": "Dockerfile", "builder": ["native", "dagger"]}}}}'
+  assert_failure 1
+  assert_line "ready: MISSING builder steps: none of native, dagger works here (native: podman doesn't answer (podman info), docker doesn't answer (docker info); dagger: no Dagger engine answers). To fix it: Make one of them work on this agent (podman or docker for native), or change the image's builder list."
+  assert_line "ready: test doesn't run: 1 of its needs missing: builder steps"
+  assert [ ! -e "${WS}/.naqsha/settings.json" ]
+}
+
+@test "builder: lint fails on one only an extension checks where there's no extension; explain shows the list" {
+  # Issue: #25
+  image
+  yq -i '.steps[0].settings.makes.images.steps.builder = ["native"]' "${WS}/.woodpecker/steps-image.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_line '    built by the first that works here of: native (ready picks it)'
+  yq -i '.steps[0].settings.makes.images.steps.builder = ["native", "dagger"]' "${WS}/.woodpecker/steps-image.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "steps-image.yml: the image steps may be built by dagger, which only an extension checks, and its ready step has no extension: set one, or take dagger off its builder list"
 }
 
 @test "rules: lint checks what keeps each rule is there, explain marks one kept by nothing, paths counts its files" {

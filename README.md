@@ -160,8 +160,25 @@ images: [steps]
 - `lacks`: what it must not hold, kept out on purpose.
 - `test`: a check of its contents that holds it to `holds` and `lacks`, such as a [container-structure-test](https://github.com/GoogleContainerTools/container-structure-test) file (`fileExistenceTests` with `shouldExist: false` for what it lacks, `commandTests` for a tool's version). Naqsha doesn't run it.
 - `note`: plain sentences, for anything else.
+- `builder`: the tools that may build it, in order, such as `[native, dagger]`. See below.
 
-`naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, and on a file `makes` names that isn't in the checkout.
+### Which tool builds it
+
+`builder` is the one part of `makes` the plugin checks.
+The ready step tries each tool on the list in order and uses the first that works here:
+- `native` is podman, else docker, on the machine and answering (`podman info`, `docker info`);
+- any other name, such as `dagger`, is the extension's to check: `<extension> builder <name>`.
+
+Ready writes its choice to the settings file it hands to the steps after it (the settings' `to`, else `.naqsha/settings.json`), beside any `limits`, so the build step reads it and decides nothing itself:
+
+```json
+{"builders": {"steps": {"builder": "native", "program": "docker"}}}
+```
+
+Its log says which tool it chose, and why the ones before it didn't work.
+When no tool on the list works, ready fails, naming each and why, so Woodpecker starts no step after it.
+
+`naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, on a builder other than `native` in a workflow with no extension, and on a file `makes` names that isn't in the checkout.
 `naqsha paths` counts each of those files.
 The plugin notes an image given by a bare name with no extension, as one a workflow on the map makes; with an extension, the extension checks it, as before.
 
@@ -324,6 +341,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | `check` | Reads `{"needs": {...}, "hints": {...}}` on stdin (its kinds, and the services and images given by a bare name), with each secret in its environment under its name; prints a line each, and exits 1 when one is missing, 2 for one it can't read |
 | `explain` | Reads the same, and prints a line each for the map |
 | `paths` | Optional: prints the paths, a line each, as globs, that the CI process depends on and only it knows (its own module, a lock file, the image's files); a folder ending in `/` stands for all in it. An extension that doesn't know the word names none |
+| `builder <name>` | Optional: whether the tool `<name>`, on an image's `builder` list, can build images here, with each secret in its environment; exits 0 when it can, 1 when it can't, with a line saying why. Any other exit counts as can't |
 
 ## Commands
 
