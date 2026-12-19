@@ -128,7 +128,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
-| `trigger` | `ci-changes`: the workflow runs on a push or pull request only when it changes the CI process | Nothing; `lint` fails when its `when` isn't the CI process's paths (see below) |
+| `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
@@ -306,6 +306,47 @@ When Woodpecker has no list of the changed files, it runs the workflow anyway (i
 
 `naqsha touches [<dir>] [<path>...]` says the same for a list of changed paths (else Woodpecker's `CI_PIPELINE_FILES`): it exits 0 and names each path that is the CI process's, else 1; for a script, or to try it.
 
+## Running only when its own files change
+
+Most workflows needn't run when any part of CI changes, only when what they themselves use does: the workflow that builds an image, when the image's files or its build script change.
+Its `ready` step says `trigger: own-changes`, and its file list comes from its own needs, with `naqsha paths <workflow>`:
+- its own file, `.woodpecker/<workflow>.yml`, so a change to the workflow runs it
+- each file its needs or hints name: `configs`, `files`, and the `settings`' `file` and `schema`
+- each file its `makes` names: each image's `build`, `test` and the file each tool it `holds` is pinned in
+- each `by` file of its `rules`
+- each word of its steps' commands that is a file in the checkout, and each file, folder or glob its `runs` names
+- each word of its extension's command that is a file in the checkout, and the paths the extension prints for `paths`
+
+These are the same sources as the CI process's paths, from this workflow alone; none is left out.
+
+```yaml
+# .woodpecker/tools-image.yml
+when:
+  - event: [push, pull_request]
+    path:
+      include: [.woodpecker/tools-image.yml, ci/executor-image.sh, ci/executor/Dockerfile, ci/executor/tools.lock, executor_image.py]
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the tools image.
+      trigger: own-changes
+      makes:
+        images:
+          tools: {build: ci/executor/Dockerfile, holds: {crane: ci/executor/tools.lock}}
+      runs: {build: [ci/executor-image.sh, executor_image.py]}
+      ...
+```
+
+`naqsha paths --write` sets it, as for `ci-changes` (`naqsha paths <workflow> --write` writes only that workflow), and `naqsha lint` fails when it isn't the same, naming what the list lacks and what it names that none of its needs do.
+A file an image's build reads that the map doesn't name (one its Dockerfile copies in, say) isn't counted: name it in `files`, or `holds`, so the map knows it.
+
+A file list written by hand is a choice: say so with `trigger: by-hand`.
+`naqsha lint` warns on a `path.include` in a workflow whose `ready` step says no `trigger`, as nothing checks that list against what the steps use; the warning doesn't fail it.
+
+`naqsha explain` says when every workflow runs, with a `ready` step or none: each `when` item's events, its branch, and for a push or pull request its file list (or every change), then where the list comes from.
+`naqsha explain --json` gives each workflow's `trigger` and `when`: a list of `{events, on_change, branch, paths, exclude}`, `events` null for every event and `paths` null for every change.
+
 ## Handing the steps their settings
 
 A ready step can hand the steps after it the settings they read, so none of them opens the project's config file itself.
@@ -348,9 +389,9 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
-| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
-| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, and a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths |
-| `naqsha paths [<dir>] [--write]` | Prints the paths the CI process depends on, as globs; with `--write`, sets them as each `trigger: ci-changes` workflow's `path.include` on push and pull request |
+| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
+| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, and a `trigger: own-changes` one whose `when` isn't the paths its own needs name; warns on a hand-written `path.include` in a workflow with no `trigger` |
+| `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
 | `naqsha version` | Prints the release's version (`dev` in the repo) |
