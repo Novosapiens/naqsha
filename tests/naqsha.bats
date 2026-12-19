@@ -1179,3 +1179,45 @@ image() {
   assert_line 'ready: note: image steps: one a workflow on the map makes (makes.images); not checked here'
   assert_line 'ready: test has all it needs'
 }
+
+@test "rules: lint checks what keeps each rule is there, explain marks one kept by nothing, paths counts its files" {
+  mkdir -p "${WS}/tests"
+  printf '@test "no step pushes to main" {\n  true\n}\n' >"${WS}/tests/no-main.bats"
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      rules:
+        - {rule: The steps never push to main., by: "tests/no-main.bats: no step pushes to main"}
+        - {rule: A log never prints a secret., by: none}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_line '  rule: The steps never push to main. — kept by [tests/no-main.bats](https://example.test/r/tests/no-main.bats): no step pushes to main'
+  assert_line '  rule: A log never prints a secret. — kept by nothing: only said'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_line 'tests/no-main.bats'
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      rules:
+        - {rule: The steps never push to main., by: "tests/no-main.bats: no push at all"}
+        - {rule: The cache stays small., by: tests/cache.bats}
+        - {rule: Nothing said., by: ""}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: a rule of its ready step is kept by tests/no-main.bats: no push at all, but tests/no-main.bats doesn't say no push at all: fix its by to the name it has now"
+  assert_line "test.yml: a rule of its ready step is kept by tests/cache.bats, which isn't in the checkout: fix its by, or say by: none"
+  assert_line --regexp "^test\.yml: the ready step's settings aren't what the schema allows: "
+}

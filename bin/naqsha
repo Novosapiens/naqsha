@@ -142,7 +142,7 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -152,7 +152,7 @@ NQ_JQ='
       elif type == "object" then keys[] | [$k, .]
       elif type == "array" then .[] | [$k, tostring]
       else [$k] end;
-  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .makes, .hints) | nq_kind_paths),
+  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
@@ -160,6 +160,7 @@ NQ_JQ='
     (.files // [] | .[]), (.settings // {} | .file, .schema) | strings;
   def nq_made_files: .makes.images // {} | objects | .[] | .build, .test, (.holds // {} | .[]) | strings;
   def nq_hop: capture("^(?<file>[^:]+?)(: (?<name>.+))?$");
+  def nq_rule_files: .rules // [] | arrays | .[] | objects | .by | strings | select(. != "none") | nq_hop.file;
   def nq_cmd_words: [(.commands // []) | if type == "array" then .[] else . end | strings
     | splits("[\\s;|&()<>\"'"'"'=]+") | select(. != "") | ltrimstr("./")];
   def nq_trigger: (nq_steps) as $s | $s != [] and ($s[0] | nq_is_ready) and ($s[0].settings.trigger // "") == "ci-changes";
@@ -511,7 +512,7 @@ nq_paths_json() {
     while IFS= read -r path; do
       [[ -z ${path} ]] || nq_glob "${root}" "${path}" true
     done < <(jq -r "${NQ_JQ}"' .[] | (.doc // {} | nq_steps) | select(. != [] and (.[0] | nq_is_ready))
-      | .[0].settings // {} | nq_files, nq_made_files' <<<"${flows}" || true)
+      | .[0].settings // {} | nq_files, nq_made_files, nq_rule_files' <<<"${flows}" || true)
     # The programs a step runs: each word of its commands that is a file in the checkout, and each
     # file its ready step's runs names.
     while IFS= read -r word; do
@@ -729,6 +730,20 @@ nq_lint() {
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | nq_made_files | "\($f)\t\(.)"' <<<"${flows}" || true)
+  # rules: what holds the steps to each rule is there: its file in the checkout, its name in it.
+  while IFS=$'\t' read -r file line; do
+    [[ -n ${file} ]] || continue
+    name=${line#*: }
+    [[ ${line} == *': '* ]] || name=""
+    hfile=${line%%: *}
+    if [[ ! -f "${root}/${hfile}" ]]; then
+      problems+=("${file}: a rule of its ready step is kept by ${hfile}, which isn't in the checkout: fix its by, or say by: none")
+    elif [[ -n ${name} ]] && ! grep -qF -- "${name}" "${root}/${hfile}"; then
+      problems+=("${file}: a rule of its ready step is kept by ${hfile}: ${name}, but ${hfile} doesn't say ${name}: fix its by to the name it has now")
+    fi
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings.rules // [] | arrays | .[] | objects
+    | .by | strings | select(. != "none") | "\($f)\t\(.)"' <<<"${flows}" || true)
   # A limit is kept by the step it names: each step name under limits.time is a step after ready;
   # and a step runs within its limits or not, so there's no hint of one.
   while IFS= read -r line; do
@@ -871,7 +886,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
-      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes)
+      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -884,6 +899,9 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if ($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready) then "line\t  has no clone: ready checks only what needs none" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.runs // {} | objects | to_entries[]
        | "line\t  step \(.key) runs: \(.value | join(" → "))" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.rules // [] | arrays | .[] | objects
+       | "line\t  rule: \(.rule) — \(if .by == "none" then "kept by nothing: only said" else "kept by \(link(.by | nq_hop.file))\(.by | nq_hop.name // "" | if . != "" then ": \(.)" else "" end)" end)"
+     else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
        | .value as $m
        | "line\t  makes image \(.key): built from \(link($m.build))",
