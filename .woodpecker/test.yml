@@ -7,6 +7,8 @@ steps:
     image: naqsha
     settings:
       does: Checks Naqsha's scripts with ShellCheck, then runs its tests on the program, on a release's one file, and under macOS's bash 3.2.
+      # Each step writes only in the workspace (.cache/naqsha-release), which Woodpecker removes after the run.
+      leaves: []
       configs: {shellcheck: .shellcheckrc}
       files: [schema/settings.schema.json, build/release, tests/fake-curl, tests/helpers.bash, tests/bash-3.2]
       why:

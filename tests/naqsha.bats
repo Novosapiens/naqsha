@@ -266,6 +266,7 @@ steps:
     image: example.test/tools/naqsha:1
     settings:
       does: Runs the tests.
+      leaves: []
       configs: {bazel: .bazelrc}
       uses: {runners: 2, cache: 1-5}
       settings: {file: config.json, keys: [ci.engine]}
@@ -285,6 +286,7 @@ steps:
     image: naqsha
     settings:
       does: Passes once the workflows it waits for passed.
+      leaves: []
       services: [https://ci.example.test/api]
       machine: [linux]
       extension: ci-needs
@@ -406,6 +408,7 @@ steps:
     image: naqsha
     settings:
       does: Runs the tests.
+      leaves: []
       secrets: &secrets
         GH_TOKEN: {from_secret: gh_token}
       why: {secrets: {GH_TOKEN: the tests read the repo through GitHub}}
@@ -468,7 +471,7 @@ steps:
   workflow test 'steps:
   - name: ready
     image: naqsha
-    settings: {does: Runs the tests., configs: {bazel: .bazelrc}, why: {configs: {bazel: Bazel builds the tests.}}}
+    settings: {does: Runs the tests., leaves: [], configs: {bazel: .bazelrc}, why: {configs: {bazel: Bazel builds the tests.}}}
   - name: test
     image: bash
     commands: [make test]'
@@ -493,6 +496,7 @@ steps:
     image: naqsha
     settings:
       does: Runs the tests.
+      leaves: []
       configs: {bazel: .bazelrc}
       extension: ./ext
       widgets: [here]
@@ -590,6 +594,7 @@ EXT
     image: naqsha
     settings:
       does: Runs the tests.
+      leaves: []
       configs: {bazel: .bazelrc}
       why: {configs: {bazel: Bazel builds the tests., shellcheck: ShellCheck checks the scripts.}}
   - name: test
@@ -781,6 +786,7 @@ steps:
     image: naqsha
     settings:
       does: Checks the map.
+      leaves: []
       trigger: ci-changes
       configs: {bazel: .bazelrc}
       why: {configs: {bazel: Bazel builds the tests.}}
@@ -814,7 +820,7 @@ steps:
   workflow test 'steps:
   - name: ready
     image: naqsha
-    settings: {does: Checks the map., trigger: ci-changes}
+    settings: {does: Checks the map., leaves: [], trigger: ci-changes}
   - name: test
     image: bash
     commands: [make test]'
@@ -843,5 +849,86 @@ steps:
   plugin '{"does": "Checks the map.", "trigger": "ci-changes", "extension": "./ext", "widgets": ["here"]}'
   assert_success
   assert_line 'ready: widget:here: ok'
+  assert_line 'ready: test has all it needs'
+}
+
+@test "lint fails on a ready step that doesn't say what its steps leave, and on a thing left that nothing cleans on a schedule" {
+  workflow build 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the project.
+      leaves: [build-cache, steps-image, logs]
+      why: {leaves: {build-cache: the outputs stay., steps-image: each key is published., logs: the logs stay.}}
+  - name: build
+    image: bash
+    commands: [make]'
+  workflow prune 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Prunes the images.
+      leaves: []
+      cleans: [steps-image, gone]
+      why: {cleans: {steps-image: it deletes old images., gone: it clears what was.}}
+  - name: prune
+    image: bash
+    commands: [prune]'
+  workflow quiet 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Says hello.}
+  - name: hello
+    image: bash
+    commands: [echo hi]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "quiet.yml: its ready step doesn't say what its steps leave behind: add leaves, [] when they leave nothing, else each thing, with a workflow that cleans it"
+  assert_line "build.yml: its steps leave build-cache, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one"
+  assert_line "build.yml: its steps leave logs, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one"
+  assert_line "build.yml: its steps leave steps-image, which only prune.yml cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule"
+  assert_line "prune.yml: its ready step cleans gone, which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it"
+}
+
+@test "lint passes a thing left that a cron workflow cleans, or that its own workflow does; explain shows both" {
+  workflow build 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the project.
+      leaves: [build-cache, scratch]
+      cleans: [scratch]
+      why:
+        leaves: {build-cache: the outputs stay., scratch: the steps write a scratch folder.}
+        cleans: {scratch: the last step removes it.}
+  - name: build
+    image: bash
+    commands: [make]'
+  workflow prune 'when:
+  - event: cron
+    cron: nightly
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Prunes the caches.
+      leaves: []
+      cleans: [build-cache]
+      why: {cleans: {build-cache: it drops outputs older than a week.}}
+  - name: prune
+    image: bash
+    commands: [prune]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    leaves build-cache — the outputs stay.'
+  assert_line '    cleans build-cache — it drops outputs older than a week.'
+}
+
+@test "the plugin takes leaves and cleans as the map's, with no extension, even leaves: [] handed over empty" {
+  plugin '{"leaves": [], "cleans": ["cache"], "configs": {"bazel": ".bazelrc"}}'
+  assert_success
   assert_line 'ready: test has all it needs'
 }

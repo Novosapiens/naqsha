@@ -114,7 +114,9 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `services` | A URL the steps call, or a name the extension knows | A URL answers (any HTTP status but 5xx) |
 | `images` | An image the steps start: a reference with a registry, tag or digest, or a name the extension knows | A reference can be pulled, asked with `crane`, `skopeo` or `docker`; with none, a note |
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
-| `leaves`, `alone` | What the steps leave behind; what only one step may use at a time | Nothing: said on the map |
+| `leaves` | What the steps leave behind that something must clear (caches, files on the agent, published images); `[]` when nothing | Nothing; `lint` fails without it, and on a thing left that no workflow cleans (see below) |
+| `cleans` | What the steps clear that workflows leave | Nothing; `lint` fails on one that no workflow leaves |
+| `alone` | What only one step may use at a time | Nothing: said on the map |
 | `secrets` | The secrets the steps get, under their variable names | Each is set, and isn't the `placeholder` |
 | `placeholder` | A value a secret holds while it isn't really set | |
 | `settings` | Settings the steps read from the project's config file: `{file, schema, keys, to}` | Each key has a value, the file's or the schema's default; then they are written to `to` for the steps |
@@ -127,6 +129,34 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
+
+## What the steps leave, and what cleans it
+
+Steps make things that outlive the run: a cache volume, build outputs on the agent, an image published under a new tag, a log.
+Left alone, they pile up until a disk or a registry is full.
+So every ready step says what its steps leave (`leaves`, `[]` when nothing), and each thing left has a workflow that clears it (`cleans`):
+
+```yaml
+# .woodpecker/build.yml: leaves the cache, and clears its scratch folder itself
+leaves: [build-cache, scratch]
+cleans: [scratch]
+
+# .woodpecker/prune.yml: on a cron, clears what the others leave
+when:
+  - event: cron
+    cron: nightly
+...
+      leaves: []
+      cleans: [build-cache]
+```
+
+`naqsha lint` fails on:
+- a ready step without `leaves`
+- a thing left that no workflow cleans
+- a thing left that only other workflows clean, none of them on a `cron` event, so nothing clears it on a schedule
+- a thing cleaned that no workflow leaves, so a cleaner doesn't outlive what it was for
+
+A thing is the same thing in every workflow by its name. Each one, left or cleaned, has its reason under `why`, as any need does.
 
 ## Running only when the CI process changes
 
@@ -205,7 +235,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
-| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, and a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths |
+| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, and a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths |
 | `naqsha paths [<dir>] [--write]` | Prints the paths the CI process depends on, as globs; with `--write`, sets them as each `trigger: ci-changes` workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
