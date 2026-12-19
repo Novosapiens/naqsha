@@ -114,6 +114,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `services` | A URL the steps call, or a name the extension knows | A URL answers (any HTTP status but 5xx) |
 | `images` | An image the steps start: a reference with a registry, tag or digest, or a name the extension knows | A reference can be pulled, asked with `crane`, `skopeo` or `docker`; with none, a note |
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
+| `limits` | What the steps must stay within, beside what they take (`uses`): `time`, a duration (`30m`, `1h30m`, `90s`) for each step, or by step name (`{lint: 30m}`) | Nothing; handed to the steps in the settings file, in seconds (see below); `lint` fails on a step name no step after ready has |
 | `leaves` | What the steps leave behind that something must clear (caches, files on the agent, published images); `[]` when nothing | Nothing; `lint` fails without it, and on a thing left that no workflow cleans (see below) |
 | `cleans` | What the steps clear that workflows leave | Nothing; `lint` fails on one that no workflow leaves |
 | `alone` | What only one step may use at a time | Nothing: said on the map |
@@ -129,6 +130,28 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
+
+## Limits
+
+Woodpecker has no time limit for one step, only the server's for a whole pipeline.
+So a step's limit goes on the map, beside what it takes:
+
+```yaml
+uses: {engine: 4}
+limits: {time: {lint: 30m, test: 1h30m}}   # or {time: 30m} for each step
+why:
+  limits: {time: a hung step must not hold the engine.}
+```
+
+The ready step hands the limits to the steps after it, in the file it writes the settings to (the settings' `to`, else `.naqsha/settings.json`), under `limits`, in seconds:
+
+```json
+{"ci.engine": "ssh://box", "limits": {"time": {"lint": 1800, "test": 5400}}}
+```
+
+A step runner reads its limit there (`jq '.limits.time.lint' .naqsha/settings.json`), so the number isn't written again on its command line.
+Naqsha doesn't stop a step itself: the runner the step starts keeps to it.
+A step keeps to its limits or doesn't, so `limits` isn't a hint.
 
 ## What the steps leave, and what cleans it
 

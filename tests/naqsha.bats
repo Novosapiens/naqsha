@@ -932,3 +932,70 @@ steps:
   assert_success
   assert_line 'ready: test has all it needs'
 }
+
+@test "limits: the ready step hands each step's time limit to the steps, in seconds, in the settings file" {
+  plugin '{"limits": {"time": "1h30m"}}'
+  assert_success
+  assert_line 'ready: limits: 5400s each step, in .naqsha/settings.json for the steps after ready'
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"limits":{"time":5400}}'
+}
+
+@test "limits by step name join the settings the ready step hands over, in the file its to names" {
+  printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
+  plugin '{"settings": {"file": "config.json", "keys": ["repo"], "to": "out/run.json"}, "limits": {"time": {"lint": "30m", "test": "90s"}}}'
+  assert_success
+  assert_line 'ready: limits: lint 1800s, test 90s, in out/run.json for the steps after ready'
+  run jq -c . "${WS}/out/run.json"
+  assert_output '{"repo":"o/r","limits":{"time":{"lint":1800,"test":90}}}'
+}
+
+@test "lint fails on a time limit for a step that isn't there, a limit under hints, and a time that isn't a duration" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      limits: {time: {test: 30m, lint: 10m}}
+      hints: {limits: {time: 5m}}
+      why: {limits: {time: the tests must not hang the runner.}, hints: {limits: {time: a hint.}}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  workflow slow 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the slow tests.
+      leaves: []
+      limits: {time: 30}
+      why: {limits: {time: the tests must not hang the runner.}}
+  - name: test
+    image: bash
+    commands: [make slow]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its ready step's limits.time names lint, which no step after ready is: name one of test"
+  assert_line "test.yml: its ready step has limits under hints: a step keeps to its limits or not; put them at the top of its settings"
+  assert_line --regexp "^slow\.yml: the ready step's settings aren't what the schema allows: "
+}
+
+@test "lint passes a time limit with its reason, and explain shows it" {
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      limits: {time: {test: 30m}}
+      why: {limits: {time: the tests must not hang the runner.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    limit time: test 30m — the tests must not hang the runner.'
+}

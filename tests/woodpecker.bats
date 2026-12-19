@@ -206,3 +206,20 @@ steps:
   assert_output --partial 'ready: w has all it needs'
   assert_output --partial 'gate ran'
 }
+
+@test "Woodpecker's steps after ready read their time limit from the file ready hands them" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs a step within its limit.
+      leaves: []
+      limits: {time: {after: 2m}}
+      why: {limits: {time: the step must not hang the runner.}}
+  - name: after
+    image: bash
+    commands: ['"'"'echo "after may run $(jq -r .limits.time.after .naqsha/settings.json)s"'"'"']'
+  assert_success
+  assert_output --partial 'ready: limits: after 120s'
+  assert_output --partial 'after may run 120s'
+}

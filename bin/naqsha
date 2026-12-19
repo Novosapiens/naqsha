@@ -37,7 +37,8 @@
 # the map still says what it was for. lint holds each need to a reason, and each reason to a need.
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
 # placeholder setting's value), settings (each key has a value in the config file, or its schema's
-# default, and they are written to one file the steps read), services given as a URL (they answer)
+# default, and they are written to one file the steps read), limits (handed to the steps in that
+# file, in seconds, for a step runner to keep them to), services given as a URL (they answer)
 # and images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
 # docker). options, uses, leaves, cleans and alone are said on the map. Every other kind, and a service or
 # image given by a bare name, is the extension's: the command the extension setting names, run
@@ -141,7 +142,7 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .hints, .does, .why, .trigger)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -273,6 +274,31 @@ nq_settings() {
   nq_ok "settings ${to}" "${count} from ${file}, for the steps after ready"
 }
 
+# nq_limits <root> <settings>: the limits, handed to the steps after ready in the settings file
+# (the settings' to, else .naqsha/settings.json) under limits, each time in seconds: one number for
+# every step, or one by step name. A file the settings wrote this run keeps its keys.
+nq_limits() {
+  local root=$1 limits to file said had='{}'
+  limits=$(jq -c '.limits // empty
+    | def secs: capture("^((?<h>[0-9]+)h)?((?<m>[0-9]+)m)?((?<s>[0-9]+)s)?$")
+        | ((.h // "0" | tonumber) * 3600 + (.m // "0" | tonumber) * 60 + (.s // "0" | tonumber));
+    if .time then .time |= (if type == "object" then map_values(secs) else secs end) else . end' <<<"$2") || return 0
+  [[ -n ${limits} ]] || return 0
+  to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"$2")
+  case /${to}/ in
+    */../* | //*) return 0 ;; # nq_settings has said so
+    *) ;;
+  esac
+  file="${root}/${to}"
+  [[ ! -f ${file} ]] || had=$(cat "${file}")
+  if ! mkdir -p "$(dirname "${file}")" || ! jq --argjson l "${limits}" '. + {limits: $l}' <<<"${had}" >"${file}"; then
+    nq_missing "limits" "they couldn't be written to ${to}" "Check the workspace can be written to."
+    return 0
+  fi
+  said=$(jq -r '.time | if type == "object" then to_entries | map("\(.key) \(.value)s") | join(", ") elif . then "\(.)s each step" else "none of time" end' <<<"${limits}") || said="set"
+  nq_ok "limits" "${said}, in ${to} for the steps after ready"
+}
+
 # nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
 # NQ_HTTP.
 NQ_HTTP=000
@@ -391,6 +417,7 @@ nq_check() {
   NQ_MISSING=() NQ_HINT=false
   nq_secrets_check "${settings}"
   nq_settings "${root}" "${settings}"
+  nq_limits "${root}" "${settings}"
   while IFS= read -r part; do
     [[ -n ${part} ]] || continue
     NQ_HINT=$(jq -r .hint <<<"${part}")
@@ -615,6 +642,15 @@ nq_lint() {
           else "\($f): its steps leave \($x), which only \([$by[].file] | join(", ")) cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule" end),
       ($w[] | .file as $f | .cleans[] | . as $x | select(any($w[]; any(.leaves[]; . == $x)) | not)
         | "\($f): its ready step cleans \($x), which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it")' <<<"${flows}" || true)
+  # A limit is kept by the step it names: each step name under limits.time is a step after ready;
+  # and a step runs within its limits or not, so there's no hint of one.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
+    | ($r.limits.time // null | objects | keys[] | . as $n | select(any($s[1:][]; .name == $n) | not)
+        | "\($f): its ready step'"'"'s limits.time names \($n), which no step after ready is: name one of \([$s[1:][].name] | join(", "))"),
+      (if ($r.hints // {} | has("limits")) then "\($f): its ready step has limits under hints: a step keeps to its limits or not; put them at the top of its settings" else empty end)' <<<"${flows}" || true)
   # The map is the one place a workflow's secrets are said: each one a step after ready gets (by
   # from_secret, in its environment or settings) is in the ready step's secrets.
   while IFS= read -r line; do
@@ -747,7 +783,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.machine // [] | .[] | "machine: \(.)\($w)\(because($r; $at + ["machine", .]))"),
       ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
-      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .hints, .does, .why, .extension, .placeholder, .trigger)
+      ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
+      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
