@@ -131,6 +131,25 @@
             ]
           }
         },
+        "limits": {
+          "description": "What the steps must stay within, beside what they take (uses). time: how long each step may run, as a duration (30m, 1h30m, 90s), or by step name ({lint: 30m}). The ready step hands them to the steps in its settings file (settings' to, else .naqsha/settings.json) under limits, in seconds, so a step runner reads them there. naqsha lint fails on a step name that no step after ready has.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "time": {
+              "oneOf": [
+                { "$ref": "#/$defs/duration" },
+                {
+                  "type": "object",
+                  "minProperties": 1,
+                  "propertyNames": { "minLength": 1 },
+                  "additionalProperties": { "$ref": "#/$defs/duration" }
+                }
+              ]
+            }
+          }
+        },
         "leaves": {
           "description": "What the steps leave behind that something must clear: caches, files on the agent, published images. [] when they leave nothing. naqsha lint fails on a ready step without it, and on a thing left that no workflow cleans (cleans), on a cron or in the same workflow. Said on the map.",
           "type": "array",
@@ -157,6 +176,11 @@
           { "$ref": "#/$defs/why" }
         ]
       }
+    },
+    "duration": {
+      "description": "A length of time: hours, minutes and seconds, each optional but in that order, such as 30m, 1h30m or 90s.",
+      "type": "string",
+      "pattern": "^(?=[0-9])([0-9]+h)?([0-9]+m)?([0-9]+s)?$"
     },
     "path": {
       "type": "string",
