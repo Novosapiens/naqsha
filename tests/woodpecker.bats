@@ -168,6 +168,7 @@ steps:
     image: naqsha
     settings:
       does: Prints that the step after ready ran.
+      leaves: []
       trigger: ci-changes
       configs: {bazel: .bazelrc}
       why: {configs: {bazel: the step after ready reads it.}}
