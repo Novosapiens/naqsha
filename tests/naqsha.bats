@@ -244,7 +244,7 @@ steps:
   assert_line '    service https://status.example.test (the steps run without it)'
   assert_line '    widget here'
   assert_line 'gate (.woodpecker/gate.yml):'
-  assert_line '  lists no needs: it has no clone, so nothing to check'
+  assert_line '  lists no needs: it has no ready step'
 }
 
 @test "explain links a config to its path in the repo when there's no GitHub remote to link to" {
@@ -281,12 +281,70 @@ steps:
     commands: [make test]'
   workflow gate 'skip_clone: true
 steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Passes once the workflows it waits for passed.
+      services: [https://ci.example.test/api]
+      machine: [linux]
+      extension: ci-needs
+      why:
+        services: {"https://ci.example.test/api": it reads their statuses from the CI server.}
+        machine: {linux: the gate'"'"'s program is built for Linux.}
   - name: passed
     image: bash
     commands: [echo ok]'
+  stand_in ci-needs 'case $1 in schema) echo "{\"properties\": {}}" ;; *) exit 0 ;; esac'
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_success
-  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+}
+
+@test "lint fails on a workflow with no clone and no ready step, and on a need there that reads the checkout" {
+  workflow gate 'skip_clone: true
+steps:
+  - name: passed
+    image: bash
+    commands: [echo ok]'
+  workflow trace 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Sends the run as one trace.
+      files: [trace.json]
+      history: full
+      extension: ./ext
+      hints: {configs: {otel: otel.yaml}}
+      why:
+        files: {trace.json: it reads the trace from it.}
+        history: it reads past commits.
+        hints: {configs: {otel: it reads the collector from it.}}
+  - name: trace
+    image: bash
+    commands: [echo sent]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp '^gate\.yml: has no ready step first: .*\(with no clone, it checks what needs none'
+  assert_line "trace.yml: has no clone, but its ready step's files reads the checkout, which it doesn't have: take it off, or give the workflow a clone"
+  assert_line "trace.yml: has no clone, but its ready step's history reads the checkout, which it doesn't have: take it off, or give the workflow a clone"
+  assert_line "trace.yml: has no clone, but its ready step's hints.configs reads the checkout, which it doesn't have: take it off, or give the workflow a clone"
+  assert_line --regexp "^trace\.yml: has no clone, but its ready step's extension \(\./ext\) is a file in the checkout"
+}
+
+@test "explain says a ready step with no clone checks only what needs none" {
+  workflow gate 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Passes once the others passed., services: [https://ci.example.test/api]}
+  - name: passed
+    image: bash
+    commands: [echo ok]'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  has no clone: ready checks only what needs none'
+  assert_line '    service https://ci.example.test/api'
 }
 
 @test "lint fails on a setting the schema doesn't know, naming its workflow" {
