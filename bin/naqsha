@@ -38,9 +38,11 @@
 # The kinds it checks itself: configs, files, history, machine, secrets (set, and not the
 # placeholder setting's value), settings (each key has a value in the config file, or its schema's
 # default, and they are written to one file the steps read), limits (handed to the steps in that
-# file, in seconds, for a step runner to keep them to), services given as a URL (they answer)
-# and images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
-# docker). options, uses, leaves, cleans and alone are said on the map. Every other kind, and a service or
+# file, in seconds, for a step runner to keep them to), services given as a URL (they answer),
+# images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
+# docker), and the builder of each image makes names (the first on its list that works here,
+# handed to the steps in that file: native is podman, else docker, that answers; any other the
+# extension's to say). options, uses, leaves, cleans and alone are said on the map. Every other kind, and a service or
 # image given by a bare name, is the extension's: the command the extension setting names, run
 # from the checkout's root as
 #   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
@@ -50,6 +52,10 @@
 #   <extension> explain   reads the same, prints a line per need, for the map
 #   <extension> paths     (optional) prints the paths, as globs, a line each, that the CI process
 #                         depends on and only it knows; a directory ending in / stands for all in it
+#   <extension> builder <name>
+#                         (optional) whether the tool <name>, on an image's builder list, can build
+#                         images here: exits 0 when it can, 1 when it can't, with a line saying why;
+#                         each secret is in its environment
 # Exits 2 for settings it can't read, or a tool it can't run (yq to read the files, jsonschema to
 # check them against the schema). It uses bash, jq, git and curl.
 # shellcheck disable=SC2016,SC2310,SC2311 # $ in single quotes is jq's; no set -e here: each function's status is read where it is called
@@ -103,13 +109,24 @@ nq_missing() {
   NQ_MISSING+=("${1}")
 }
 
-# nq_ext_run <root> <extension> <word>: runs the extension's command with <word> after it, from
-# <root>, stdin passed on.
+# nq_ext_run <root> <extension> <word> [<arg>...]: runs the extension's command with <word> (and
+# its args) after it, from <root>, stdin passed on.
 nq_ext_run() {
   local root=$1 words=()
   read -ra words <<<"$2"
   [[ ${#words[@]} -gt 0 ]] || return 2
-  (cd "${root}" && "${words[@]}" "$3")
+  (cd "${root}" && "${words[@]}" "${@:3}")
+}
+
+# nq_secrets_env <settings>: exports each secret under its name, for the extension; run it in a
+# subshell, so the secrets stay there.
+nq_secrets_env() {
+  local name value
+  while IFS= read -r name; do
+    [[ ${name} =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    value=$(jq -j --arg n "${name}" '.secrets[$n] // ""' <<<"$1"; printf x)
+    export "${name}=${value%x}"
+  done < <(jq -r '.secrets // {} | keys[]' <<<"$1" || true)
 }
 
 # nq_schema <root> <extension>: the schema, with the properties the extension's schema names
@@ -304,6 +321,85 @@ nq_limits() {
   nq_ok "limits" "${said}, in ${to} for the steps after ready"
 }
 
+# nq_builder_works <root> <extension> <settings> <name>: whether the tool <name> can build images
+# here. native: podman, else docker, that answers (its info), its name in NQ_DETAIL; any other:
+# the extension says (<extension> builder <name>, with the secrets in its environment), its line
+# in NQ_DETAIL. When it can't, why is in NQ_WHY.
+NQ_DETAIL="" NQ_WHY=""
+nq_builder_works() {
+  local root=$1 ext=$2 settings=$3 name=$4 tool out said="" rc=0
+  NQ_DETAIL="" NQ_WHY=""
+  if [[ ${name} == native ]]; then
+    for tool in podman docker; do
+      command -v "${tool}" >/dev/null 2>&1 || continue
+      if "${tool}" info >/dev/null 2>&1; then
+        NQ_DETAIL=${tool}
+        return 0
+      fi
+      said+="${said:+, }${tool} doesn't answer (${tool} info)"
+    done
+    NQ_WHY=${said:-no podman or docker on PATH}
+    return 1
+  fi
+  if [[ -z ${ext} ]]; then
+    NQ_WHY="no extension is set to check it"
+    return 1
+  fi
+  out=$(nq_secrets_env "${settings}"; nq_ext_run "${root}" "${ext}" builder "${name}" </dev/null 2>/dev/null) || rc=$?
+  out=${out%%$'\n'*}
+  case ${rc} in
+    0) NQ_DETAIL=${out}; return 0 ;;
+    1)
+      NQ_WHY=${out}
+      [[ -n ${NQ_WHY} ]] || NQ_WHY="the extension (${ext}) says it doesn't work here"
+      return 1 ;;
+    *) NQ_WHY="the extension (${ext}) couldn't say (exit status ${rc})"; return 1 ;;
+  esac
+}
+
+# nq_builders <root> <settings>: for each image the workflow makes with a builder list, the first
+# tool on it that works here, handed to the steps after ready in the settings file (the settings'
+# to, else .naqsha/settings.json) under builders, by image, as {builder} (and program, podman or
+# docker, for native), so the build step decides nothing. None working is a missing need, naming
+# each tool and why it doesn't work. A file written this run keeps its keys.
+nq_builders() {
+  local root=$1 settings=$2 ext to file image list names name chosen tried entry had
+  ext=$(jq -r '.extension // ""' <<<"${settings}")
+  to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"${settings}")
+  file="${root}/${to}"
+  while IFS=$'\t' read -r image list; do
+    [[ -n ${image} ]] || continue
+    names=$(jq -r 'join(", ")' <<<"${list}") || names=${list}
+    chosen="" tried=""
+    while IFS= read -r name; do
+      [[ -n ${name} ]] || continue
+      # shellcheck disable=SC2310 # its status is the test
+      if nq_builder_works "${root}" "${ext}" "${settings}" "${name}"; then
+        chosen=${name}
+        break
+      fi
+      tried+="${tried:+; }${name}: ${NQ_WHY}"
+    done < <(jq -r '.[]' <<<"${list}" || true)
+    if [[ -z ${chosen} ]]; then
+      nq_missing "builder ${image}" "none of ${names} works here (${tried})" "Make one of them work on this agent (podman or docker for native), or change the image's builder list."
+      continue
+    fi
+    case /${to}/ in
+      */../* | //*) continue ;; # nq_settings has said so
+      *) ;;
+    esac
+    entry=$(jq -nc --arg b "${chosen}" --arg p "${NQ_DETAIL}" '{builder: $b} + (if $b == "native" then {program: $p} else {} end)')
+    had='{}'
+    [[ ! -f ${file} ]] || had=$(cat "${file}")
+    if ! mkdir -p "$(dirname "${file}")" || ! jq --arg i "${image}" --argjson e "${entry}" '.builders[$i] = $e' <<<"${had}" >"${file}"; then
+      nq_missing "builder ${image}" "its choice couldn't be written to ${to}" "Check the workspace can be written to."
+      continue
+    fi
+    nq_ok "builder ${image}" "${chosen}${NQ_DETAIL:+ (${NQ_DETAIL})}, the first of ${names} that works here${tried:+ (${tried})}, in ${to} for the steps after ready"
+  done < <(jq -r '.makes.images // {} | objects | to_entries[] | select(.value | type == "object")
+    | select(.value.builder | type == "array" and length > 0) | "\(.key)\t\(.value.builder | tojson)"' <<<"${settings}" || true)
+}
+
 # nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
 # NQ_HTTP.
 NQ_HTTP=000
@@ -386,7 +482,7 @@ nq_part_check() {
 # check, and the services and images given by a bare name), checked by the extension, with each
 # secret in its environment. Returns 0, 1 when it finds one missing, 2 when it can't run.
 nq_ext_check() {
-  local root=$1 settings=$2 ext theirs kinds name value rc=0
+  local root=$1 settings=$2 ext theirs kinds name rc=0
   ext=$(jq -r '.extension // ""' <<<"${settings}")
   theirs=$(jq -c "${NQ_JQ}"' nq_ext' <<<"${settings}") || return 2
   if [[ -z ${ext} ]]; then
@@ -405,11 +501,7 @@ nq_ext_check() {
   kinds=$(jq -r '[.needs, .hints | keys[]] | join(", ")' <<<"${theirs}")
   [[ -n ${kinds} ]] || return 0
   (
-    while IFS= read -r name; do
-      [[ ${name} =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
-      value=$(jq -j --arg n "${name}" '.secrets[$n] // ""' <<<"${settings}"; printf x)
-      export "${name}=${value%x}"
-    done < <(jq -r '.secrets // {} | keys[]' <<<"${settings}" || true)
+    nq_secrets_env "${settings}"
     nq_ext_run "${root}" "${ext}" check <<<"${theirs}"
   ) || rc=$?
   case ${rc} in
@@ -427,6 +519,7 @@ nq_check() {
   nq_secrets_check "${settings}"
   nq_settings "${root}" "${settings}"
   nq_limits "${root}" "${settings}"
+  nq_builders "${root}" "${settings}"
   while IFS= read -r part; do
     [[ -n ${part} ]] || continue
     NQ_HINT=$(jq -r .hint <<<"${part}")
@@ -725,7 +818,10 @@ nq_lint() {
         | "\(.[0].name): made by more than one workflow (\(map(.file) | join(", "))): one makes it, the others start it by its name"),
       ($w[] | .file as $f | select((.r.extension // "") == "") | .r | (., .hints // {}) | .images // [] | .[] | strings
         | select(nq_bare) | . as $i | select(any($made[]; .name == $i) | not)
-        | "\($f): its steps start the image \($i), which no workflow makes: say it under makes.images in the workflow that builds it, or give it with its registry")' <<<"${flows}" || true)
+        | "\($f): its steps start the image \($i), which no workflow makes: say it under makes.images in the workflow that builds it, or give it with its registry"),
+      ($w[] | .file as $f | select((.r.extension // "") == "") | .r.makes.images // {} | objects | to_entries[]
+        | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings | select(. != "native")
+        | "\($f): the image \($i) may be built by \(.), which only an extension checks, and its ready step has no extension: set one, or take \(.) off its builder list")' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
@@ -905,6 +1001,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
        | .value as $m
        | "line\t  makes image \(.key): built from \(link($m.build))",
+         ($m.builder // [] | arrays | select(length > 0) | "line\t    built by the first that works here of: \(join(", ")) (ready picks it)"),
          ($m.holds // {} | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
          ($m.lacks // [] | .[] | "line\t    lacks \(.)"),
          ($m.test // empty | "line\t    checked by \(link(.))"),

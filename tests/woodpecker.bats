@@ -223,3 +223,42 @@ steps:
   assert_output --partial 'ready: limits: after 120s'
   assert_output --partial 'after may run 120s'
 }
+
+@test "Woodpecker's build step reads the builder ready picked from the file ready hands it" {
+  # Issue: #25
+  stand_in podman 'exit 125'
+  stand_in docker '[[ $1 == info ]]'
+  printf 'FROM scratch\n' >"${WS}/Dockerfile"
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes: {images: {steps: {build: Dockerfile, builder: [native]}}}
+  - name: build
+    image: bash
+    commands: ['"'"'echo "build with $(jq -r .builders.steps.program .naqsha/settings.json)"'"'"']'
+  assert_success
+  assert_output --partial 'ready: builder steps: native (docker)'
+  assert_output --partial 'build with docker'
+}
+
+@test "Woodpecker starts no build step when no tool on the builder list works" {
+  # Issue: #25
+  stand_in podman 'exit 125'
+  stand_in docker 'exit 1'
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes: {images: {steps: {build: Dockerfile, builder: [native]}}}
+  - name: build
+    image: bash
+    commands: [echo "build ran"]'
+  assert_failure
+  assert_output --partial "ready: MISSING builder steps: none of native works here"
+  refute_output --partial 'build ran'
+}
