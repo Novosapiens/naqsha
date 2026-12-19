@@ -17,6 +17,42 @@
       "description": "Why each need is there, in the needs' own shape. A need given as a map's key or a list's item has its reason under that key or item (why.configs.bazel, why.files.<path>, why.secrets.GH_TOKEN); a need given as one value has it under its kind (why.history, why.settings). A hint's reason is under why.hints. naqsha lint fails on a need with no reason, and on a reason that names no need.",
       "$ref": "#/$defs/why"
     },
+    "makes": {
+      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file) and a note. naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it) and on one made twice, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin doesn't check it.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "images": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[a-z][a-z0-9-]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["build"],
+            "properties": {
+              "build": { "description": "The file the image is built from, such as its Dockerfile.", "$ref": "#/$defs/path" },
+              "holds": {
+                "description": "The tools the image holds, each by the file that pins its version (its Dockerfile, a lock file, .bazelversion): the pin stays in one place.",
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+                "additionalProperties": { "$ref": "#/$defs/path" }
+              },
+              "lacks": {
+                "description": "What the image must not hold, kept out on purpose: plain words, a short item each.",
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "\\S" }
+              },
+              "test": { "description": "A check of the image's contents, such as a container-structure-test file, that holds it to holds and lacks.", "$ref": "#/$defs/path" },
+              "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
+            }
+          }
+        }
+      }
+    },
     "runs": {
       "description": "The hand-written programs each step after ready goes through, by step name, in order after its command: each <file> or <file>: <name> (a function, a subcommand), a path from the checkout's root; a folder (ending in /) or a glob where the chain fans out. naqsha lint checks each file is there, each name is in its file, that the step's commands name the first, and each one's file names the next; naqsha paths counts each file as the CI process's. Said on the map; the plugin doesn't check it.",
       "type": "object",

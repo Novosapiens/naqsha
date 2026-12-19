@@ -142,7 +142,7 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -152,12 +152,13 @@ NQ_JQ='
       elif type == "object" then keys[] | [$k, .]
       elif type == "array" then .[] | [$k, tostring]
       else [$k] end;
-  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .hints) | nq_kind_paths),
+  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .makes, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
   def nq_files: (., .hints // {}) | (.configs // {} | .[] | if type == "array" then .[] else . end),
     (.files // [] | .[]), (.settings // {} | .file, .schema) | strings;
+  def nq_made_files: .makes.images // {} | objects | .[] | .build, .test, (.holds // {} | .[]) | strings;
   def nq_hop: capture("^(?<file>[^:]+?)(: (?<name>.+))?$");
   def nq_cmd_words: [(.commands // []) | if type == "array" then .[] else . end | strings
     | splits("[\\s;|&()<>\"'"'"'=]+") | select(. != "") | ltrimstr("./")];
@@ -389,7 +390,11 @@ nq_ext_check() {
   theirs=$(jq -c "${NQ_JQ}"' nq_ext' <<<"${settings}") || return 2
   if [[ -z ${ext} ]]; then
     # uses, leaves, cleans and alone are said on the map, and need no extension.
-    kinds=$(jq -r '[.needs, .hints | del(.uses, .leaves, .cleans, .alone) | keys[]] | unique | join(", ")' <<<"${theirs}")
+    # An image by a bare name is one a workflow on the map makes: lint holds it to that.
+    kinds=$(jq -r '[.needs, .hints | del(.uses, .leaves, .cleans, .alone, .images) | keys[]] | unique | join(", ")' <<<"${theirs}")
+    while IFS= read -r name; do
+      [[ -z ${name} ]] || echo "ready: note: image ${name}: one a workflow on the map makes (makes.images); not checked here"
+    done < <(jq -r '.needs.images // [] | .[]' <<<"${theirs}" || true)
     if [[ -n ${kinds} ]]; then
       echo "naqsha: the settings name kinds only an extension checks (${kinds}), and no extension is set" >&2
       return 2
@@ -506,7 +511,7 @@ nq_paths_json() {
     while IFS= read -r path; do
       [[ -z ${path} ]] || nq_glob "${root}" "${path}" true
     done < <(jq -r "${NQ_JQ}"' .[] | (.doc // {} | nq_steps) | select(. != [] and (.[0] | nq_is_ready))
-      | .[0].settings // {} | nq_files' <<<"${flows}" || true)
+      | .[0].settings // {} | nq_files, nq_made_files' <<<"${flows}" || true)
     # The programs a step runs: each word of its commands that is a file in the checkout, and each
     # file its ready step's runs names.
     while IFS= read -r word; do
@@ -708,6 +713,22 @@ nq_lint() {
     | ([$s[1:][] | select(.name == $n)]) as $m
     | if $m == [] then "\($f)\t\($n)\tnone\t\([$s[1:][].name] | join(", "))"
       else "\($f)\t\($n)\t\(.value | tojson)\t\($m[0] | [(.commands // []) | if type == "array" then .[] else . end | strings] | join(" ; ") | gsub("[\t\n]"; " "))" end' <<<"${flows}" || true)
+  # makes: an image a workflow makes, by its bare name, is made once, from files in the checkout;
+  # an image a step starts by a bare name is one a workflow makes, unless the extension knows it.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {})}] as $w
+    | [$w[] | .file as $f | .r.makes.images // {} | objects | keys[] | {file: $f, name: .}] as $made
+    | ($made | group_by(.name)[] | select(length > 1)
+        | "\(.[0].name): made by more than one workflow (\(map(.file) | join(", "))): one makes it, the others start it by its name"),
+      ($w[] | .file as $f | select((.r.extension // "") == "") | .r | (., .hints // {}) | .images // [] | .[] | strings
+        | select(nq_bare) | . as $i | select(any($made[]; .name == $i) | not)
+        | "\($f): its steps start the image \($i), which no workflow makes: say it under makes.images in the workflow that builds it, or give it with its registry")' <<<"${flows}" || true)
+  while IFS=$'\t' read -r file line; do
+    [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | nq_made_files | "\($f)\t\(.)"' <<<"${flows}" || true)
   # A limit is kept by the step it names: each step name under limits.time is a step after ready;
   # and a step runs within its limits or not, so there's no hint of one.
   while IFS= read -r line; do
@@ -850,7 +871,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
-      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs)
+      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -863,6 +884,14 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if ($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready) then "line\t  has no clone: ready checks only what needs none" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.runs // {} | objects | to_entries[]
        | "line\t  step \(.key) runs: \(.value | join(" → "))" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
+       | .value as $m
+       | "line\t  makes image \(.key): built from \(link($m.build))",
+         ($m.holds // {} | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
+         ($m.lacks // [] | .[] | "line\t    lacks \(.)"),
+         ($m.test // empty | "line\t    checked by \(link(.))"),
+         ($m.note // empty | "line\t    \(.)")
+     else empty end),
     (if $d | nq_trigger then "line\t  runs on a push or pull request only when it changes the CI process (trigger: ci-changes; naqsha paths)" else empty end),
     ([$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
       | select(.value | type == "object" and has("from_secret"))

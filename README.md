@@ -125,12 +125,44 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
+| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `trigger` | `ci-changes`: the workflow runs on a push or pull request only when it changes the CI process | Nothing; `lint` fails when its `when` isn't the CI process's paths (see below) |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
+
+## Images a workflow makes
+
+An image that many steps start is one workflow's to build, and its spec is that workflow's to say, once, under `makes`:
+
+```yaml
+# .woodpecker/steps-image.yml
+makes:
+  images:
+    steps:
+      build: ci/steps/Dockerfile
+      holds: {bazel: .bazelversion, jq: ci/steps/Dockerfile, uv: ci/steps/Dockerfile}
+      lacks: [browsers, extra language runtimes]
+      test: ci/steps/structure-test.yaml
+      note: Close to GitHub's ubuntu-latest, pinned by digest.
+```
+
+```yaml
+# .woodpecker/test.yml
+images: [steps]
+```
+
+- `build`: the file it is built from.
+- `holds`: each tool it holds, by the file that pins the tool's version, so the pin is written once, where it is kept.
+- `lacks`: what it must not hold, kept out on purpose.
+- `test`: a check of its contents that holds it to `holds` and `lacks`, such as a [container-structure-test](https://github.com/GoogleContainerTools/container-structure-test) file (`fileExistenceTests` with `shouldExist: false` for what it lacks, `commandTests` for a tool's version). Naqsha doesn't run it.
+- `note`: plain sentences, for anything else.
+
+`naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, and on a file `makes` names that isn't in the checkout.
+`naqsha paths` counts each of those files.
+The plugin notes an image given by a bare name with no extension, as one a workflow on the map makes; with an extension, the extension checks it, as before.
 
 ## What a step runs
 
