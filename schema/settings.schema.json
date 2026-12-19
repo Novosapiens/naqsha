@@ -86,8 +86,8 @@
       }
     },
     "trigger": {
-      "description": "ci-changes: the workflow runs on a push or pull request only when it changes the CI process: its when's path.include for those events is what naqsha paths prints (naqsha paths --write sets it), and naqsha lint fails when it isn't. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
-      "enum": ["ci-changes"]
+      "description": "Where the workflow's when gets its file list (path.include) for a push or pull request. ci-changes: it runs only when a change touches the CI process: the list is what naqsha paths prints. own-changes: it runs only when a change touches a file its own needs name (its workflow file, files, configs, settings, makes, rules, runs, its steps' commands, its extension): the list is what naqsha paths <workflow> prints. For both, naqsha paths --write sets it and naqsha lint fails when it isn't. by-hand: the list is written by hand, as a choice; naqsha lint warns on a hand-written list only in a workflow with no trigger. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
+      "enum": ["ci-changes", "own-changes", "by-hand"]
     },
     "extension": {
       "description": "A command, run from the checkout's root, that checks and explains the kinds this schema doesn't know. It is run with schema, check or explain after its own words.",

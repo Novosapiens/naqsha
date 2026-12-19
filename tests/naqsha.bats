@@ -849,11 +849,158 @@ steps:
     commands: [make test]'
   run "${NQ}" explain "${WS}/.woodpecker"
   assert_success
-  assert_line '  runs on a push or pull request only when it changes the CI process (trigger: ci-changes; naqsha paths)'
+  assert_line '  runs on push, pull_request, when one of these changes: .woodpecker/**'
+  assert_line "  its file list: the CI process's paths (trigger: ci-changes; naqsha paths)"
   plugin '{"does": "Checks the map.", "trigger": "ci-changes", "extension": "./ext", "widgets": ["here"]}'
   assert_success
   assert_line 'ready: widget:here: ok'
   assert_line 'ready: test has all it needs'
+}
+
+# tools_image: Neev's tools-image workflow, as files: the image's Dockerfile and the lock file its
+# tool is pinned in, and the script its build step runs, which runs the Python program after it.
+tools_image() {
+  mkdir -p "${WS}/ci/executor"
+  printf 'FROM scratch\n' >"${WS}/ci/executor/Dockerfile"
+  printf 'crane 0.20\n' >"${WS}/ci/executor/tools.lock"
+  printf '#!/usr/bin/env bash\npython3 executor_image.py\n' >"${WS}/ci/executor-image.sh"
+  printf 'print("built")\n' >"${WS}/executor_image.py"
+  workflow tools-image 'when:
+  - event: [push, pull_request]
+    path: {include: [ci/executor/**, old.txt]}
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the tools image.
+      leaves: []
+      trigger: own-changes
+      makes:
+        images:
+          tools: {build: ci/executor/Dockerfile, holds: {crane: ci/executor/tools.lock}}
+      runs: {build: [ci/executor-image.sh, executor_image.py]}
+  - name: build
+    image: bash
+    commands: [ci/executor-image.sh]'
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      files: [.bazelrc]
+      why: {files: {.bazelrc: Bazel reads it.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+}
+
+@test "trigger: own-changes takes a workflow's file list from its own needs: paths <workflow> prints it, --write sets it, lint fails when it drifts" {
+  tools_image
+  run "${NQ}" paths "${WS}/.woodpecker" tools-image
+  assert_success
+  assert_output '.woodpecker/tools-image.yml
+ci/executor-image.sh
+ci/executor/Dockerfile
+ci/executor/tools.lock
+executor_image.py'
+  run "${NQ}" paths "${WS}/.woodpecker" test.yml
+  assert_output '.bazelrc
+.woodpecker/test.yml'
+  run "${NQ}" paths "${WS}/.woodpecker" nope
+  assert_failure 2
+  assert_output 'naqsha: no workflow nope in '"${WS}"'/.woodpecker'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "tools-image.yml: a when on push or pull_request doesn't have the paths its own needs name as its path.include; it lacks .woodpecker/tools-image.yml, ci/executor-image.sh, ci/executor/Dockerfile, ci/executor/tools.lock, executor_image.py; it names ci/executor/**, old.txt, which none of its own needs name (naqsha paths --write sets it)"
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  assert_success
+  assert_output 'naqsha paths: tools-image.yml runs on a push or pull request only when it changes one of the 5 paths its own needs name'
+  run yq -o=json -I=0 '.when' "${WS}/.woodpecker/tools-image.yml"
+  assert_output '[{"event":["push","pull_request"],"path":{"include":[".woodpecker/tools-image.yml","ci/executor-image.sh","ci/executor/Dockerfile","ci/executor/tools.lock","executor_image.py"]}}]'
+  run yq -o=json -I=0 '.when' "${WS}/.woodpecker/test.yml"
+  assert_output 'null'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  # A need added without its path: lint names it, as for ci-changes.
+  yq -i '.steps[0].settings.configs = {"crane": "ci/crane.yaml"} | .steps[0].settings.why.configs = {"crane": "crane reads it"}' "${WS}/.woodpecker/tools-image.yml"
+  : >"${WS}/ci/crane.yaml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output --partial "tools-image.yml: a when on push or pull_request doesn't have the paths its own needs name as its path.include; it lacks ci/crane.yaml (naqsha paths --write sets it)"
+  # Naming the workflow writes only it.
+  run "${NQ}" paths "${WS}/.woodpecker" tools-image --write
+  assert_output 'naqsha paths: tools-image.yml runs on a push or pull request only when it changes one of the 6 paths its own needs name'
+  run "${NQ}" paths "${WS}/.woodpecker" test --write
+  assert_success
+  assert_output "naqsha paths: test.yml's ready step says no trigger: ci-changes or own-changes, so its when is left as it is"
+}
+
+@test "trigger: own-changes with no when gets one, and lint says so first" {
+  tools_image
+  yq -i 'del(.when)' "${WS}/.woodpecker/tools-image.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "tools-image.yml: its ready step says trigger: own-changes, but it has no when, so it runs on every change: give it a when on push and pull_request with path.include the paths its own needs name (naqsha paths --write sets it)"
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "lint warns on a path.include written by hand in a workflow with no trigger, and not once it says trigger: by-hand" {
+  workflow test 'when:
+  - event: pull_request
+    path: {include: [src/**]}
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs the tests., leaves: []}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output "test.yml: warning: its when has a path.include written by hand, and its ready step says no trigger, so nothing checks the list against the files its steps use: say trigger: own-changes to take it from its own needs (naqsha paths --write), or trigger: by-hand to keep it as a choice
+naqsha lint: 1 ready steps, all as the schema says"
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '  runs on pull_request, when one of these changes: src/**'
+  assert_line '  its file list: written by hand, and nothing checks it (no trigger)'
+  yq -i '.steps[0].settings.trigger = "by-hand"' "${WS}/.woodpecker/test.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '  its file list: written by hand, as a choice (trigger: by-hand)'
+  run "${NQ}" paths "${WS}/.woodpecker" --write
+  assert_output ''
+}
+
+@test "explain says when every workflow runs, a ready step or none: each event, its branch, its file list or every change" {
+  tools_image
+  workflow nightly 'when:
+  - event: [push]
+    branch: main
+    path: {include: [src/**], exclude: [src/docs/**]}
+  - event: cron
+    cron: nightly
+steps:
+  - name: trace
+    image: bash
+    commands: [make trace]'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  runs on push, on branch main, when one of these changes: src/**, unless only these change: src/docs/**'
+  assert_line '  runs on cron'
+  assert_line '  runs on push, pull_request, when one of these changes: ci/executor/**, old.txt'
+  assert_line '  its file list: the paths its own needs name (trigger: own-changes; naqsha paths tools-image)'
+  assert_line '  runs on every event, on every change (it has no when)'
+  run "${NQ}" explain "${WS}/.woodpecker" --json
+  assert_success
+  run jq -c '.workflows[] | {workflow, trigger, when}' <<<"${output}"
+  assert_output '{"workflow":"nightly","trigger":null,"when":[{"events":["push"],"on_change":true,"branch":"main","paths":["src/**"],"exclude":["src/docs/**"]},{"events":["cron"],"on_change":false}]}
+{"workflow":"test","trigger":null,"when":[{"events":null,"on_change":true,"paths":null}]}
+{"workflow":"tools-image","trigger":"own-changes","when":[{"events":["push","pull_request"],"on_change":true,"paths":["ci/executor/**","old.txt"]}]}'
 }
 
 @test "lint fails on a ready step that doesn't say what its steps leave, and on a thing left that nothing cleans on a schedule" {
