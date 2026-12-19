@@ -1089,3 +1089,93 @@ chain() {
   assert_line "test.yml: step lint runs tools/ci then ci/step.sh: lint, but tools/ci names neither step.sh nor lint: fix runs to the chain the code has now"
   assert_line "test.yml: step other's commands don't name ci/step.sh, the first program its runs says it goes through: fix runs, or the commands"
 }
+
+# image: the steps image's files, and the workflow that builds it.
+image() {
+  mkdir -p "${WS}/ci/steps"
+  printf 'FROM ubuntu\n' >"${WS}/ci/steps/Dockerfile"
+  printf 'schemaVersion: 2.0.0\n' >"${WS}/ci/steps/structure.yaml"
+  printf '7.4.0\n' >"${WS}/.bazelversion"
+  workflow steps-image 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes:
+        images:
+          steps:
+            build: ci/steps/Dockerfile
+            holds: {bazel: .bazelversion, jq: ci/steps/Dockerfile}
+            lacks: [browsers, extra language runtimes]
+            test: ci/steps/structure.yaml
+            note: Close to GitHub'"'"'s ubuntu-latest.
+  - name: build
+    image: bash
+    commands: [docker build -f ci/steps/Dockerfile .]'
+}
+
+@test "lint passes an image a workflow makes and others start by its name; explain shows its spec, paths its files" {
+  image
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      images: [steps]
+      why: {images: {steps: the tests run in it.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_line '  makes image steps: built from [ci/steps/Dockerfile](https://example.test/r/ci/steps/Dockerfile)'
+  assert_line '    holds bazel, pinned in [.bazelversion](https://example.test/r/.bazelversion)'
+  assert_line '    lacks browsers'
+  assert_line '    checked by [ci/steps/structure.yaml](https://example.test/r/ci/steps/structure.yaml)'
+  assert_line "    Close to GitHub's ubuntu-latest."
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_line 'ci/steps/Dockerfile'
+  assert_line 'ci/steps/structure.yaml'
+  assert_line '.bazelversion'
+}
+
+@test "lint fails on an image no workflow makes, one made twice, and a makes file that isn't there" {
+  image
+  rm "${WS}/ci/steps/structure.yaml"
+  workflow again 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds it again.
+      leaves: []
+      makes: {images: {steps: {build: ci/steps/Dockerfile}}}
+  - name: build
+    image: bash
+    commands: [docker build .]'
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      images: [tools]
+      why: {images: {tools: the tests run in it.}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "steps: made by more than one workflow (again.yml, steps-image.yml): one makes it, the others start it by its name"
+  assert_line "test.yml: its steps start the image tools, which no workflow makes: say it under makes.images in the workflow that builds it, or give it with its registry"
+  assert_line "steps-image.yml: its ready step's makes names ci/steps/structure.yaml, which isn't in the checkout: fix it, or add the file"
+}
+
+@test "the plugin notes an image a workflow makes, with no extension, and takes makes as the map's" {
+  plugin '{"images": ["steps"], "makes": {"images": {"tools": {"build": "Dockerfile"}}}}'
+  assert_success
+  assert_line 'ready: note: image steps: one a workflow on the map makes (makes.images); not checked here'
+  assert_line 'ready: test has all it needs'
+}
