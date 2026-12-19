@@ -999,3 +999,93 @@ steps:
   assert_success
   assert_line '    limit time: test 30m — the tests must not hang the runner.'
 }
+
+# chain: a step's programs, three hops deep: tools/ci calls ci/step.sh's lint, which runs ci/steps/.
+chain() {
+  mkdir -p "${WS}/tools" "${WS}/ci/steps"
+  printf '#!/bin/sh\n# step: runs ci/step.sh\nexec ci/step.sh "$@"\n' >"${WS}/tools/ci"
+  printf '#!/bin/sh\nlint() { sh ci/steps/lint.sh; }\n"$@"\n' >"${WS}/ci/step.sh"
+  printf 'echo lint\n' >"${WS}/ci/steps/lint.sh"
+}
+
+@test "lint passes a runs chain whose every hop holds, and explain and paths show it" {
+  chain
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the code.
+      leaves: []
+      runs: {lint: ["tools/ci: step", "ci/step.sh: lint", ci/steps/]}
+  - name: lint
+    image: bash
+    commands: [tools/ci step lint 30]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '  step lint runs: tools/ci: step → ci/step.sh: lint → ci/steps/'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_success
+  assert_line 'tools/ci'
+  assert_line 'ci/step.sh'
+  assert_line 'ci/steps/**'
+}
+
+@test "paths counts a file a step's commands run, with no runs said" {
+  chain
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Lints the code., leaves: []}
+  - name: lint
+    image: bash
+    commands: ["./tools/ci step lint 30", "echo done"]'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_success
+  assert_line 'tools/ci'
+  refute_line 'ci/step.sh'
+}
+
+@test "lint fails on a runs chain that no longer holds: a file gone, a name renamed, a broken link, a step not there" {
+  chain
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the code.
+      leaves: []
+      runs:
+        lint: ["tools/ci: step", "ci/step.sh: check", ci/other.sh]
+        test: [ci/step.sh]
+        unit: [ci/gone/]
+  - name: lint
+    image: bash
+    commands: [tools/ci step lint 30]
+  - name: unit
+    image: bash
+    commands: [make unit]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: step lint runs ci/step.sh: check, but ci/step.sh doesn't say check: fix runs to the name it has now"
+  assert_line "test.yml: step lint runs ci/other.sh, which isn't in the checkout: fix runs, or add it"
+  assert_line "test.yml: its ready step's runs names test, which no step after ready is: name one of lint, unit"
+  assert_line "test.yml: step unit runs ci/gone/, which matches nothing in the checkout: fix runs, or add it"
+  printf '#!/bin/sh\nexec ci/run.sh "$@"\n' >"${WS}/tools/ci"
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the code.
+      leaves: []
+      runs: {lint: [tools/ci, "ci/step.sh: lint"], other: [ci/step.sh]}
+  - name: lint
+    image: bash
+    commands: [tools/ci step lint 30]
+  - name: other
+    image: bash
+    commands: [make other]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: step lint runs tools/ci then ci/step.sh: lint, but tools/ci names neither step.sh nor lint: fix runs to the chain the code has now"
+  assert_line "test.yml: step other's commands don't name ci/step.sh, the first program its runs says it goes through: fix runs, or the commands"
+}

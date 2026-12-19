@@ -125,11 +125,32 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
+| `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `trigger` | `ci-changes`: the workflow runs on a push or pull request only when it changes the CI process | Nothing; `lint` fails when its `when` isn't the CI process's paths (see below) |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
+
+## What a step runs
+
+A step's command usually calls hand-written code that does the real work, through several layers.
+`runs` says that chain, for each step by its name, so the map shows which code a step runs:
+
+```yaml
+runs:
+  lint: ["plugin/bin/neev-ci: woodpecker step", "ci/step.sh: lint", ci/steps/]
+```
+
+Each hop is a file from the checkout's root, with the name it is called by in it after `: ` (a function, a subcommand), or a folder (ending in `/`) or a glob where the chain fans out.
+A list of names that are only words would rot, so `naqsha lint` checks the chain holds:
+- each file is in the checkout, and each name is in its file
+- the step's commands name the first hop (its file's name, or its name)
+- each hop's file names the next (its file's name, or its name), so a rename or a call rewired fails `lint`, not only a file taken away
+
+A folder or a glob is only checked to match something, and the chain isn't followed through it.
+
+`naqsha paths` counts each file `runs` names as the CI process's, and, with no `runs`, each word of a step's commands that is a file in the checkout.
 
 ## Limits
 
@@ -204,6 +225,7 @@ steps:
 `naqsha paths` prints the CI process's paths, from the map, as Woodpecker's globs:
 - the workflows' folder, `.woodpecker/**`
 - each file a ready step's needs or hints name: `configs`, `files`, and the `settings`' `file` and `schema`; a folder as all in it, a name with `*`, `?`, `[` or `{` escaped
+- each word of a step's commands that is a file in the checkout, and each file, folder or glob its ready step's `runs` names
 - each word of an extension's command that is a file in the checkout, and the paths the extension prints for `paths` (see below)
 
 It is every workflow's, together: a change to any workflow's needs is a change to the CI process.
