@@ -76,6 +76,32 @@ The plugin doesn't check `does` or `why`: they are for the map.
 `naqsha lint` fails on a ready step without `does`, on a need with no reason, and on a reason that names no need.
 So a need taken off takes its reason with it, and the map never says a step needs what it doesn't.
 
+## A workflow with no clone
+
+A workflow that only waits for others and reports (a gate), or sends a run's trace, has no clone (`skip_clone: true`).
+It still needs things: a secret, a service it calls, a program on the agent, the machine.
+So it starts with a `ready` step too, which checks what needs no checkout: `secrets`, `services`, `images`, `machine`, and the extension's kinds.
+
+```yaml
+skip_clone: true
+depends_on: [lint, test]
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Passes once every workflow it waits for passed.
+      services: [https://ci.example.com/api]
+      extension: ci-needs
+      why:
+        services: {"https://ci.example.com/api": it reads their statuses from the CI server.}
+  - name: passed
+    image: bash
+    commands: [ci-passed lint test]
+```
+
+Its workspace is empty, so `naqsha lint` fails on a need there that reads the checkout (`configs`, `files`, `history`, `settings`, at the top or under `hints`), and on an extension that is a file in the checkout (`tools/ci-needs`): name a program on the agent's `PATH` instead.
+Every workflow with steps has a `ready` step first, with a clone or without one, so none is missing from the map.
+
 ## Settings
 
 | Setting | What it says | What the plugin checks |
@@ -179,7 +205,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
-| `naqsha lint [<dir>]` | Fails on a workflow with a clone whose first step isn't `ready`, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, and a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths |
+| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, and a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths |
 | `naqsha paths [<dir>] [--write]` | Prints the paths the CI process depends on, as globs; with `--write`, sets them as each `trigger: ci-changes` workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |

@@ -185,3 +185,23 @@ steps:
   assert_output --partial 'ready: w has all it needs'
   assert_output --partial 'after ran'
 }
+
+@test "Woodpecker runs a ready step in a workflow with no clone, checking what needs none" {
+  woodpecker 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Passes once the others passed.
+      secrets: &secrets
+        GH_TOKEN: {from_secret: gh_token}
+      machine: [awake]
+  - name: gate
+    image: bash
+    environment: *secrets
+    commands: [echo "gate ran"]' 'gh_token: abc'
+  assert_success
+  assert_output --partial 'ready: secret GH_TOKEN: set'
+  assert_output --partial 'ready: w has all it needs'
+  assert_output --partial 'gate ran'
+}
