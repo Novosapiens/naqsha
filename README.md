@@ -57,6 +57,22 @@ steps:
 A plugin step has no `commands` or `environment`.
 Each secret the steps after `ready` get goes under `secrets`, under the variable name they get it as; a YAML anchor shares it with them.
 
+### Steps with `depends_on`
+
+Woodpecker runs a workflow's steps in order, so none starts after a failed `ready`.
+Once any step has a `depends_on` (an empty one too), that order is gone: each step waits only for the steps it names, and one that names none starts at once, even when `ready` fails.
+So in such a workflow each step after `ready` waits for it, itself or through a step it names:
+
+```yaml
+  - name: install
+    depends_on: [ready]
+  - name: test
+    depends_on: [install]
+```
+
+`naqsha lint` fails on a step that doesn't.
+A workflow's own `depends_on`, at the top of its file, names other workflows: each has its own `ready` step, so `lint` doesn't check it.
+
 ## Why each need is there
 
 `does` is one plain sentence: what the workflow's steps do.
@@ -128,6 +144,8 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
+| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat (see below) |
+| `stage` | Where the workflow stands on a change's way: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing: the columns of `explain --checks` |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
@@ -219,6 +237,49 @@ A list of names that are only words would rot, so `naqsha lint` checks the chain
 A folder or a glob is only checked to match something, and the chain isn't followed through it.
 
 `naqsha paths` counts each file `runs` names as the CI process's, and, with no `runs`, each word of a step's commands that is a file in the checkout.
+
+## What a workflow checks
+
+`checks` says which checks the steps run, and on which files, so the map shows where each one runs and whether one runs twice:
+
+```yaml
+stage: pull-request
+checks:
+  shellcheck:
+    does: Finds mistakes in shell scripts.
+    step: lint
+    tool: shellcheck
+    via: [prek, bazel]
+    files: changed
+  markdown:
+    does: Holds each Markdown file to one sentence per line.
+    step: lint
+    tool: markdownlint
+    files: changed
+    again: Two pull requests may edit the same file.
+```
+
+- `does`: what it finds, in one sentence.
+- `step`: the step that runs it.
+- `tool`: the program that does the work, so the same work under two names is seen. Where a program's subcommands do different work, name them: `go vet`, `go test`.
+- `files`: which files it gets: `changed`, `reached` (the changed ones and what depends on them), `every`, or the project's own word for another scope.
+- `via`: the tools it runs inside, the outermost first. Here prek starts Bazel, which starts ShellCheck. Each tool's own config file and options stay under `configs` and `options`, so `ready` checks the inner tool's config file as it does the outer one's.
+- `options`: the project's own choices for the check, such as a mode, said on the map as they are.
+- `otherwise`: what runs when the check can't.
+- `again`: why it runs although the tool gets those files elsewhere too.
+
+All but the first four are optional, and so are `checks` and `stage`.
+
+`naqsha explain --checks` prints every workflow's checks as one Markdown table: a row per check, by tool, and a column per `stage`, each cell with the files the check gets and the workflow.
+A workflow with checks and no `stage` has a column of its own.
+With `--json`, it prints them as data, for a project to add to.
+
+`naqsha lint` fails on a check that names a step the workflow doesn't have.
+It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose `stage` is `pull-request` or `merge-queue`.
+`every` overlaps any other files, and `changed` overlaps `reached`.
+It is a warning as a merge queue runs some checks again on purpose: `naqsha lint --strict` fails on it, and on every other warning.
+
+Nothing checks yet that the steps run what `checks` says, and the steps aren't handed it.
 
 ## Limits
 
@@ -389,8 +450,8 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
-| `naqsha explain [<dir>] [--base <url>] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent |
-| `naqsha lint [<dir>]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, and a `trigger: own-changes` one whose `when` isn't the paths its own needs name; warns on a hand-written `path.include` in a workflow with no `trigger` |
+| `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, and a `trigger: own-changes` one whose `when` isn't the paths its own needs name; warns on a hand-written `path.include` in a workflow with no `trigger`, and on a [check that repeats](#what-a-workflow-checks) another before a merge; with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
@@ -439,6 +500,7 @@ The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, in
 `tests/local-ci --install` runs it before each `git push` from your clone.
 
 What the tests found Woodpecker does:
+- Once a step has `depends_on`, a step that names none starts at once, even when `ready` fails.
 - A top-level list of plain values reaches the plugin joined with commas, so an item with a comma arrives as two.
 - A secret Woodpecker doesn't have stops the pipeline before `ready` runs, so `ready`'s secret check is for one that is set but empty, or holds the placeholder.
 - Woodpecker substitutes `${...}` in the file itself, without the secrets, so a step that reads a secret in its shell writes `$${NAME}`.

@@ -85,6 +85,37 @@
         "items": { "type": "string", "pattern": "^[^/\\s:][^\\s:]*(: \\S.*)?$" }
       }
     },
+    "stage": {
+      "description": "Where the workflow stands on a change's way: pull-request, merge-queue, after-merge, nightly, or the project's own word. The columns of naqsha explain --checks; naqsha lint compares the checks of the first two, which run before a merge. Said on the map; the plugin doesn't check it.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "checks": {
+      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again. Said on the map; the plugin doesn't check it, nor that the steps run them.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["does", "step", "tool", "files"],
+        "properties": {
+          "does": { "description": "What it finds: one plain sentence.", "type": "string", "pattern": "\\S" },
+          "step": { "description": "The step that runs it.", "type": "string", "minLength": 1 },
+          "tool": { "description": "The program that does the work, so the same work under two names is seen; with its subcommand when each does other work (go vet, go test).", "type": "string", "pattern": "\\S" },
+          "via": {
+            "description": "The tools it runs inside, the outermost first, such as [prek, bazel]. Each tool's own config file and options stay under configs and options.",
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "\\S" }
+          },
+          "files": { "description": "Which files it gets: changed, reached (the changed ones and what depends on them), every, or the project's own word for another scope.", "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "options": { "description": "The project's own choices for the check, such as a mode: said on the map as they are.", "type": "object", "minProperties": 1 },
+          "otherwise": { "description": "What runs when the check can't: a plain sentence.", "type": "string", "pattern": "\\S" },
+          "again": { "description": "Why it runs although the tool already gets those files elsewhere before a merge: a plain sentence.", "type": "string", "pattern": "\\S" }
+        }
+      }
+    },
     "trigger": {
       "description": "Where the workflow's when gets its file list (path.include) for a push or pull request. ci-changes: it runs only when a change touches the CI process: the list is what naqsha paths prints. own-changes: it runs only when a change touches a file its own needs name (its workflow file, files, configs, settings, makes, rules, runs, its steps' commands, its extension): the list is what naqsha paths <workflow> prints. For both, naqsha paths --write sets it and naqsha lint fails when it isn't. by-hand: the list is written by hand, as a choice; naqsha lint warns on a hand-written list only in a workflow with no trigger. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
       "enum": ["ci-changes", "own-changes", "by-hand"]
