@@ -1535,3 +1535,80 @@ EOF
   assert_line '{"step":"publish","variable":"TOKEN","from_secret":"gh_token"}'
   assert_line '{"step":"publish","setting":"username","from_secret":"docker_username"}'
 }
+
+# checked <name> <stage, or ""> <checks, YAML flow>: a workflow whose step lint runs those checks.
+checked() {
+  mkdir -p "${WS}/.woodpecker"
+  printf 'steps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n%s      checks: %s\n  - {name: lint, image: bash, commands: [make lint]}\n' \
+    "${2:+      stage: $2$'\n'}" "$3" >"${WS}/.woodpecker/$1.yml"
+}
+
+@test "checks: explain shows each, with the tools it runs inside, and --checks is one table by tool and stage" {
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: changed}, md: {does: Checks a|b., step: lint, tool: markdownlint, files: changed}}'
+  checked queue merge-queue '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: every, again: the code is joined, options: {mode: quick}, otherwise: the full check}}'
+  checked extra '' '{spell: {does: Finds typos., step: lint, tool: codespell, files: docs}}'
+  run "${NQ}" lint "${WS}/.woodpecker" --strict
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  stage: pull-request'
+  assert_line '  check sh: shellcheck (in prek → bazel), files: changed, in step lint — Finds shell mistakes.'
+  assert_line "  check sh: shellcheck (in prek → bazel), files: every, in step lint — Finds shell mistakes.; options: {\"mode\":\"quick\"}; when it can't run: the full check; runs again: the code is joined"
+  refute_line --partial 'checks sh'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output '| Tool | Check | pull-request | merge-queue | extra | What it finds |
+| --- | --- | --- | --- | --- | --- |
+| codespell | spell | – | – | docs | Finds typos. |
+| markdownlint | md | changed (pr) | – | – | Checks a\|b. |
+| shellcheck (in prek → bazel) | sh | changed (pr) | every (queue) | – | Finds shell mistakes. |'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".columns, (.checks[] | [.tool, .workflow, .stage, .files, .again])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["pull-request","merge-queue","extra"]'
+  assert_line '["shellcheck","queue","merge-queue","every","the code is joined"]'
+}
+
+@test "checks: lint warns when a tool gets overlapping files twice before a merge, and --strict fails on it" {
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}'
+  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}'
+  local said='warning: shellcheck runs twice before a merge on files that overlap: check sh in pr, step lint (files: changed), and check scripts in queue, step lint (files: every): take one off, or say under again why it runs again'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "${said}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "${said}"
+  # Not before a merge, or other files: no repeat.
+  checked queue nightly '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: vendored}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  rm "${WS}/.woodpecker/queue.yml"
+  # In one workflow, whatever its stage.
+  checked pr '' '{a: {does: Lints., step: lint, tool: pnpm lint, files: every}, b: {does: Lints., step: lint, tool: pnpm lint, files: every}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial 'warning: pnpm lint runs twice before a merge'
+}
+
+@test "checks: lint fails on a step that isn't there and on a check with no tool; the plugin takes checks and stage as the map's" {
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lnt, tool: shellcheck, files: changed}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "pr.yml: its ready step's check sh names the step lnt, which no step after ready is: name one of lint"
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, files: changed}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial "pr.yml: the ready step's settings aren't what the schema allows"
+  plugin '{"does": "Lints.", "stage": "pull-request", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"}}}'
+  assert_success
+  assert_output 'ready: test has all it needs'
+}
+
+@test "explain --checks says so when no ready step lists checks" {
+  gate '  - {name: a, image: bash, commands: [a]}'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output 'No ready step says which checks its steps run (checks).'
+}
