@@ -158,6 +158,26 @@ NQ_JQ='
   def nq_steps: (.steps // []) | if type == "object" then to_entries | map(.value + {name: .key}) else . end;
   def nq_image_name: tostring | split("/") | last | split("@")[0] | split(":")[0];
   def nq_is_ready: .name == "ready" and ((.image // "") | nq_image_name) == "naqsha";
+  # nq_ungated: the steps after ready that start without waiting for it. Once any step has a
+  # depends_on ([] too), Woodpecker starts each step as soon as the steps it names are done, so one
+  # that names none, or only such steps, runs even when ready fails.
+  def nq_ungated: nq_steps as $s
+    | if any($s[]; .depends_on != null) then
+        ($s[1:] | map({name, on: (.depends_on // [] | [.] | flatten)})) as $after
+        | def waits: . as $in | ($in + [$after[] | select(any(.on[]; . as $x | any($in[]; . == $x))) | .name] | unique)
+            | if . == $in then . else waits end;
+          ([$s[0].name] | waits) as $gated
+        | $after[].name | select(. as $n | any($gated[]; . == $n) | not)
+      else empty end;
+  # nq_step_secrets: each secret a step gets: in its environment ({step, variable, from_secret}), or
+  # in a plugin step'"'"'s settings, at any depth ({step, setting, from_secret}). The ready step'"'"'s own
+  # settings are its needs, said as such.
+  def nq_step_secrets: nq_steps[] | .name as $n
+    | ((.environment // {}) | objects | to_entries[] | select(.value | type == "object" and has("from_secret"))
+        | {step: $n, variable: .key, from_secret: .value.from_secret}),
+      (select(nq_is_ready | not) | (.settings // {}) as $set
+        | $set | paths(type == "object" and has("from_secret")) as $p
+        | {step: $n, setting: ($p | map(tostring) | join(".")), from_secret: ($set | getpath($p).from_secret)});
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
@@ -576,16 +596,31 @@ nq_yq() {
   command -v yq >/dev/null 2>&1 || nq_fail "yq is needed to read the workflow files (https://github.com/mikefarah/yq)"
 }
 
-# nq_read <dir>: every workflow file in <dir> as one JSON array of {file, doc}, each YAML alias
-# written out.
+# Woodpecker takes "- <<: *list" in a list as the items of that list, which yq refuses. So yq
+# renames the key of each list item that is only a merge (NQ_MERGE_YQ), and jq puts in its place
+# what it names: a list's items, or a map as it is (NQ_MERGE_JQ).
+NQ_MERGE_YQ='(.. | select(kind == "seq") | .[] | select(kind == "map" and length == 1 and has("<<"))) |= {"<<naqsha": .["<<"]} | explode(.)'
+NQ_MERGE_JQ='walk(if type == "array" then [.[]
+  | if type == "object" and keys == ["<<naqsha"] then .["<<naqsha"]
+      | if type != "array" then .
+        elif all(.[]; type == "object") and . != [] then reverse | add
+        else .[] | if type == "array" then .[] else . end end
+    else . end] else . end)'
+
+# nq_read <dir> [<keep>]: every workflow file in <dir> as one JSON array of {file, doc}, each YAML
+# alias and merge written out. A file that can't be read fails it; with <keep>, it is
+# {file, unreadable: true}, for a caller that says so and goes on.
 nq_read() {
-  local dir=$1 f doc obj docs=()
+  local dir=$1 keep=${2:-} f doc obj docs=()
   [[ -d ${dir} ]] || nq_fail "no folder ${dir}"
   nq_yq
   for f in "${dir}"/*.yml "${dir}"/*.yaml; do
     [[ -f ${f} ]] || continue
-    doc=$(yq -o=json -I=0 'explode(.)' "${f}" 2>/dev/null) || nq_fail "${f##*/} isn't YAML yq can read"
-    obj=$(jq -cn --arg file "${f##*/}" --argjson doc "${doc:-null}" '{file: $file, doc: $doc}') || nq_fail "${f##*/} isn't YAML yq can read"
+    if ! doc=$(yq -o=json -I=0 "${NQ_MERGE_YQ}" "${f}" 2>/dev/null) \
+      || ! obj=$(jq -cn --arg file "${f##*/}" --argjson doc "${doc:-null}" "{file: \$file, doc: (\$doc | ${NQ_MERGE_JQ})}" 2>/dev/null); then
+      [[ -n ${keep} ]] || nq_fail "${f##*/} isn't YAML yq can read"
+      obj=$(jq -cn --arg file "${f##*/}" '{file: $file, unreadable: true}')
+    fi
     docs+=("${obj}")
   done
   if [[ ${#docs[@]} -eq 0 ]]; then echo '[]'; return 0; fi
@@ -773,6 +808,13 @@ nq_lint() {
       elif ($s | length) < 2 then "\($f): its ready step has no step after it to check the needs of"
       elif ($s[0] | has("commands") or has("entrypoint") or has("environment")) then "\($f): its ready step has commands, an entrypoint or an environment: a plugin step has only settings (secrets go under settings.secrets)"
       else empty end' <<<"${flows}" || true)
+  # A failed ready step stops only the steps that wait for it: with a depends_on anywhere in the
+  # workflow, each step after ready waits for it, itself or through the steps it names.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $d | nq_ungated
+    | "\($f): step \(.) doesn'"'"'t wait for ready, so it runs even when ready fails (once a step has depends_on, each step waits only for those it names): add ready to its depends_on, or a step that waits for ready"' <<<"${flows}" || true)
   # A workflow with no clone (skip_clone) has an empty workspace: its ready step checks what needs
   # no checkout (services, secrets, images, the machine, the extension's kinds), so a need that reads
   # the checkout, or an extension that is a file in it, would fail every run.
@@ -1018,7 +1060,8 @@ nq_base() {
 # links' base ($base). A secret written into the file as a value is said only to be set there. A
 # ready step's does is said, and each of its needs with its reason (null when it has none).
 NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
-  {base: $base, workflows: [.[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+  {base: $base, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
+   workflows: [.[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
     | ($s != [] and ($s[0] | nq_is_ready)) as $ready
     | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: (($d.skip_clone // false) != true),
        steps: [$s[].name],
@@ -1028,9 +1071,7 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
            + (if .branch != null then {branch: .branch} else {} end)
            + (if nq_on_change then {paths: (nq_includes | if . == [] then null else . end)}
               + (nq_excludes | if . == [] then {} else {exclude: .} end) else {} end)] end),
-       step_secrets: [$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
-         | select(.value | type == "object" and has("from_secret"))
-         | {step: $n, variable: .key, from_secret: .value.from_secret}],
+       step_secrets: [$d | nq_step_secrets],
        ready: (if $ready then
          ($s[0].settings // {}) as $r
          | {before: [$s[1:][].name],
@@ -1093,9 +1134,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         elif $t == "by-hand" then "line\t  its file list: written by hand, as a choice (trigger: by-hand)"
         elif any($w[]; nq_includes != []) then "line\t  its file list: written by hand, and nothing checks it (no trigger)"
         else empty end)),
-    ([$s[] | .name as $n | (.environment // {}) | objects | to_entries[]
-      | select(.value | type == "object" and has("from_secret"))
-      | "line\t  step \($n): secret \(.key), Woodpecker'"'"'s \(.value.from_secret)"] | unique[]),
+    ([$d | nq_step_secrets
+      | "line\t  step \(.step): secret \(.variable // "in its settings, \(.setting)"), Woodpecker'"'"'s \(.from_secret)"] | unique[]),
     (if $s != [] and ($s[0] | nq_is_ready) then
        ($s[0].settings // {}) as $r
        | "line\t  needs, checked by ready before \([$s[1:][].name] | join(", ")):",
@@ -1142,7 +1182,7 @@ AGENTS
 
 # nq_explain <dir> [--base <url>] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false root flows kind text more ext
+  local dir=.woodpecker base="" based=false json=false root flows unread rc=0 kind text more ext
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
@@ -1154,10 +1194,17 @@ nq_explain() {
   root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
   ${based} || base=$(nq_base "${root}")
   [[ -z ${base} || ${base} == */ ]] || base+=/
-  flows=$(nq_read "${dir}") || exit 2
+  flows=$(nq_read "${dir}" keep) || exit 2
+  # A file that can't be read is named, and the rest are still mapped; the map isn't whole, so it
+  # exits 2.
+  while IFS= read -r unread; do
+    [[ -n ${unread} ]] || continue
+    rc=2
+    echo "naqsha: ${unread} isn't YAML yq can read, so it isn't on the map" >&2
+  done < <(jq -r '.[] | select(.unreadable) | .file' <<<"${flows}" || true)
   if ${json}; then
-    jq --arg dir "${dir##*/}" --arg base "${base}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}"
-    return
+    jq --arg dir "${dir##*/}" --arg base "${base}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
+    return "${rc}"
   fi
   while IFS=$'\t' read -r kind text more; do
     case ${kind} in
@@ -1168,7 +1215,8 @@ nq_explain() {
           || echo "    (the extension, ${ext}, couldn't explain its needs)" ;;
       *) ;;
     esac
-  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" ".[] | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
+  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" ".[] | select(.unreadable | not) | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
+  return "${rc}"
 }
 
 case ${1:-} in

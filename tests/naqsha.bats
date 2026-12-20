@@ -1420,3 +1420,118 @@ image() {
   assert_line "test.yml: a rule of its ready step is kept by tests/cache.bats, which isn't in the checkout: fix its by, or say by: none"
   assert_line --regexp "^test\.yml: the ready step's settings aren't what the schema allows: "
 }
+
+# gate <steps after ready>: a workflow w whose ready step needs nothing, then those steps.
+gate() {
+  mkdir -p "${WS}/.woodpecker"
+  printf 'steps:\n  - name: ready\n    image: naqsha\n    settings: {does: Runs the tests., leaves: []}\n%s\n' "$1" >"${WS}/.woodpecker/w.yml"
+}
+
+@test "lint fails on each step that doesn't wait for ready in a workflow with depends_on, an empty one too" {
+  gate '  - {name: a, image: bash, commands: [a], depends_on: [ready]}
+  - {name: b, image: bash, commands: [b], depends_on: []}
+  - {name: c, image: bash, commands: [c]}
+  - {name: d, image: bash, commands: [d], depends_on: b}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  refute_output --partial 'step a '
+  local s
+  for s in b c d; do
+    assert_line "w.yml: step ${s} doesn't wait for ready, so it runs even when ready fails (once a step has depends_on, each step waits only for those it names): add ready to its depends_on, or a step that waits for ready"
+  done
+}
+
+@test "lint passes steps that wait for ready themselves or through others, and steps in order with no depends_on" {
+  gate '  - {name: last, image: bash, commands: [l], depends_on: [mid]}
+  - {name: mid, image: bash, commands: [m], depends_on: first}
+  - {name: first, image: bash, commands: [f], depends_on: [ready]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  gate '  - {name: a, image: bash, commands: [a]}
+  - {name: b, image: bash, commands: [b]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "a list merged into a list (- <<: *list) is read as Woodpecker reads it, in explain, paths and lint" {
+  mkdir -p "${WS}/.woodpecker"
+  printf 'echo\n' >"${WS}/run.sh"
+  cat >"${WS}/.woodpecker/w.yml" <<'EOF'
+variables:
+  - &env {A: "1"}
+  - &docs [docs/**, README.md]
+  - &more
+    - <<: *docs
+    - web/**
+  - &setup [./run.sh]
+when:
+  - event: push
+    path:
+      include:
+        - <<: *more
+        - go.mod
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs the tests., leaves: [], trigger: by-hand}
+  - name: test
+    image: bash
+    environment: {<<: *env, B: "2"}
+    commands:
+      - <<: *setup
+      - make test
+EOF
+  run "${NQ}" explain "${WS}/.woodpecker" --json
+  assert_success
+  run jq -c '.workflows[0].when[0].paths, .unreadable' <<<"${output}"
+  assert_line '["README.md","docs/**","go.mod","web/**"]'
+  assert_line '[]'
+  run "${NQ}" paths "${WS}/.woodpecker" w
+  assert_line run.sh
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "explain names a file it can't read, maps the rest and exits 2; lint and paths stop at it" {
+  gate '  - {name: a, image: bash, commands: [a]}'
+  printf 'steps: [\n' >"${WS}/.woodpecker/bad.yml"
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_failure 2
+  assert_line "naqsha: bad.yml isn't YAML yq can read, so it isn't on the map"
+  assert_line '  steps: ready, a'
+  refute_line --partial 'bad ('
+  run bash -c '"$1" explain "$2" --json 2>/dev/null | jq -c "[.unreadable, [.workflows[].workflow]]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[[".woodpecker/bad.yml"],["w"]]'
+  local c
+  for c in lint paths; do
+    run "${NQ}" "${c}" "${WS}/.woodpecker"
+    assert_failure 2
+    assert_output "naqsha: bad.yml isn't YAML yq can read"
+  done
+}
+
+@test "explain shows a secret a plugin step gets in its settings, at any depth, beside those in an environment" {
+  mkdir -p "${WS}/.woodpecker"
+  cat >"${WS}/.woodpecker/w.yml" <<'EOF'
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Publishes the image., leaves: [], secrets: {P: {from_secret: docker_password}}}
+  - name: publish
+    image: docker-buildx
+    environment: {TOKEN: {from_secret: gh_token}}
+    settings:
+      repo: acme/app
+      username: {from_secret: docker_username}
+      logins: [{registry: quay.io, password: {from_secret: quay_token}}]
+EOF
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line "  step publish: secret TOKEN, Woodpecker's gh_token"
+  assert_line "  step publish: secret in its settings, username, Woodpecker's docker_username"
+  assert_line "  step publish: secret in its settings, logins.0.password, Woodpecker's quay_token"
+  refute_line --partial 'step ready: secret'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[0].step_secrets[]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '{"step":"publish","variable":"TOKEN","from_secret":"gh_token"}'
+  assert_line '{"step":"publish","setting":"username","from_secret":"docker_username"}'
+}

@@ -262,3 +262,26 @@ steps:
   assert_output --partial "ready: MISSING builder steps: none of native works here"
   refute_output --partial 'build ran'
 }
+
+@test "Woodpecker runs a step that doesn't wait for ready even when ready fails, once a step has depends_on" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings: {files: [gone.txt]}
+  - name: gated
+    image: bash
+    depends_on: [ready]
+    commands: [echo "gated ran"]
+  - name: chained
+    image: bash
+    depends_on: [gated]
+    commands: [echo "chained ran"]
+  - name: loose
+    image: bash
+    commands: [echo "loose ran"]'
+  assert_failure
+  assert_output --partial 'ready: MISSING file gone.txt'
+  assert_output --partial 'loose ran'
+  refute_output --partial 'gated ran'
+  refute_output --partial 'chained ran'
+}
