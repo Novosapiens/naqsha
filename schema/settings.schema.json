@@ -75,7 +75,7 @@
       }
     },
     "runs": {
-      "description": "The hand-written programs each step after ready goes through, by step name, in order after its command: each <file> or <file>: <name> (a function, a subcommand), a path from the checkout's root; a folder (ending in /) or a glob where the chain fans out. naqsha lint checks each file is there, each name is in its file, that the step's commands name the first, and each one's file names the next; naqsha paths counts each file as the CI process's. Said on the map; the plugin doesn't check it.",
+      "description": "The hand-written programs each step after ready goes through, by step name, in order after its command: each <file> or <file>: <name> (a function, a subcommand), a path from the checkout's root; a folder (ending in /) or a glob where the chain fans out. naqsha lint checks each file is there, each name is in its file, that the step's commands (for a step with none, its image's name) name the first, and each one's file names the next; naqsha paths counts each file as the CI process's. Said on the map; the plugin doesn't check it.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "minLength": 1 },

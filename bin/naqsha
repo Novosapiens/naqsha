@@ -884,10 +884,11 @@ nq_lint() {
       ($w[] | .file as $f | .cleans[] | . as $x | select(any($w[]; any(.leaves[]; . == $x)) | not)
         | "\($f): its ready step cleans \($x), which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it")' <<<"${flows}" || true)
   # runs: the chain each step goes through holds: each hop's file is there and its name in it, the
-  # step's commands name the first, and each hop's file names the next. A folder or glob hop is
-  # only checked to be there.
-  local step hops cmds i count hop name prev prev_file kind hfile base found
-  while IFS=$'\t' read -r file step hops cmds; do
+  # step's commands name the first, and each hop's file names the next. A step with no commands is a
+  # plugin step: its image is the program it runs, so the image's name is the first hop's file name.
+  # A folder or glob hop is only checked to be there.
+  local step hops first_by cmds i count hop name prev prev_file kind hfile base found
+  while IFS=$'\t' read -r file step hops first_by cmds; do
     [[ -n ${file} ]] || continue
     if [[ ${hops} == none ]]; then
       problems+=("${file}: its ready step's runs names ${step}, which no step after ready is: name one of ${cmds}")
@@ -914,7 +915,9 @@ nq_lint() {
       fi
       if [[ ${kind} == file ]]; then
         base=${hfile##*/} said=false
-        if [[ ${i} -eq 0 ]]; then
+        if [[ ${i} -eq 0 && ${first_by} == image ]]; then
+          [[ ${cmds} == "${base}" ]] || problems+=("${file}: step ${step} has no commands, and its image, ${cmds:-none}, isn't ${base}, the first program its runs says it goes through: fix runs, or the image")
+        elif [[ ${i} -eq 0 ]]; then
           if [[ ${cmds} == *"${base}"* || ( -n ${name} && ${cmds} == *"${name}"* ) ]]; then said=true; fi
           ${said} || problems+=("${file}: step ${step}'s commands don't name ${hfile}${name:+ or ${name}}, the first program its runs says it goes through: fix runs, or the commands")
         elif [[ -n ${prev_file} ]]; then
@@ -931,8 +934,10 @@ nq_lint() {
     | select($s != [] and ($s[0] | nq_is_ready))
     | $s[0].settings.runs // {} | objects | to_entries[] | .key as $n
     | ([$s[1:][] | select(.name == $n)]) as $m
-    | if $m == [] then "\($f)\t\($n)\tnone\t\([$s[1:][].name] | join(", "))"
-      else "\($f)\t\($n)\t\(.value | tojson)\t\($m[0] | [(.commands // []) | if type == "array" then .[] else . end | strings] | join(" ; ") | gsub("[\t\n]"; " "))" end' <<<"${flows}" || true)
+    | if $m == [] then "\($f)\t\($n)\tnone\tnone\t\([$s[1:][].name] | join(", "))"
+      else ($m[0] | [(.commands // []) | if type == "array" then .[] else . end | strings]) as $c
+        | "\($f)\t\($n)\t\(.value | tojson)\t" + (if $c == [] then "image\t\($m[0].image // "" | nq_image_name)"
+          else "commands\t\($c | join(" ; ") | gsub("[\t\n]"; " "))" end) end' <<<"${flows}" || true)
   # makes: an image a workflow makes, by its bare name, is made once, from files in the checkout;
   # an image a step starts by a bare name is one a workflow makes, unless the extension knows it.
   while IFS= read -r line; do
