@@ -213,7 +213,7 @@ runs:
 Each hop is a file from the checkout's root, with the name it is called by in it after `: ` (a function, a subcommand), or a folder (ending in `/`) or a glob where the chain fans out.
 A list of names that are only words would rot, so `naqsha lint` checks the chain holds:
 - each file is in the checkout, and each name is in its file
-- the step's commands name the first hop (its file's name, or its name)
+- the step's commands name the first hop (its file's name, or its name); a plugin step has no commands, so its `image`'s name, without registry or tag, is the first hop's file name
 - each hop's file names the next (its file's name, or its name), so a rename or a call rewired fails `lint`, not only a file taken away
 
 A folder or a glob is only checked to match something, and the chain isn't followed through it.

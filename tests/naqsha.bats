@@ -1241,6 +1241,46 @@ chain() {
   assert_line "test.yml: step other's commands don't name ci/step.sh, the first program its runs says it goes through: fix runs, or the commands"
 }
 
+# plugin_step <image>: a workflow whose one step is a plugin step with that image, no commands, and
+# a chain that starts at tools/ci.
+plugin_step() {
+  workflow test "steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Sends the trace.
+      leaves: []
+      runs: {trace: [tools/ci, 'ci/step.sh: lint']}
+  - name: trace
+    image: $1
+    settings: {level: info}"
+}
+
+@test "lint passes a plugin step's runs chain whose first program is its image, with or without a registry and a tag" {
+  chain
+  local image
+  for image in ci ghcr.io/acme/ci:v1.2; do
+    plugin_step "${image}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_success
+  done
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '  step trace runs: tools/ci → ci/step.sh: lint'
+}
+
+@test "lint fails on a plugin step's runs chain whose first program isn't its image, and still checks the later hops" {
+  chain
+  plugin_step ci-trace
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: step trace has no commands, and its image, ci-trace, isn't ci, the first program its runs says it goes through: fix runs, or the image"
+  printf '#!/bin/sh\nexec ci/run.sh "$@"\n' >"${WS}/tools/ci"
+  plugin_step ci
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: step trace runs tools/ci then ci/step.sh: lint, but tools/ci names neither step.sh nor lint: fix runs to the chain the code has now"
+}
+
 # image: the steps image's files, and the workflow that builds it.
 image() {
   mkdir -p "${WS}/ci/steps"
