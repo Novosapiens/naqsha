@@ -145,7 +145,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
-| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat (see below) |
+| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat and on a program whose source the map doesn't say (see below) |
 | `stage` | Where the workflow stands on a change's way: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing: the columns of `explain --checks` |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
@@ -334,14 +334,58 @@ checks:
 
 All but the first four are optional, and so are `checks` and `stage`.
 
-`naqsha explain --checks` prints every workflow's checks as one Markdown table: a row per check, by tool, and a column per `stage`, each cell with the files the check gets and the workflow; when a check says a `fix`, a last column has each fix.
+`naqsha explain --checks` prints every workflow's checks as one Markdown table: a row per check, by tool, and a column per `stage`, each cell with the files the check gets and the workflow; when a workflow lists `programs`, a column has each check's programs and where each comes from; when a check says a `fix`, a last column has each fix.
 A workflow with checks and no `stage` has a column of its own.
-With `--json`, it prints them as data, for a project to add to.
+With `--json`, it prints them as data, for a project to add to: each check's `programs` has each program with its `source` (`programs`, `runs`, `checkout`, or `null`).
 
 `naqsha lint` fails on a check that names a step the workflow doesn't have.
 It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose `stage` is `pull-request` or `merge-queue`. A check with a `fix` counts like any other.
 `every` overlaps any other files, and `changed` overlaps `reached`.
 It is a warning as a merge queue runs some checks again on purpose: `naqsha lint --strict` fails on it, and on every other warning.
+
+### Where a check's programs come from
+
+A check runs programs: its `tool`, whose first word is the program (`go vet` runs `go`), and each one in its `via`.
+The map says where each comes from once, under [`programs`](#programs-the-steps-run), as several checks may share one.
+Neev's `lint` workflow runs 20 checks, all inside prek, and Bazel fetches prek and most of the tools it starts.
+With its programs written out:
+
+```yaml
+programs:
+  bazelisk:          {from: "image:steps"}
+  bazel:             {from: "image:steps", pin: .bazelversion}
+  prek:              {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  shellcheck:        {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  shfmt:             {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  actionlint:        {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  woodpecker-cli:    {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  gitleaks:          {from: bazel, pin: plugin/vendor/multitool.lock.json}
+  markdownlint-cli2: {from: bazel, pin: tests/lint/markdown/pnpm-lock.yaml}
+  claude:            {from: bazel, pin: tests/lint/plugin/pnpm-lock.yaml}
+  jq:                {from: bazel, pin: MODULE.bazel}
+  schema_check:      {from: checkout}
+  registered_check:  {from: checkout}
+checks:
+  shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, via: [prek], files: changed}
+  json:       {does: Finds JSON files that don't parse., step: lint, tool: jq, via: [prek], files: changed}
+  portable:   {does: Finds options only the GNU tools have., step: lint, tool: check-portable, via: [prek], files: changed}
+  config:     {does: Finds wrong settings in each .kit/config.json., step: lint, tool: schema_check, via: [prek], files: changed}
+  decisions:  {does: Finds a decision file that breaks the rules., step: lint, tool: neev-adr check --files, via: [prek], files: changed}
+  plugin:     {does: Finds a plugin file Claude Code won't take., step: lint, tool: claude plugin validate, via: [prek], files: changed}
+  secrets:    {does: Finds secrets in the PR's own commits., step: lint, tool: gitleaks, files: commits}
+```
+
+The checks run the `jq` Bazel pins, not the image's, so `jq` comes from `bazel` here.
+`schema_check` is a shell function in the checkout, so it comes from `checkout`.
+A check's own script needs no line: `check-portable` is `tests/helpers/check-portable`, and `neev-adr` is `plugin/bin/neev-adr`, files in the checkout.
+
+A check's program is accounted for when it is:
+- under `programs`, at the top or under `hints`;
+- a file in the checkout: a path from its root, or a bare name that is a file at the root or one git tracks anywhere (`git ls-files`);
+- a file its step's [`runs`](#what-a-step-runs) names, by its path or its file name.
+
+`naqsha lint` warns on each other one, naming the workflow, the check and the program, so the map can't show a step that fetches nothing while its checks fetch many programs.
+It is a warning, so each map that has `checks` doesn't fail at once; `naqsha lint --strict` fails on it.
 
 Nothing checks yet that the steps run what `checks` says, or a `fix`'s command, and the steps aren't handed it.
 
@@ -515,7 +559,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, and on a [check that repeats](#what-a-workflow-checks) another before a merge; with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, on a [check that repeats](#what-a-workflow-checks) another before a merge, and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
