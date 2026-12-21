@@ -1035,8 +1035,8 @@ steps:
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_failure 1
   assert_line "quiet.yml: its ready step doesn't say what its steps leave behind: add leaves, [] when they leave nothing, else each thing, with a workflow that cleans it"
-  assert_line "build.yml: its steps leave build-cache, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one"
-  assert_line "build.yml: its steps leave logs, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one"
+  assert_line "build.yml: its steps leave build-cache, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
+  assert_line "build.yml: its steps leave logs, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
   assert_line "build.yml: its steps leave steps-image, which only prune.yml cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule"
   assert_line "prune.yml: its ready step cleans gone, which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it"
 }
@@ -1078,8 +1078,74 @@ steps:
   assert_line '    cleans build-cache — it drops outputs older than a week.'
 }
 
-@test "the plugin takes leaves and cleans as the map's, with no extension, even leaves: [] handed over empty" {
-  plugin '{"leaves": [], "cleans": ["cache"], "configs": {"bazel": ".bazelrc"}}'
+@test "keeps: a thing kept on purpose needs no cleaner; explain shows it apart from what is left, and --json carries it" {
+  workflow release 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Publishes the release.
+      leaves: [scratch]
+      keeps: [release, version-tag]
+      cleans: [scratch]
+      why:
+        leaves: {scratch: the steps write a scratch folder.}
+        keeps: {release: Each release stays published for its users., version-tag: The tag marks the commit each release was built from.}
+        cleans: {scratch: the last step removes it.}
+  - name: publish
+    image: bash
+    commands: [make release]'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    leaves scratch — the steps write a scratch folder.'
+  assert_line '    keeps release, on purpose: nothing cleans it — Each release stays published for its users.'
+  assert_line '    keeps version-tag, on purpose: nothing cleans it — The tag marks the commit each release was built from.'
+  refute_line --partial 'leaves release'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '.workflows[0].ready | [.settings.keeps, [.needs[] | select(.path[0] == "keeps") | .need]]' <<<"${output}"
+  assert_output '[["release","version-tag"],["keeps.release","keeps.version-tag"]]'
+}
+
+@test "lint fails on a workflow that cleans a thing some workflow keeps, and on a name both left and kept" {
+  workflow release 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Publishes the release.
+      leaves: [release-notes]
+      keeps: [release, release-notes]
+      why:
+        leaves: {release-notes: the notes stay.}
+        keeps: {release: it stays published., release-notes: they stay published.}
+  - name: publish
+    image: bash
+    commands: [make release]'
+  workflow prune 'when:
+  - event: cron
+    cron: nightly
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Prunes old releases.
+      leaves: []
+      cleans: [release]
+      why: {cleans: {release: it deletes old releases.}}
+  - name: prune
+    image: bash
+    commands: [prune]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "prune.yml: its ready step cleans release, which release.yml keeps on purpose: take it off cleans, or off keeps"
+  assert_line "release.yml: its steps leave release-notes, which release.yml keeps on purpose: a thing is either cleaned or kept, so take it off leaves or off keeps"
+  refute_line --partial 'which no workflow'
+}
+
+@test "the plugin takes leaves, keeps and cleans as the map's, with no extension, even leaves: [] handed over empty" {
+  plugin '{"leaves": [], "keeps": ["release"], "cleans": ["cache"], "configs": {"bazel": ".bazelrc"}}'
   assert_success
   assert_line 'ready: test has all it needs'
 }

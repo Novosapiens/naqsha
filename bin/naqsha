@@ -46,7 +46,7 @@
 # images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
 # docker), and the builder of each image makes names (the first on its list that works here,
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
-# extension's to say). options, uses, leaves, cleans and alone are said on the map. Every other kind, and a service or
+# extension's to say). options, uses, leaves, keeps, cleans and alone are said on the map. Every other kind, and a service or
 # image given by a bare name, is the extension's: the command the extension setting names, run
 # from the checkout's root as
 #   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
@@ -592,9 +592,9 @@ nq_ext_check() {
   ext=$(jq -r '.extension // ""' <<<"${settings}")
   theirs=$(jq -c "${NQ_JQ}"' nq_ext' <<<"${settings}") || return 2
   if [[ -z ${ext} ]]; then
-    # uses, leaves, cleans and alone are said on the map, and need no extension.
+    # uses, leaves, keeps, cleans and alone are said on the map, and need no extension.
     # An image by a bare name is one a workflow on the map makes: lint holds it to that.
-    kinds=$(jq -r '[.needs, .hints | del(.uses, .leaves, .cleans, .alone, .images) | keys[]] | unique | join(", ")' <<<"${theirs}")
+    kinds=$(jq -r '[.needs, .hints | del(.uses, .leaves, .keeps, .cleans, .alone, .images) | keys[]] | unique | join(", ")' <<<"${theirs}")
     while IFS= read -r name; do
       [[ -z ${name} ]] || echo "ready: note: image ${name}: one a workflow on the map makes (makes.images); not checked here"
     done < <(jq -r '.needs.images // [] | .[]' <<<"${theirs}" || true)
@@ -938,25 +938,34 @@ nq_lint() {
     | $s[0].settings.extension // empty | strings | "\($f)\t\(.)"' <<<"${flows}" || true)
   # What the steps leave behind piles up unless something clears it: each ready step says what its
   # steps leave (leaves: [] for nothing), and each thing left has a workflow that cleans it, on a
-  # cron or the same one; and a cleaner clears only what some workflow leaves.
+  # cron or the same one; and a cleaner clears only what some workflow leaves. A thing kept on
+  # purpose (keeps: a release, a published version) needs no cleaner, and no workflow may clean it:
+  # one thing is either cleaned or kept, so a name both left and kept fails too.
   while IFS= read -r line; do
     [[ -n ${line} ]] && problems+=("${line}")
   done < <(jq -r "${NQ_JQ}"'
     def cron: [nq_when_items[] | (.event // null) | [.] | flatten[] | select(. == "cron")] != [];
+    def names($k): .[$k] // [] | if type == "array" then map(tostring) else [] end;
     [.[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
       | select($s != [] and ($s[0] | nq_is_ready))
       | {file: $f, cron: ($d | cron), has: ($s[0].settings // {} | has("leaves")),
-         leaves: ($s[0].settings.leaves // [] | if type == "array" then map(tostring) else [] end),
-         cleans: ($s[0].settings.cleans // [] | if type == "array" then map(tostring) else [] end)}] as $w
-    | ($w[] | select(.has | not)
+         leaves: ($s[0].settings // {} | names("leaves")),
+         keeps: ($s[0].settings // {} | names("keeps")),
+         cleans: ($s[0].settings // {} | names("cleans"))}] as $w
+    | def keepers($x): [$w[] | select(any(.keeps[]; . == $x)) | .file];
+    ($w[] | select(.has | not)
         | "\(.file): its ready step doesn'"'"'t say what its steps leave behind: add leaves, [] when they leave nothing, else each thing, with a workflow that cleans it"),
       ($w[] | .file as $f | .leaves[] | . as $x
         | [$w[] | select(any(.cleans[]; . == $x))] as $by
-        | if $by == [] then "\($f): its steps leave \($x), which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one"
+        | keepers($x) as $k
+        | if $k != [] then "\($f): its steps leave \($x), which \($k | join(", ")) keeps on purpose: a thing is either cleaned or kept, so take it off leaves or off keeps"
+          elif $by == [] then "\($f): its steps leave \($x), which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
           elif any($by[]; .file == $f or .cron) then empty
           else "\($f): its steps leave \($x), which only \([$by[].file] | join(", ")) cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule" end),
-      ($w[] | .file as $f | .cleans[] | . as $x | select(any($w[]; any(.leaves[]; . == $x)) | not)
-        | "\($f): its ready step cleans \($x), which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it")' <<<"${flows}" || true)
+      ($w[] | .file as $f | .cleans[] | . as $x | keepers($x) as $k
+        | if $k != [] then "\($f): its ready step cleans \($x), which \($k | join(", ")) keeps on purpose: take it off cleans, or off keeps"
+          elif any($w[]; any(.leaves[]; . == $x)) then empty
+          else "\($f): its ready step cleans \($x), which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it" end)' <<<"${flows}" || true)
   # runs: the chain each step goes through holds: each hop's file is there and its name in it, the
   # step's commands name the first, and each hop's file names the next. A step with no commands is a
   # plugin step: its image is the program it runs, so the image's name is the first hop's file name.
@@ -1254,7 +1263,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   def because($r; $p): ($r | nq_why($p)) | if . == null then "" else " — \(.)" end;
   # kinds($r; $h): the lines of the kinds this program knows, of the top of ready'"'"'s settings $r, or
   # of its hints ($h); then a line with its reason for each of the others (the extension'"'"'s kinds,
-  # uses, leaves and alone, a service or image given by a bare name).
+  # uses, leaves, cleans and alone, a service or image given by a bare name). keeps has its own line,
+  # apart from what is left.
   def kinds($r; $h):
     (if $h then " (the steps run without it)" else "" end) as $w
     | (if $h then ["hints"] else [] end) as $at
@@ -1273,12 +1283,13 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
             elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)\(
             if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
             if .fallback then ", else from \(.fallback)" else "" end)\($w)\(because($r; $at + ["programs", $p]))"),
-      (($n | del(.configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
+      (($n | del(.keeps, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
       | (try ($o | getpath($p)) catch null) as $v
-      | "\($p | join(" "))\(if ($v | type) == "string" or ($v | type) == "number" then ": \($v)" else "" end)\($w)\(because($r; $at + $p))");
+      | "\($p | join(" "))\(if ($v | type) == "string" or ($v | type) == "number" then ": \($v)" else "" end)\($w)\(because($r; $at + $p))"),
+      ($n.keeps // [] | arrays | .[] | tostring | "keeps \(.), on purpose: nothing cleans it\($w)\(because($r; $at + ["keeps", .]))");
   (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$s[].name] | join(", "))",
@@ -1377,7 +1388,8 @@ Before you change, debug or run anything in CI:
    `ready` step with commands, settings the schema doesn't allow, a `ready` step without `does`, a
    need with no reason under `why` or a reason with no need, a secret a step gets that `ready`
    doesn't list, a `ready` step without `leaves` (`[]` when its steps leave nothing), a thing left
-   that no workflow `cleans` on a cron, and a workflow with `trigger: ci-changes` whose `when` path list isn't the CI
+   that no workflow `cleans` on a cron (a thing that stays on purpose, as a release, goes under
+   `keeps`, which nothing may clean), and a workflow with `trigger: ci-changes` whose `when` path list isn't the CI
    process's paths, or with `trigger: own-changes` whose list isn't the paths its own needs name:
    `naqsha paths --write` sets both. It warns on a `path.include` written by hand in a workflow
    with no `trigger`: say `trigger: by-hand` when the list is a choice. It warns on a check's

@@ -288,6 +288,11 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
         },
+        "keeps": {
+          "description": "What the steps leave on purpose, for good: a release, a published version, a pushed tag. Nothing cleans it: naqsha lint asks no workflow to, fails on one that cleans it, and on a name both left (leaves) and kept. Said on the map.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+        },
         "cleans": {
           "description": "What the steps clear that workflows leave behind, each a name a ready step's leaves gives. naqsha lint holds each thing left to a workflow that cleans it, on a cron or in the same workflow. Said on the map.",
           "type": "array",
