@@ -86,9 +86,12 @@
       }
     },
     "stage": {
-      "description": "Where the workflow stands on a change's way: pull-request, merge-queue, after-merge, nightly, or the project's own word. The columns of naqsha explain --checks; naqsha lint compares the checks of the first two, which run before a merge. Said on the map; the plugin doesn't check it.",
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]*$"
+      "description": "Where the workflow stands on a change's way, one word or a list: pull-request, merge-queue, after-merge, nightly, or the project's own word. The columns of naqsha explain --checks; naqsha lint compares the checks of the first two, which run before a merge, and warns when the stages and the when's events don't match. Said on the map; the plugin doesn't check it.",
+      "type": ["string", "array"],
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
     },
     "checks": {
       "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other. Said on the map; the plugin doesn't check it, nor that the steps run them.",

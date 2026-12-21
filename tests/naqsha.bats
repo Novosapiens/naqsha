@@ -1765,6 +1765,126 @@ TOOLS_IMAGE='{from: "image:alpine:3.20"}'
   assert_output 'ready: test has all it needs'
 }
 
+# bats test_tags=issue:43
+@test "stage: a list puts a check in each of its stages' columns, and explain says each; the plugin takes a list" {
+  local p="{shellcheck: ${TOOLS_IMAGE}}"
+  checked pr '[pull-request, after-merge]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  checked nightly nightly '{all: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  stage: pull-request, after-merge'
+  assert_line '  stage: nightly'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  local img='from the image alpine:3.20'
+  assert_output "| Tool | Check | pull-request | after-merge | nightly | What it finds | Programs |
+| --- | --- | --- | --- | --- | --- | --- |
+| shellcheck | all | – | – | every (nightly) | Finds shell mistakes. | shellcheck: ${img} |
+| shellcheck | sh | changed (pr) | changed (pr) | – | Finds shell mistakes. | shellcheck: ${img} |"
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".columns, (.checks[] | [.check, .stage])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["pull-request","after-merge","nightly"]'
+  assert_line '["sh",["pull-request","after-merge"]]'
+  # A list is of words, each once, and not empty.
+  local bad
+  for bad in '[]' '[pull-request, pull-request]' '[Pull-Request]'; do
+    checked pr "${bad}" '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "pr.yml: the ready step's settings aren't what the schema allows"
+  done
+  plugin '{"does": "Lints.", "stage": ["pull-request", "after-merge"]}'
+  assert_success
+  assert_output 'ready: test has all it needs'
+}
+
+# bats test_tags=issue:43
+@test "stage: the repeat warning counts each stage of a list that is before a merge" {
+  local p="{shellcheck: ${TOOLS_IMAGE}}"
+  checked pr '[after-merge, pull-request]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  checked queue '[merge-queue, nightly]' '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'warning: shellcheck runs twice before a merge on files that overlap: check sh in pr, step lint (files: changed), and check scripts in queue, step lint (files: every): take one off, or say under again why it runs again'
+  rm "${WS}/.woodpecker/queue.yml"
+  # One check, at both stages before a merge.
+  checked pr '[pull-request, merge-queue]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'warning: shellcheck runs twice before a merge on the same files: check sh in pr, step lint (files: changed), whose stage is both pull-request and merge-queue: take one off its stage, or say under again why it runs again'
+  checked pr '[pull-request, merge-queue]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, again: the code is joined}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# staged <name> <stage> <when, YAML flow>: a workflow at that stage that runs on that when.
+staged() {
+  mkdir -p "${WS}/.woodpecker"
+  printf 'when: %s\nsteps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n      stage: %s\n  - {name: lint, image: bash, commands: [make lint]}\n' \
+    "$3" "$2" >"${WS}/.woodpecker/$1.yml"
+}
+
+# bats test_tags=issue:43
+@test "stage: lint warns when a workflow's when has an event no stage covers, or a stage no event covers" {
+  staged w nightly '[{event: pull_request}, {event: cron, cron: nightly}]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output "w.yml: warning: its when runs it on pull_request, which is at pull-request or merge-queue, but its stage says nightly: add pull-request to its stage, or take that event off its when
+naqsha lint: 1 ready steps, all as the schema says"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  staged w '[pull-request, nightly]' '[{event: pull_request}, {event: cron, cron: nightly}]'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  staged w '[pull-request, after-merge]' '{event: pull_request}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "w.yml: warning: its stage says after-merge, but no event in its when runs it there (a push to the default branch): add that event to its when, or take after-merge off its stage"
+  staged w '[pull-request, after-merge]' '{event: [pull_request, push], branch: main}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  staged w pull-request '{event: push, branch: "${CI_REPO_DEFAULT_BRANCH}"}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_line "w.yml: warning: its when runs it on push to \${CI_REPO_DEFAULT_BRANCH}, which is at after-merge, but its stage says pull-request: add after-merge to its stage, or take that event off its when"
+  assert_line "w.yml: warning: its stage says pull-request, but no event in its when runs it there (a pull_request): add that event to its when, or take pull-request off its stage"
+  # A merge queue's pull request, by its evaluate, or a push to its branch.
+  staged w merge-queue '{event: pull_request, evaluate: "CI_COMMIT_SOURCE_BRANCH startsWith \"mergify/merge-queue/\""}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  staged w merge-queue '{event: push, branch: "gh-readonly-queue/*"}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  staged w merge-queue '{event: pull_request, evaluate: "not (CI_COMMIT_SOURCE_BRANCH startsWith \"mergify/merge-queue/\")"}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_line 'w.yml: warning: its when runs it on pull_request not from a merge-queue branch, which is at pull-request, but its stage says merge-queue: add pull-request to its stage, or take that event off its when'
+  assert_line 'w.yml: warning: its stage says merge-queue, but no event in its when runs it there (a pull_request from, or a push to, a merge-queue branch): add that event to its when, or take merge-queue off its stage'
+  staged w nightly '{event: [cron, tag]}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# bats test_tags=issue:43
+@test "stage: lint doesn't warn where it can't tell: other events, the project's own words, a when it can't read" {
+  local when
+  # tag, manual and deployment are at no stage; a stage word of the project's own covers what it may.
+  for when in '{event: [tag, manual, deployment]}' '{event: [pull_request, cron]}'; do
+    staged w '[release]' "${when}"
+    run "${NQ}" lint --strict "${WS}/.woodpecker"
+    assert_success
+  done
+  staged w '[nightly, weekly]' '[{event: cron}, {event: pull_request}]'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # No event, an evaluate that says more, or a push to any or another branch.
+  for when in '{branch: main}' '{event: pull_request, evaluate: "CI_COMMIT_AUTHOR == \"bot\""}' \
+    '{event: push}' '{event: push, branch: "release/*"}' '{event: cron, evaluate: "CI_COMMIT_BRANCH == \"main\" && CI_PIPELINE_CRON == \"x\""}'; do
+    staged w after-merge "${when}"
+    run "${NQ}" lint --strict "${WS}/.woodpecker"
+    assert_success
+  done
+}
+
 @test "explain --checks says so when no ready step lists checks" {
   gate '  - {name: a, image: bash, commands: [a]}'
   run "${NQ}" explain "${WS}/.woodpecker" --checks

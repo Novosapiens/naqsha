@@ -160,6 +160,8 @@ NQ_JQ='
   def nq_steps: (.steps // []) | if type == "object" then to_entries | map(.value + {name: .key}) else . end;
   def nq_image_name: tostring | split("/") | last | split("@")[0] | split(":")[0];
   def nq_is_ready: .name == "ready" and ((.image // "") | nq_image_name) == "naqsha";
+  # nq_stage_list: a ready step'"'"'s stage, one word or a list, as a list ([] for none).
+  def nq_stage_list: if type == "array" then map(strings) elif type == "string" then [.] else [] end;
   # nq_checks: each check a workflow ({file, doc}) says its steps run, with where it runs.
   def nq_checks: .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
@@ -198,15 +200,19 @@ NQ_JQ='
   # nq_fix_text: the fix of a check, for a Markdown cell: the command, and that the step pushes it.
   def nq_fix_text: .fix | if . == null then "" else "`\(.command)`\(if .push then ", pushed" else "" end)" end;
   # nq_repeats: of every workflow, each pair of checks where one tool gets the same files twice before
-  # a merge (in one workflow, or in two whose stage is pull-request or merge-queue), and neither says
+  # a merge (in one workflow, or in two with a stage of pull-request or merge-queue), and neither says
   # again. every covers any other files; changed and reached overlap.
   def nq_repeats: [.[] | nq_checks] as $c
-    | def before: .stage == "pull-request" or .stage == "merge-queue";
+    | def before: any(.stage | nq_stage_list[]; . == "pull-request" or . == "merge-queue");
       def overlap($x; $y): $x == $y or $x == "every" or $y == "every" or ([$x, $y] | sort) == ["changed", "reached"];
       range($c | length) as $i | range($i + 1; $c | length) as $j | $c[$i] as $a | $c[$j] as $b
     | select($a.tool == $b.tool and $a.again == null and $b.again == null and overlap($a.files; $b.files)
         and ($a.workflow == $b.workflow or (($a | before) and ($b | before))))
     | [$a, $b];
+  # nq_twice: each check with no again in a workflow whose stage is both pull-request and
+  # merge-queue, so it runs twice before a merge.
+  def nq_twice: .[] | nq_checks | select(.again == null)
+    | select((.stage | nq_stage_list) as $l | any($l[]; . == "pull-request") and any($l[]; . == "merge-queue"));
   # nq_ungated: the steps after ready that start without waiting for it. Once any step has a
   # depends_on ([] too), Woodpecker starts each step as soon as the steps it names are done, so one
   # that names none, or only such steps, runs even when ready fails.
@@ -276,7 +282,50 @@ NQ_JQ='
   def nq_when_with($paths): nq_when_items as $w
     | if $w == [] then [{event: ["push", "pull_request"], path: {include: $paths}}, {event: ["cron", "manual"]}]
       elif [$w[] | select(nq_on_change)] == [] then $w + [{event: ["push", "pull_request"], path: {include: $paths}}]
-      else [$w[] | if nq_on_change then .path = ((.path | if type == "object" then . else {} end) + {include: $paths}) else . end] end;'
+      else [$w[] | if nq_on_change then .path = ((.path | if type == "object" then . else {} end) + {include: $paths}) else . end] end;
+  # nq_stage_events: of a workflow ({file, doc}) whose ready step says a stage and whose when says
+  # events, where the two don'"'"'t match: an event at a stage none of its stages is, and a stage no event
+  # runs it at. pull_request is at pull-request (and at merge-queue, as a merge queue opens one); a
+  # push to the default branch is at after-merge; a cron is at nightly; a pull request from, or a
+  # push to, a merge-queue branch (by its branch, or an evaluate that says only that) is at
+  # merge-queue. Other events, the project'"'"'s own stage words, and a when it can'"'"'t read (no event,
+  # another evaluate, a push to any branch) are left alone.
+  def nq_stage_events: .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready))
+    | ($s[0].settings.stage | nq_stage_list) as $st | ($d | nq_when_items) as $w
+    | select($st != [] and $w != [])
+    | ["pull-request", "merge-queue", "after-merge", "nightly"] as $known
+    | {"pull-request": "a pull_request", "merge-queue": "a pull_request from, or a push to, a merge-queue branch",
+       "after-merge": "a push to the default branch", nightly: "a cron"} as $want
+    | def mq: test("merge[-_]queue|gh-readonly-queue"; "i");
+      [$w[] | objects | (.evaluate // null) as $ev
+        | (if $ev == null then "none" elif ($ev | type) != "string" then "other"
+           elif ($ev | test("&&|\\|\\||\\band\\b|\\bor\\b")) or ($ev | mq | not) then "other"
+           elif ($ev | test("^\\s*(not\\b|!)|!=")) then "not-queue" else "queue" end) as $q
+        | (.branch // null | if . == null then null elif type == "string" then [.]
+           elif type == "array" then map(tostring) else "other" end) as $b
+        | if nq_events == null then {may: null}
+          else nq_events[] | . as $e
+          | {label: ($e + (if $e == "push" and ($b | type) == "array" then " to \($b | join(", "))" else "" end)
+               + (if $q == "queue" then " from a merge-queue branch" elif $q == "not-queue" then " not from a merge-queue branch" else "" end)),
+             may: (if $q == "other" then null
+               elif $e == "pull_request" then
+                 (if $q == "queue" then ["merge-queue"] elif $q == "not-queue" then ["pull-request"] else ["pull-request", "merge-queue"] end)
+               elif $e == "push" then
+                 (if $q == "queue" then ["merge-queue"]
+                  elif ($b | type) != "array" then null
+                  elif all($b[]; mq) then ["merge-queue"]
+                  elif all($b[]; IN("main", "master", "${CI_REPO_DEFAULT_BRANCH}", "$CI_REPO_DEFAULT_BRANCH")) then ["after-merge"]
+                  else null end)
+               elif $e == "cron" then (if $q == "none" then ["nightly"] else null end)
+               else [] end)} end] as $ev
+    | ([(if any($st[]; . as $x | any($known[]; . == $x) | not) then empty
+         else $ev[] | select(.may != null and .may != []) | select(any(.may[]; . as $m | any($st[]; . == $m)) | not)
+         | "\($f): warning: its when runs it on \(.label), which is at \(.may | join(" or ")), but its stage says \($st | join(", ")): add \(.may[0]) to its stage, or take that event off its when" end)]
+       | unique[]),
+      (if any($ev[]; .may == null) then empty
+       else $st[] | . as $x | select(any($known[]; . == $x)) | select(any($ev[]; any(.may[]; . == $x)) | not)
+       | "\($f): warning: its stage says \($x), but no event in its when runs it there (\($want[$x])): add that event to its when, or take \($x) off its stage" end);'
 
 # nq_from_env <schema>: the settings Woodpecker handed the plugin, as one JSON object, read back
 # from its PLUGIN_<NAME> variables by the schema: a list Woodpecker joined with commas is split, a
@@ -1164,6 +1213,14 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' nq_repeats | .[0] as $a | .[1] as $b
     | def at: "check \(.check) in \(.workflow), step \(.step) (files: \(.files))";
       "warning: \($a.tool) runs twice before a merge on files that overlap: \($a | at), and \($b | at): take one off, or say under again why it runs again"' <<<"${flows}" || true)
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && warnings+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' nq_twice
+    | "warning: \(.tool) runs twice before a merge on the same files: check \(.check) in \(.workflow), step \(.step) (files: \(.files)), whose stage is both pull-request and merge-queue: take one off its stage, or say under again why it runs again"' <<<"${flows}" || true)
+  # stage: a workflow'"'"'s stages and the events its when runs it on match, where both are plain.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && warnings+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | nq_stage_events' <<<"${flows}" || true)
   # A check's programs come from somewhere the map says: its ready step's programs, a file in the
   # checkout, or a file its step's runs names. One that doesn't is warned of, as each map that has
   # checks would fail at once otherwise.
@@ -1294,7 +1351,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$s[].name] | join(", "))",
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
-    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | strings | "line\t  stage: \(.)" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | nq_stage_list | select(. != []) | "line\t  stage: \(join(", "))" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then nq_checks
        | "line\t  check \(.check): \(.tool)\(if .via == [] then "" else " (in \(.via | join(" → ")))" end), files: \(.files), in step \(.step) — \(.does)\(
            if .options == null then "" else "; options: \(.options | tojson)" end)\(
@@ -1343,10 +1400,10 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
 NQ_CHECKS_JSON_JQ="${NQ_JQ}"'
   [.[] | select(.unreadable | not) | nq_check_programs($cf)] as $c
   | ["pull-request", "merge-queue", "after-merge", "nightly"] as $known
-  | ([$c[].stage | select(. != null)] | unique) as $stages
+  | ([$c[] | .stage | nq_stage_list[]] | unique) as $stages
   | {unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
      columns: ([$known[] | select(. as $k | any($stages[]; . == $k))] + ($stages - $known)
-       + ([$c[] | select(.stage == null) | .workflow] | unique)),
+       + ([$c[] | select((.stage | nq_stage_list) == []) | .workflow] | unique)),
      checks: ($c | sort_by(.tool, .check, .workflow))}'
 NQ_CHECKS_JQ="${NQ_JQ}"'
   def cell: gsub("\\|"; "\\|") | gsub("\n"; " ");
@@ -1357,8 +1414,9 @@ NQ_CHECKS_JQ="${NQ_JQ}"'
       "| --- | --- | \($cols | map("---") | join(" | ")) | --- |\(if $listed then " --- |" else "" end)\(if $fixes then " --- |" else "" end)",
       (.checks | group_by([.tool, .check, .via])[] | . as $g
         | "| \($g[0].tool | cell)\($g[0].via | if . == [] then "" else " (in \(join(" → ") | cell))" end) | \($g[0].check | cell) | \(
-            [$cols[] | . as $col | [$g[] | select((.stage // .workflow) == $col)
-              | if .stage == null then .files else "\(.files) (\(.workflow))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |\(
+            [$cols[] | . as $col | [$g[] | (.stage | nq_stage_list) as $l
+              | select(if $l == [] then .workflow == $col else any($l[]; . == $col) end)
+              | if $l == [] then .files else "\(.files) (\(.workflow))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |\(
             if $listed then " \([$g[] | [.programs[] | "\(.program): \(nq_source_text)"] | join("; ")] as $by
               | if ($by | unique | length) == 1 then $by[0] else [range($g | length) as $i | "\($by[$i]) (\($g[$i].workflow))"] | join("; ") end
               | if . == "" then "–" else cell end) |" else "" end)\(
