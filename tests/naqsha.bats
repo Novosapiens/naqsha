@@ -1694,3 +1694,123 @@ checked() {
   assert_success
   assert_output 'No ready step says which checks its steps run (checks).'
 }
+
+# programmed <programs> [<more settings>]: a workflow, tools, whose ready step lists those programs
+# (a YAML flow map), each with its reason, beside the steps image a workflow makes (image).
+programmed() {
+  image
+  printf 'steps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n%b      programs: %s\n      why: {programs: %s%s}\n  - {name: lint, image: bash, commands: [make lint]}\n' \
+    "${2:-}" "$1" "$(yq -o=json -I=0 'map_values("a step runs it.")' <<<"$1")" "${3:-}" >"${WS}/.woodpecker/tools.yml"
+}
+
+# bats test_tags=issue:41
+@test "programs: ready checks a program from a URL answers, else its fallback, says which it used, and fails when neither does" {
+  answers 'https://get.example.test/*' 200
+  answers 'https://mirror.example.test/*' 200
+  plugin '{"programs": {"bazel": {"from": "https://get.example.test/bazel", "pin": ".bazelrc", "fallback": "https://mirror.example.test/bazel"},
+    "jq": {"from": "image:steps"}, "lint-hooks": {"from": "checkout"}, "shellcheck": {"from": "bazel", "pin": ".bazelrc"}}}'
+  assert_success
+  assert_line 'ready: program bazel: https://get.example.test/bazel answers'
+  refute_line --partial 'program jq'
+  refute_line --partial 'program shellcheck'
+  assert_line 'ready: test has all it needs'
+  : >"${FAKE_CURL_RULES}"
+  answers 'https://mirror.example.test/*' 200
+  plugin '{"programs": {"bazel": {"from": "https://get.example.test/bazel", "pin": ".bazelrc", "fallback": "https://mirror.example.test/bazel"}}}'
+  assert_success
+  assert_line "ready: program bazel: its fallback, https://mirror.example.test/bazel, stood in: https://get.example.test/bazel doesn't answer (HTTP 000)"
+  : >"${FAKE_CURL_RULES}"
+  answers 'https://mirror.example.test/*' 503
+  plugin '{"programs": {"bazel": {"from": "https://get.example.test/bazel", "pin": ".bazelrc", "fallback": "https://mirror.example.test/bazel"},
+    "go": {"from": "https://go.example.test/dl"}}}'
+  assert_failure 1
+  assert_line "ready: MISSING program bazel: neither https://get.example.test/bazel (HTTP 000) nor its fallback, https://mirror.example.test/bazel (HTTP 503), answers. To fix it: Check this machine's network, and that one of them still serves it, then run the pipeline again."
+  assert_line --regexp "^ready: MISSING program go: https://go\.example\.test/dl doesn't answer \(HTTP 000\)\. To fix it: "
+  assert_line "ready: test doesn't run: 2 of its needs missing: program bazel; program go"
+  unset PLUGIN_PROGRAMS
+  plugin '{"hints": {"programs": {"go": {"from": "https://go.example.test/dl"}}}}'
+  assert_success
+  assert_line --regexp "^ready: note: program go: .*the steps run without it$"
+}
+
+# bats test_tags=issue:41
+@test "programs: lint fails on a from that is no program on the list, a pin not in the checkout, a program the image doesn't hold" {
+  programmed '{jq: {from: "image:steps"}, bazel: {from: "image:steps", pin: .bazelversion}, shellcheck: {from: bazel, pin: tools.lock}, addlicense: {from: go, pin: .bazelversion}, uv: {from: "image:steps", pin: .bazelversion}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "tools.yml: its ready step's program addlicense comes from go, which isn't a program on its list: add go to programs, or fix the program's from"
+  assert_line "tools.yml: its ready step's program shellcheck is pinned in tools.lock, which isn't in the checkout: fix its pin, or add the file"
+  assert_line "tools.yml: its ready step's program uv comes from the image steps, whose holds (makes.images.steps in steps-image.yml) doesn't list uv: add it there, or fix the program's from"
+  refute_line --partial 'program jq'
+  refute_line --partial 'program bazel '
+  # A program under hints is on the list too.
+  printf '1\n' >"${WS}/tools.lock"
+  programmed '{jq: {from: "image:steps"}, shellcheck: {from: bazel, pin: tools.lock}, addlicense: {from: go, pin: tools.lock}}' \
+    '      hints: {programs: {bazel: {from: "image:steps", pin: .bazelversion}, go: {from: checkout}}}\n' \
+    ', hints: {programs: {bazel: Bazel fetches ShellCheck., go: it installs addlicense.}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# bats test_tags=issue:41
+@test "programs: the schema takes from, pin and fallback, a fallback only with a pin, and from only as one of its four" {
+  printf '1\n' >"${WS}/tools.lock"
+  local bad
+  for bad in '{x: {from: "https://a.test", fallback: "https://b.test"}}' '{x: {pin: tools.lock}}' \
+    '{x: {from: "cache:bazel"}}' '{x: {from: "http://a.test"}}' '{x: {from: "https://a.test", pin: tools.lock, fallback: "http://b.test"}}' \
+    '{x: {from: checkout, version: 1}}'; do
+    programmed "${bad}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "tools.yml: the ready step's settings aren't what the schema allows"
+  done
+  programmed '{x: {from: "https://a.test/x", pin: tools.lock, fallback: "https://b.test/x"}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# bats test_tags=issue:41
+@test "programs: lint warns on a program with no pin and an image with no fixed tag or digest, and --strict fails on it" {
+  programmed '{cargo-binstall: {from: "https://example.test/releases/latest/x.tgz"}, typos: {from: cargo-binstall}, rustup: {from: "image:rustlang/rust:nightly"}, hooks: {from: checkout}, jq: {from: "image:steps"}, rg: {from: "image:alpine:3.20"}}' \
+    '      images: [steps, "alpine:latest", "ghcr.io/x/tools", "localhost:5000/tools:1.2", "ghcr.io/x/tools@sha256:abc", "ghcr.io/x/tools:next"]\n' \
+    ', images: {steps: s., "alpine:latest": a., "ghcr.io/x/tools": b., "localhost:5000/tools:1.2": c., "ghcr.io/x/tools@sha256:abc": d., "ghcr.io/x/tools:next": e.}'
+  local fix='so the steps may get another version of it any day: add pin, the file that pins its version'
+  local tag='so what it holds may change any day: give it a version tag or a digest'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "tools.yml: warning: its ready step's program cargo-binstall has no pin, ${fix}"
+  assert_line "tools.yml: warning: its ready step's program typos has no pin, ${fix}"
+  assert_line "tools.yml: warning: its ready step's program rustup comes from the image rustlang/rust:nightly, which has no fixed tag or digest, ${tag}"
+  assert_line "tools.yml: warning: its ready step's image alpine:latest has no fixed tag or digest, ${tag}"
+  assert_line "tools.yml: warning: its ready step's image ghcr.io/x/tools has no fixed tag or digest, ${tag}"
+  assert_line "tools.yml: warning: its ready step's image ghcr.io/x/tools:next has no fixed tag or digest, ${tag}"
+  # A bare name, a fixed tag (a registry's port is no tag), a digest; a program from the checkout or an image: no warning.
+  refute_line --partial 'image steps'
+  refute_line --partial 'localhost:5000'
+  refute_line --partial 'sha256'
+  refute_line --partial 'alpine:3.20'
+  refute_line --partial 'program hooks'
+  refute_line --partial 'program jq'
+  assert_line --partial 'all as the schema says'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'naqsha lint: a warning fails it (--strict)'
+}
+
+# bats test_tags=issue:41
+@test "programs: explain shows each with its source, pin and fallback, --json carries them, paths counts each pin" {
+  printf '1\n' >"${WS}/tools.lock"
+  programmed '{bazel: {from: "image:steps", pin: .bazelversion}, shellcheck: {from: bazel, pin: tools.lock}, hooks: {from: checkout}, cli: {from: "https://get.example.test/cli", pin: tools.lock, fallback: "https://mirror.example.test/cli"}}'
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  assert_line '    program bazel: from the image steps, pinned in [.bazelversion](https://example.test/r/.bazelversion) — a step runs it.'
+  assert_line '    program shellcheck: through bazel, pinned in [tools.lock](https://example.test/r/tools.lock) — a step runs it.'
+  assert_line '    program hooks: from the checkout, no pin — a step runs it.'
+  assert_line '    program cli: from https://get.example.test/cli, pinned in [tools.lock](https://example.test/r/tools.lock), else from https://mirror.example.test/cli — a step runs it.'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | select(.workflow == \"tools\") | .ready | (.settings.programs.cli, [.needs[] | select(.path[0] == \"programs\") | .need])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '{"from":"https://get.example.test/cli","pin":"tools.lock","fallback":"https://mirror.example.test/cli"}'
+  assert_line '["programs.bazel","programs.cli","programs.hooks","programs.shellcheck"]'
+  run "${NQ}" paths "${WS}/.woodpecker" tools
+  assert_line 'tools.lock'
+  assert_line '.bazelversion'
+}

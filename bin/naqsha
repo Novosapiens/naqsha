@@ -42,6 +42,7 @@
 # placeholder setting's value), settings (each key has a value in the config file, or its schema's
 # default, and they are written to one file the steps read), limits (handed to the steps in that
 # file, in seconds, for a step runner to keep them to), services given as a URL (they answer),
+# programs from an https:// URL (it answers, else the program's fallback, which the log names),
 # images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
 # docker), and the builder of each image makes names (the first on its list that works here,
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
@@ -202,7 +203,11 @@ NQ_JQ='
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
   def nq_bare: test("^[a-z][a-z0-9-]*$");
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules, .checks, .stage)
+  # nq_fixed_ref: an image reference that names one image for good: a digest, or a tag but one that
+  # moves (latest, next, nightly, edge).
+  def nq_fixed_ref: test("@") or ((split("/") | last | split(":")) as $t
+    | ($t | length) > 1 and ($t[-1] | IN("latest", "next", "nightly", "edge") | not));
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules, .checks, .stage)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
@@ -217,7 +222,7 @@ NQ_JQ='
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
   def nq_files: (., .hints // {}) | (.configs // {} | .[] | if type == "array" then .[] else . end),
-    (.files // [] | .[]), (.settings // {} | .file, .schema) | strings;
+    (.files // [] | .[]), (.settings // {} | .file, .schema), (.programs // {} | objects | .[] | objects | .pin) | strings;
   def nq_made_files: .makes.images // {} | objects | .[] | .build, .test, (.holds // {} | .[]) | strings;
   def nq_hop: capture("^(?<file>[^:]+?)(: (?<name>.+))?$");
   def nq_rule_files: .rules // [] | arrays | .[] | objects | .by | strings | select(. != "none") | nq_hop.file;
@@ -502,7 +507,7 @@ nq_machine() {
 
 # nq_part_check <root> <needs>: the kinds this program checks, in one part of the settings.
 nq_part_check() {
-  local root=$1 needs=$2 tool path shallow item history
+  local root=$1 needs=$2 tool path shallow item history from fallback first
   while IFS=$'\t' read -r tool path; do
     [[ -n ${tool} ]] || continue
     if [[ -f "${root}/${path}" ]]; then nq_ok "config ${tool}" "${path} is in the checkout"
@@ -528,6 +533,25 @@ nq_part_check() {
     if nq_answers "${item}"; then nq_ok "service ${item}" "it answers"
     else nq_missing "service ${item}" "it doesn't answer (HTTP ${NQ_HTTP})" "Start the service, or check this machine's network, then run the pipeline again."; fi
   done < <(jq -r "${NQ_JQ}"' .services // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
+  # A program from a URL: the URL answers, else its fallback stands in, and the log says so. A
+  # program from an image, the checkout or another program has nothing more to check here.
+  while IFS=$'\t' read -r item from fallback; do
+    [[ -n ${item} ]] || continue
+    # shellcheck disable=SC2310 # its status is the test
+    if nq_answers "${from}"; then
+      nq_ok "program ${item}" "${from} answers"
+      continue
+    fi
+    first=${NQ_HTTP}
+    if [[ -z ${fallback} ]]; then
+      nq_missing "program ${item}" "${from} doesn't answer (HTTP ${first})" "Check this machine's network, and that ${from} still serves it, then run the pipeline again; or give it a pin and a fallback."
+    elif nq_answers "${fallback}"; then
+      nq_ok "program ${item}" "its fallback, ${fallback}, stood in: ${from} doesn't answer (HTTP ${first})"
+    else
+      nq_missing "program ${item}" "neither ${from} (HTTP ${first}) nor its fallback, ${fallback} (HTTP ${NQ_HTTP}), answers" "Check this machine's network, and that one of them still serves it, then run the pipeline again."
+    fi
+  done < <(jq -r '.programs // {} | objects | to_entries[] | select(.value | type == "object" and (.from | type == "string" and startswith("https://")))
+    | "\(.key)\t\(.value.from)\t\(.value.fallback // "")"' <<<"${needs}" || true)
   while IFS= read -r item; do
     [[ -z ${item} ]] || nq_image "${item}"
   done < <(jq -r "${NQ_JQ}"' .images // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
@@ -960,6 +984,41 @@ nq_lint() {
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | nq_made_files | "\($f)\t\(.)"' <<<"${flows}" || true)
+  # programs: a program another comes from is on the list (at the top or under hints); one from an
+  # image a workflow makes is one the image holds; each pin is in the checkout. A program with no pin
+  # (but one from the checkout, or from an image, which pins it: its holds, or its tag), and an image
+  # reference with no fixed tag or digest, are warned of: the steps may get another version any day,
+  # but a project starting its map needn't fail on it.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {})}] as $w
+    | [$w[] | .file as $f | .r.makes.images // {} | objects | to_entries[]
+        | {file: $f, name: .key, holds: (.value | objects | .holds // {} | objects | keys)}] as $made
+    | $w[] | .file as $f | .r | [(., .hints // {}) | .programs // {} | objects | keys[]] as $names
+    | (., .hints // {}) | .programs // {} | objects | to_entries[] | .key as $p | .value | objects | .from | strings
+    | if startswith("image:") then ltrimstr("image:") as $i | select($i | nq_bare)
+        | first($made[] | select(.name == $i)) // empty | select(any(.holds[]; . == $p) | not)
+        | "\($f): its ready step'"'"'s program \($p) comes from the image \($i), whose holds (makes.images.\($i) in \(.file)) doesn'"'"'t list \($p): add it there, or fix the program'"'"'s from"
+      elif . == "checkout" or startswith("https://") then empty
+      else . as $x | select(any($names[]; . == $x) | not)
+        | "\($f): its ready step'"'"'s program \($p) comes from \($x), which isn'"'"'t a program on its list: add \($x) to programs, or fix the program'"'"'s from" end' <<<"${flows}" || true)
+  while IFS=$'\t' read -r file name line; do
+    [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's program ${name} is pinned in ${line}, which isn't in the checkout: fix its pin, or add the file")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | (., .hints // {}) | .programs // {} | objects
+    | to_entries[] | select(.value | type == "object" and (.pin | type == "string")) | "\($f)\t\(.key)\t\(.value.pin)"' <<<"${flows}" || true)
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && warnings+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | (., .hints // {})
+    | (.programs // {} | objects | to_entries[] | select(.value | type == "object") | .key as $p | .value
+        | (select(.pin == null and (.from | type == "string" and (. == "checkout" or startswith("image:")) | not))
+            | "\($f): warning: its ready step'"'"'s program \($p) has no pin, so the steps may get another version of it any day: add pin, the file that pins its version"),
+          (.from | strings | select(startswith("image:")) | ltrimstr("image:") | select((nq_bare or nq_fixed_ref) | not)
+            | "\($f): warning: its ready step'"'"'s program \($p) comes from the image \(.), which has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest")),
+      (.images // [] | arrays | .[] | strings | select((nq_bare or nq_fixed_ref) | not)
+        | "\($f): warning: its ready step'"'"'s image \(.) has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest")' <<<"${flows}" || true)
   # rules: what holds the steps to each rule is there: its file in the checkout, its name in it.
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} ]] || continue
@@ -1151,7 +1210,12 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
-      (($n | del(.configs, .options, .files, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
+      ($n.programs // {} | objects | to_entries[] | .key as $p | .value | objects
+        | "program \($p): \(.from | strings | if startswith("image:") then "from the image \(ltrimstr("image:"))"
+            elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)\(
+            if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
+            if .fallback then ", else from \(.fallback)" else "" end)\($w)\(because($r; $at + ["programs", $p]))"),
+      (($n | del(.configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
