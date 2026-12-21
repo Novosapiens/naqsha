@@ -215,6 +215,30 @@
           "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
+        "programs": {
+          "description": "Each program the steps run, by its name, with where it comes from (from), the file that pins its version (pin) and one site the same pinned version comes from when from doesn't answer (fallback). naqsha lint fails on a from that names no program on the list, a pin that isn't in the checkout, and a program from an image a workflow makes whose holds doesn't list it; it warns on a program with no pin, and on an image reference with no fixed tag or digest. The plugin checks a program from an https:// URL answers, else its fallback, and says which it used; naqsha paths counts each pin.",
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from"],
+            "dependentRequired": { "fallback": ["pin"] },
+            "properties": {
+              "from": {
+                "description": "Where it comes from: image:<name or reference>, the image that holds it (a bare name is an image a workflow makes); checkout, the checkout itself; an https:// URL it is downloaded from; or another program on the list that fetches it (go, npm, cargo-binstall).",
+                "type": "string",
+                "pattern": "^(checkout|image:\\S+|https://\\S+|[a-z0-9][a-z0-9._-]*)$"
+              },
+              "pin": { "description": "The file that pins its version, a path from the checkout's root.", "$ref": "#/$defs/path" },
+              "fallback": {
+                "description": "One https:// site the same pinned version comes from when from doesn't answer. Only a program with a pin has one.",
+                "type": "string",
+                "pattern": "^https://\\S+$"
+              }
+            }
+          }
+        },
         "files": {
           "description": "Other files the steps read: paths from the checkout's root.",
           "type": "array",

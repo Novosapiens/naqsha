@@ -80,7 +80,7 @@ A workflow's own `depends_on`, at the top of its file, names other workflows: ea
 
 | A need given as | Its reason is at | Example |
 | --- | --- | --- |
-| A map's key (`configs`, `options`, `uses`, `secrets`) | `why.<kind>.<key>` | `why.configs.bazel` |
+| A map's key (`configs`, `options`, `programs`, `uses`, `secrets`) | `why.<kind>.<key>` | `why.configs.bazel` |
 | A list's item (`files`, `machine`, `services`, `images`, `leaves`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
 | One value (`history`, `settings`) | `why.<kind>` | `why.history` |
 | A hint | the same, under `why.hints` | `why.hints.services."https://traces.example.com"` |
@@ -129,6 +129,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `machine` | `darwin` or `linux`, and `awake` | The machine's system; `awake`: `caffeinate` or `systemd-inhibit` is there |
 | `services` | A URL the steps call, or a name the extension knows | A URL answers (any HTTP status but 5xx) |
 | `images` | An image the steps start: a reference with a registry, tag or digest, or a name the extension knows | A reference can be pulled, asked with `crane`, `skopeo` or `docker`; with none, a note |
+| `programs` | Each program the steps run, by its name: where it comes `from`, the file that pins its version (`pin`), and one `fallback` site | A program from an `https://` URL answers, else its fallback, and the log says which; `lint` checks the rest (see below) |
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
 | `limits` | What the steps must stay within, beside what they take (`uses`): `time`, a duration (`30m`, `1h30m`, `90s`) for each step, or by step name (`{lint: 30m}`) | Nothing; handed to the steps in the settings file, in seconds (see below); `lint` fails on a step name no step after ready has |
 | `leaves` | What the steps leave behind that something must clear (caches, files on the agent, published images); `[]` when nothing | Nothing; `lint` fails without it, and on a thing left that no workflow cleans (see below) |
@@ -199,6 +200,59 @@ When no tool on the list works, ready fails, naming each and why, so Woodpecker 
 `naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, on a builder other than `native` in a workflow with no extension, and on a file `makes` names that isn't in the checkout.
 `naqsha paths` counts each of those files.
 The plugin notes an image given by a bare name with no extension, as one a workflow on the map makes; with an extension, the extension checks it, as before.
+
+## Programs the steps run
+
+A step runs programs it gets from somewhere: an image, the checkout, a download, or another program that fetches them.
+`programs` says each one and where it comes from, so the map shows what a step downloads and which programs have a pinned version.
+Neev's `lint` workflow runs the tools its steps' image holds, and ShellCheck, which Bazel fetches:
+
+```yaml
+programs:
+  bazelisk:   {from: "image:steps"}
+  bazel:      {from: "image:steps", pin: .bazelversion}
+  bazel-diff: {from: "image:steps"}
+  jq:         {from: "image:steps"}
+  shellcheck: {from: bazel, pin: plugin/vendor/multitool.lock.json}
+```
+
+[Lemmy](https://github.com/LemmyNet/lemmy/blob/main/.woodpecker.yml) downloads `cargo-binstall` from its latest release, installs `typos` and `cargo-shear` with it, and gets `rustfmt` through `rustup`:
+
+```yaml
+programs:
+  cargo-binstall: {from: "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz"}
+  typos:          {from: cargo-binstall}
+  cargo-shear:    {from: cargo-binstall}
+  rustup:         {from: "image:rustlang/rust:nightly"}
+  rustfmt:        {from: rustup}
+```
+
+- `from`: where it comes from:
+  - `image:<name>`, an image a workflow makes, by its bare name, or `image:<reference>`, with its registry, tag or digest;
+  - `checkout`, the checkout itself;
+  - an `https://` URL it is downloaded from;
+  - another program on the list that fetches it (`bazel`, `go`, `npm`, `apk`, `cargo-binstall`).
+- `pin`: the file that pins its version, a path from the checkout's root. Optional.
+- `fallback`: one `https://` site the same pinned version comes from when `from` doesn't answer. Only a program with a `pin` has one.
+
+Each program has its reason under `why.programs.<name>`, and a program may be a hint too.
+
+The ready step checks a program from an `https://` URL answers, as it does a service.
+When it doesn't and the program has a `fallback`, it checks the fallback, and its log says the fallback stood in, and why.
+When neither answers, the program is missing.
+A program from an image, the checkout or another program has nothing more to check when the steps run: `images` checks the images.
+
+`naqsha lint` fails on:
+- a `from` that names a program that isn't on the list (at the top or under `hints`)
+- a `pin` that isn't in the checkout
+- a program from an image a workflow makes (`image:<name>`) that the image's `holds` doesn't list
+
+It warns on a program with no `pin` (one from the checkout or an image has its version there), and on an image reference, in `images` or in a program's `from`, with no fixed tag or digest: no tag, or `latest`, `next`, `nightly` or `edge`.
+So Lemmy's map, as it is, gets a warning for each program it fetches unpinned, and one for `rustlang/rust:nightly`.
+These are warnings, so a project's first map doesn't fail on them; `naqsha lint --strict` fails on them.
+
+`naqsha paths` counts each `pin` file.
+`naqsha explain` shows each program with where it comes from, its pin and its fallback; with `--json`, they are under the ready step's `settings`.
 
 ## Rules the steps keep
 
@@ -363,7 +417,7 @@ steps:
 
 `naqsha paths` prints the CI process's paths, from the map, as Woodpecker's globs:
 - the workflows' folder, `.woodpecker/**`
-- each file a ready step's needs or hints name: `configs`, `files`, and the `settings`' `file` and `schema`; a folder as all in it, a name with `*`, `?`, `[` or `{` escaped
+- each file a ready step's needs or hints name: `configs`, `files`, each program's `pin`, and the `settings`' `file` and `schema`; a folder as all in it, a name with `*`, `?`, `[` or `{` escaped
 - each word of a step's commands that is a file in the checkout, and each file, folder or glob its ready step's `runs` names
 - each word of an extension's command that is a file in the checkout, and the paths the extension prints for `paths` (see below)
 
@@ -382,7 +436,7 @@ When Woodpecker has no list of the changed files, it runs the workflow anyway (i
 Most workflows needn't run when any part of CI changes, only when what they themselves use does: the workflow that builds an image, when the image's files or its build script change.
 Its `ready` step says `trigger: own-changes`, and its file list comes from its own needs, with `naqsha paths <workflow>`:
 - its own file, `.woodpecker/<workflow>.yml`, so a change to the workflow runs it
-- each file its needs or hints name: `configs`, `files`, and the `settings`' `file` and `schema`
+- each file its needs or hints name: `configs`, `files`, each program's `pin`, and the `settings`' `file` and `schema`
 - each file its `makes` names: each image's `build`, `test` and the file each tool it `holds` is pinned in
 - each `by` file of its `rules`
 - each word of its steps' commands that is a file in the checkout, and each file, folder or glob its `runs` names
@@ -461,7 +515,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, and a `trigger: own-changes` one whose `when` isn't the paths its own needs name; warns on a hand-written `path.include` in a workflow with no `trigger`, and on a [check that repeats](#what-a-workflow-checks) another before a merge; with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, and on a [check that repeats](#what-a-workflow-checks) another before a merge; with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
