@@ -1646,6 +1646,48 @@ checked() {
   assert_output 'ready: test has all it needs'
 }
 
+# bats test_tags=issue:38
+@test "checks: a fix is on the map, in explain, in --checks and its JSON, and counts for repeats like any check" {
+  checked pr pull-request '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, fix: {command: "tools/regen --push", push: true}}, sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}'
+  checked queue merge-queue '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, again: the code is joined, fix: {command: tools/regen}}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  check build: gazelle (in bazel), files: every, in step lint — Finds a stale BUILD file.; fixes it with: tools/regen --push, and pushes the fix'
+  assert_line '  check build: gazelle (in bazel), files: every, in step lint — Finds a stale BUILD file.; runs again: the code is joined; fixes it with: tools/regen'
+  assert_line '  check sh: shellcheck, files: changed, in step lint — Finds shell mistakes.'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output '| Tool | Check | pull-request | merge-queue | What it finds | Fixes it with |
+| --- | --- | --- | --- | --- | --- |
+| gazelle (in bazel) | build | every (pr) | every (queue) | Finds a stale BUILD file. | `tools/regen --push`, pushed (pr); `tools/regen` (queue) |
+| shellcheck | sh | changed (pr) | – | Finds shell mistakes. | – |'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .workflow, .fix]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["build","pr",{"command":"tools/regen --push","push":true}]'
+  assert_line '["build","queue",{"command":"tools/regen","push":false}]'
+  assert_line '["sh","pr",null]'
+  # A fix doesn't hide a repeat.
+  checked queue merge-queue '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, files: every, fix: {command: tools/regen}}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial 'warning: gazelle runs twice before a merge'
+}
+
+# bats test_tags=issue:38
+@test "checks: lint fails on a fix with no command, or with a key the schema doesn't know; the plugin takes a fix as the map's" {
+  local bad
+  for bad in '{push: true}' '{command: tools/regen, push: yes-please}' '{command: tools/regen, branch: main}' '{command: " "}'; do
+    checked pr pull-request "{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, files: every, fix: ${bad}}}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "pr.yml: the ready step's settings aren't what the schema allows"
+  done
+  plugin '{"does": "Lints.", "checks": {"build": {"does": "Finds a stale BUILD file.", "step": "lint", "tool": "gazelle", "files": "every", "fix": {"command": "tools/regen --push", "push": true}}}}'
+  assert_success
+  assert_output 'ready: test has all it needs'
+}
+
 @test "explain --checks says so when no ready step lists checks" {
   gate '  - {name: a, image: bash, commands: [a]}'
   run "${NQ}" explain "${WS}/.woodpecker" --checks

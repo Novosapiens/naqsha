@@ -165,7 +165,10 @@ NQ_JQ='
     | $r.checks // {} | objects | to_entries[] | select(.value | type == "object")
     | {tool: .value.tool, check: .key, via: (.value.via // []), does: .value.does,
        workflow: ($f | sub("\\.ya?ml$"; "")), stage: ($r.stage // null), step: .value.step, files: .value.files}
-      + (.value | {options, otherwise, again} | with_entries(select(.value != null)));
+      + (.value | {options, otherwise, again} | with_entries(select(.value != null)))
+      + (.value.fix | if type == "object" then {fix: {command, push: (.push == true)}} else {} end);
+  # nq_fix_text: the fix of a check, for a Markdown cell: the command, and that the step pushes it.
+  def nq_fix_text: .fix | if . == null then "" else "`\(.command)`\(if .push then ", pushed" else "" end)" end;
   # nq_repeats: of every workflow, each pair of checks where one tool gets the same files twice before
   # a merge (in one workflow, or in two whose stage is pull-request or merge-queue), and neither says
   # again. every covers any other files; changed and reached overlap.
@@ -1163,7 +1166,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
        | "line\t  check \(.check): \(.tool)\(if .via == [] then "" else " (in \(.via | join(" → ")))" end), files: \(.files), in step \(.step) — \(.does)\(
            if .options == null then "" else "; options: \(.options | tojson)" end)\(
            if .otherwise == null then "" else "; when it can'"'"'t run: \(.otherwise)" end)\(
-           if .again == null then "" else "; runs again: \(.again)" end)" else empty end),
+           if .again == null then "" else "; runs again: \(.again)" end)\(
+           if .fix == null then "" else "; fixes it with: \(.fix.command)\(if .fix.push then ", and pushes the fix" else "" end)" end)" else empty end),
     (if ($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready) then "line\t  has no clone: ready checks only what needs none" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.runs // {} | objects | to_entries[]
        | "line\t  step \(.key) runs: \(.value | join(" → "))" else empty end),
@@ -1211,17 +1215,18 @@ NQ_CHECKS_JSON_JQ="${NQ_JQ}"'
      columns: ([$known[] | select(. as $k | any($stages[]; . == $k))] + ($stages - $known)
        + ([$c[] | select(.stage == null) | .workflow] | unique)),
      checks: ($c | sort_by(.tool, .check, .workflow))}'
-NQ_CHECKS_JQ='
+NQ_CHECKS_JQ="${NQ_JQ}"'
   def cell: gsub("\\|"; "\\|") | gsub("\n"; " ");
-  .columns as $cols
+  .columns as $cols | any(.checks[]; .fix != null) as $fixes
   | if .checks == [] then "No ready step says which checks its steps run (checks)."
     else
-      "| Tool | Check | \($cols | map(cell) | join(" | ")) | What it finds |",
-      "| --- | --- | \($cols | map("---") | join(" | ")) | --- |",
+      "| Tool | Check | \($cols | map(cell) | join(" | ")) | What it finds |\(if $fixes then " Fixes it with |" else "" end)",
+      "| --- | --- | \($cols | map("---") | join(" | ")) | --- |\(if $fixes then " --- |" else "" end)",
       (.checks | group_by([.tool, .check, .via])[] | . as $g
         | "| \($g[0].tool | cell)\($g[0].via | if . == [] then "" else " (in \(join(" → ") | cell))" end) | \($g[0].check | cell) | \(
             [$cols[] | . as $col | [$g[] | select((.stage // .workflow) == $col)
-              | if .stage == null then .files else "\(.files) (\(.workflow))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |")
+              | if .stage == null then .files else "\(.files) (\(.workflow))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |\(
+            if $fixes then " \([$g[] | select(.fix != null) | "\(nq_fix_text)\(if ($g | length) > 1 then " (\(.workflow))" else "" end)"] | unique | join("; ") | if . == "" then "–" else cell end) |" else "" end)")
     end'
 
 # nq_agents: what to tell the coding agents that work on a repo's CI, as Markdown.

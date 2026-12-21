@@ -91,7 +91,7 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "checks": {
-      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again. Said on the map; the plugin doesn't check it, nor that the steps run them.",
+      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other. Said on the map; the plugin doesn't check it, nor that the steps run them.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
@@ -112,7 +112,17 @@
           "files": { "description": "Which files it gets: changed, reached (the changed ones and what depends on them), every, or the project's own word for another scope.", "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
           "options": { "description": "The project's own choices for the check, such as a mode: said on the map as they are.", "type": "object", "minProperties": 1 },
           "otherwise": { "description": "What runs when the check can't: a plain sentence.", "type": "string", "pattern": "\\S" },
-          "again": { "description": "Why it runs although the tool already gets those files elsewhere before a merge: a plain sentence.", "type": "string", "pattern": "\\S" }
+          "again": { "description": "Why it runs although the tool already gets those files elsewhere before a merge: a plain sentence.", "type": "string", "pattern": "\\S" },
+          "fix": {
+            "description": "The command the step runs in place of the check alone: it writes what the check would only find. Said on the map; the plugin doesn't run it, the step does.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command"],
+            "properties": {
+              "command": { "description": "The command that writes the fix.", "type": "string", "pattern": "\\S" },
+              "push": { "description": "true: when the fix changed files, the step pushes them to the branch as one commit. Default false.", "type": "boolean", "default": false }
+            }
+          }
         }
       }
     },

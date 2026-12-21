@@ -257,6 +257,15 @@ checks:
     tool: markdownlint
     files: changed
     again: Two pull requests may edit the same file.
+  build-files:
+    does: Finds a BUILD file that doesn't match the code it describes.
+    step: test
+    tool: gazelle
+    via: [bazel]
+    files: every
+    fix:
+      command: tools/bazel-regenerate --push
+      push: true
 ```
 
 - `does`: what it finds, in one sentence.
@@ -267,19 +276,20 @@ checks:
 - `options`: the project's own choices for the check, such as a mode, said on the map as they are.
 - `otherwise`: what runs when the check can't.
 - `again`: why it runs although the tool gets those files elsewhere too.
+- `fix`: when the step can also fix what the check finds, the `command` it runs in place of the check alone, which writes the fix; with `push: true` (default `false`), the step pushes what it changed to the branch as one commit. A check that fixes doesn't need a second workflow to run the tool again, and the map shows the one run.
 
 All but the first four are optional, and so are `checks` and `stage`.
 
-`naqsha explain --checks` prints every workflow's checks as one Markdown table: a row per check, by tool, and a column per `stage`, each cell with the files the check gets and the workflow.
+`naqsha explain --checks` prints every workflow's checks as one Markdown table: a row per check, by tool, and a column per `stage`, each cell with the files the check gets and the workflow; when a check says a `fix`, a last column has each fix.
 A workflow with checks and no `stage` has a column of its own.
 With `--json`, it prints them as data, for a project to add to.
 
 `naqsha lint` fails on a check that names a step the workflow doesn't have.
-It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose `stage` is `pull-request` or `merge-queue`.
+It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose `stage` is `pull-request` or `merge-queue`. A check with a `fix` counts like any other.
 `every` overlaps any other files, and `changed` overlaps `reached`.
 It is a warning as a merge queue runs some checks again on purpose: `naqsha lint --strict` fails on it, and on every other warning.
 
-Nothing checks yet that the steps run what `checks` says, and the steps aren't handed it.
+Nothing checks yet that the steps run what `checks` says, or a `fix`'s command, and the steps aren't handed it.
 
 ## Limits
 
