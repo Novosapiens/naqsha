@@ -81,7 +81,7 @@ A workflow's own `depends_on`, at the top of its file, names other workflows: ea
 | A need given as | Its reason is at | Example |
 | --- | --- | --- |
 | A map's key (`configs`, `options`, `programs`, `uses`, `secrets`) | `why.<kind>.<key>` | `why.configs.bazel` |
-| A list's item (`files`, `machine`, `services`, `images`, `leaves`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
+| A list's item (`files`, `machine`, `services`, `images`, `leaves`, `keeps`, `cleans`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
 | One value (`history`, `settings`) | `why.<kind>` | `why.history` |
 | A hint | the same, under `why.hints` | `why.hints.services."https://traces.example.com"` |
 
@@ -133,6 +133,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
 | `limits` | What the steps must stay within, beside what they take (`uses`): `time`, a duration (`30m`, `1h30m`, `90s`) for each step, or by step name (`{lint: 30m}`) | Nothing; handed to the steps in the settings file, in seconds (see below); `lint` fails on a step name no step after ready has |
 | `leaves` | What the steps leave behind that something must clear (caches, files on the agent, published images); `[]` when nothing | Nothing; `lint` fails without it, and on a thing left that no workflow cleans (see below) |
+| `keeps` | What the steps leave on purpose, for good (a release, a published version, a pushed tag) | Nothing; `lint` asks no cleaner for it, and fails on a workflow that cleans it (see below) |
 | `cleans` | What the steps clear that workflows leave | Nothing; `lint` fails on one that no workflow leaves |
 | `alone` | What only one step may use at a time | Nothing: said on the map |
 | `secrets` | The secrets the steps get, under their variable names | Each is set, and isn't the `placeholder` |
@@ -437,7 +438,25 @@ when:
 - a thing left that only other workflows clean, none of them on a `cron` event, so nothing clears it on a schedule
 - a thing cleaned that no workflow leaves, so a cleaner doesn't outlive what it was for
 
-A thing is the same thing in every workflow by its name. Each one, left or cleaned, has its reason under `why`, as any need does.
+Some things are meant to stay: a release, a version published where it can't be deleted, a pushed tag.
+The ready step lists them under `keeps`, and nothing has to clean them:
+
+```yaml
+# .woodpecker/release.yml: publishes the release and its tag, for good
+leaves: []
+keeps: [release, version-tag]
+why:
+  keeps:
+    release: Each release stays published for its users.
+    version-tag: The tag marks the commit each release was built from.
+```
+
+`naqsha explain` shows each kept thing on its own line, apart from what is left.
+`naqsha lint` fails on:
+- a workflow that cleans a thing some workflow keeps
+- a name that one workflow leaves and another (or the same) keeps: a thing is either cleaned or kept
+
+A thing is the same thing in every workflow by its name. Each one, left, kept or cleaned, has its reason under `why`, as any need does.
 
 ## Running only when the CI process changes
 
@@ -559,7 +578,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, on a [check that repeats](#what-a-workflow-checks) another before a merge, and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, on a [check that repeats](#what-a-workflow-checks) another before a merge, and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
