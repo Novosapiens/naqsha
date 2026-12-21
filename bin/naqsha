@@ -168,6 +168,33 @@ NQ_JQ='
        workflow: ($f | sub("\\.ya?ml$"; "")), stage: ($r.stage // null), step: .value.step, files: .value.files}
       + (.value | {options, otherwise, again} | with_entries(select(.value != null)))
       + (.value.fix | if type == "object" then {fix: {command, push: (.push == true)}} else {} end);
+  # nq_check_programs($cf): each check a workflow ({file, doc}) says its steps run, as nq_checks
+  # gives it, with programs: each program it runs (its tool'"'"'s first word, then each of its via),
+  # and where the map says it comes from (source): programs, its ready step'"'"'s list (at the top or
+  # under hints), with its from, pin and fallback; runs, a file its step'"'"'s runs names (path); or
+  # checkout, a file in the checkout ($cf, nq_check_files'"'"'s, by name); else null.
+  def nq_check_programs($cf): (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
+    | nq_checks | . as $c
+    | .programs = [([.tool | strings | splits(" +") | select(. != "")][:1] + [.via | arrays | .[] | strings]
+        | map(ltrimstr("./")) | reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end) | .[]
+        | . as $p
+        | ([($r.programs // {} | objects | .[$p] | objects), ($r.hints // {} | objects | .programs // {} | objects | .[$p] | objects | . + {hint: true})] | .[0]) as $on
+        | ($r.runs // {} | objects | (if ($c.step | type) == "string" then .[$c.step] else null end) // [] | arrays
+            | [.[] | strings | split(": ")[0] | select(. == $p or (split("/") | last) == $p)] | .[0]) as $run
+        | if $on != null then {program: $p, source: "programs"} + ($on | {from, pin, fallback, hint} | with_entries(select(.value != null)))
+          elif $run != null then {program: $p, source: "runs", path: $run}
+          elif $cf[$p] != null then {program: $p, source: "checkout", path: $cf[$p]}
+          else {program: $p, source: null} end)];
+  # nq_source_text: where a check'"'"'s program comes from ({program, source, ...}), in words.
+  def nq_source_text: if .source == "programs" then
+      (.from | if type != "string" then "on its programs" elif startswith("image:") then "from the image \(ltrimstr("image:"))"
+        elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)
+      + (if .pin then ", pinned in \(.pin)" else "" end) + (if .fallback then ", else from \(.fallback)" else "" end)
+      + (if .hint then " (a hint)" else "" end)
+    elif .source == "runs" then "a file its step runs, \(.path)"
+    elif .source == "checkout" then "a file in the checkout, \(.path)"
+    else "not on the map" end;
   # nq_fix_text: the fix of a check, for a Markdown cell: the command, and that the step pushes it.
   def nq_fix_text: .fix | if . == null then "" else "`\(.command)`\(if .push then ", pushed" else "" end)" end;
   # nq_repeats: of every workflow, each pair of checks where one tool gets the same files twice before
@@ -835,6 +862,26 @@ nq_touches() {
   return 1
 }
 
+# nq_check_files <root> <flows>: of the programs the checks on the map run, those that are a file
+# in the checkout, as one JSON object by name: a path from the root that is a file there, or a bare
+# name that is a file at the root or, anywhere, one git tracks (git ls-files), the first it lists.
+nq_check_files() {
+  local root=$1 flows=$2 p at='{}' bare='[]'
+  while IFS= read -r p; do
+    [[ -n ${p} && ${p} != /* ]] || continue
+    if [[ -f "${root}/${p}" ]]; then
+      at=$(jq -c --arg p "${p}" '.[$p] = $p' <<<"${at}")
+    elif [[ ${p} != */* ]]; then
+      bare=$(jq -c --arg p "${p}" '. + [$p]' <<<"${bare}")
+    fi
+  done < <(jq -r "${NQ_JQ}"' [.[] | select(.unreadable | not) | nq_check_programs({}) | .programs[] | select(.source == null) | .program] | unique[]' <<<"${flows}" || true)
+  if [[ ${bare} == '[]' ]]; then printf '%s\n' "${at}"; return 0; fi
+  { git -C "${root}" ls-files 2>/dev/null || true; } | jq -Rsc --argjson at "${at}" --argjson bare "${bare}" '
+    (split("\n") | map(select(. != ""))) as $tracked
+    | reduce $bare[] as $p ($at; (first($tracked[] | select((split("/") | last) == $p)) // null) as $f
+        | if $f == null then . else .[$p] = $f end)'
+}
+
 # nq_lint <dir>: each workflow starts with the ready step, followed by another step; in one with no
 # clone (skip_clone), its needs read nothing from the checkout; and the ready step's settings are what the schema (and its extension's) allows, say what the
 # workflow does, and give each need a reason under why, and no reason a need it doesn't have.
@@ -1108,6 +1155,17 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' nq_repeats | .[0] as $a | .[1] as $b
     | def at: "check \(.check) in \(.workflow), step \(.step) (files: \(.files))";
       "warning: \($a.tool) runs twice before a merge on files that overlap: \($a | at), and \($b | at): take one off, or say under again why it runs again"' <<<"${flows}" || true)
+  # A check's programs come from somewhere the map says: its ready step's programs, a file in the
+  # checkout, or a file its step's runs names. One that doesn't is warned of, as each map that has
+  # checks would fail at once otherwise.
+  if jq -e "${NQ_JQ}"' any(.[]; nq_checks | true)' <<<"${flows}" >/dev/null; then
+    paths=$(nq_check_files "${root}" "${flows}")
+    while IFS= read -r line; do
+      [[ -n ${line} ]] && warnings+=("${line}")
+    done < <(jq -r --argjson cf "${paths}" "${NQ_JQ}"' .[] | .file as $f | nq_check_programs($cf) | .check as $c
+      | .programs[] | select(.source == null) | .program
+      | "\($f): warning: its ready step'"'"'s check \($c) runs \(.), which isn'"'"'t under programs, a file in the checkout, or in its step'"'"'s runs, so the map doesn'"'"'t say where it comes from: add \(.) under programs, with its from"' <<<"${flows}" || true)
+  fi
   schema=$(mktemp) || nq_fail "couldn't make a temporary file"
   instance=$(mktemp) || nq_fail "couldn't make a temporary file"
   while IFS=$'\t' read -r file settings; do
@@ -1272,7 +1330,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
 # ($dir). Its columns are the stages, in the order a change meets them, then each workflow that has
 # checks and says no stage. NQ_CHECKS_JQ: the same as a Markdown table, a row per check.
 NQ_CHECKS_JSON_JQ="${NQ_JQ}"'
-  [.[] | select(.unreadable | not) | nq_checks] as $c
+  [.[] | select(.unreadable | not) | nq_check_programs($cf)] as $c
   | ["pull-request", "merge-queue", "after-merge", "nightly"] as $known
   | ([$c[].stage | select(. != null)] | unique) as $stages
   | {unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
@@ -1284,12 +1342,15 @@ NQ_CHECKS_JQ="${NQ_JQ}"'
   .columns as $cols | any(.checks[]; .fix != null) as $fixes
   | if .checks == [] then "No ready step says which checks its steps run (checks)."
     else
-      "| Tool | Check | \($cols | map(cell) | join(" | ")) | What it finds |\(if $fixes then " Fixes it with |" else "" end)",
-      "| --- | --- | \($cols | map("---") | join(" | ")) | --- |\(if $fixes then " --- |" else "" end)",
+      "| Tool | Check | \($cols | map(cell) | join(" | ")) | What it finds |\(if $listed then " Programs |" else "" end)\(if $fixes then " Fixes it with |" else "" end)",
+      "| --- | --- | \($cols | map("---") | join(" | ")) | --- |\(if $listed then " --- |" else "" end)\(if $fixes then " --- |" else "" end)",
       (.checks | group_by([.tool, .check, .via])[] | . as $g
         | "| \($g[0].tool | cell)\($g[0].via | if . == [] then "" else " (in \(join(" → ") | cell))" end) | \($g[0].check | cell) | \(
             [$cols[] | . as $col | [$g[] | select((.stage // .workflow) == $col)
               | if .stage == null then .files else "\(.files) (\(.workflow))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |\(
+            if $listed then " \([$g[] | [.programs[] | "\(.program): \(nq_source_text)"] | join("; ")] as $by
+              | if ($by | unique | length) == 1 then $by[0] else [range($g | length) as $i | "\($by[$i]) (\($g[$i].workflow))"] | join("; ") end
+              | if . == "" then "–" else cell end) |" else "" end)\(
             if $fixes then " \([$g[] | select(.fix != null) | "\(nq_fix_text)\(if ($g | length) > 1 then " (\(.workflow))" else "" end)"] | unique | join("; ") | if . == "" then "–" else cell end) |" else "" end)")
     end'
 
@@ -1319,7 +1380,9 @@ Before you change, debug or run anything in CI:
    that no workflow `cleans` on a cron, and a workflow with `trigger: ci-changes` whose `when` path list isn't the CI
    process's paths, or with `trigger: own-changes` whose list isn't the paths its own needs name:
    `naqsha paths --write` sets both. It warns on a `path.include` written by hand in a workflow
-   with no `trigger`: say `trigger: by-hand` when the list is a choice.
+   with no `trigger`: say `trigger: by-hand` when the list is a choice. It warns on a check's
+   program that isn't under `programs`, a file in the checkout, or in its step's `runs`: add it
+   under `programs`, with its `from`.
 4. When a pipeline fails at `ready`, its log names each missing need and how to fix it. Fix that
    need; don't work around it in the steps after `ready`.
 
@@ -1329,7 +1392,7 @@ AGENTS
 
 # nq_explain <dir> [--base <url>] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false checks=false root flows unread rc=0 kind text more ext
+  local dir=.woodpecker base="" based=false json=false checks=false root flows unread rc=0 kind text more ext listed cf
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
@@ -1351,8 +1414,11 @@ nq_explain() {
     echo "naqsha: ${unread} isn't YAML yq can read, so it isn't on the map" >&2
   done < <(jq -r '.[] | select(.unreadable) | .file' <<<"${flows}" || true)
   if ${checks}; then
-    flows=$(jq --arg dir "${dir##*/}" "${NQ_CHECKS_JSON_JQ}" <<<"${flows}") || return
-    if ${json}; then printf '%s\n' "${flows}"; else jq -r "${NQ_CHECKS_JQ}" <<<"${flows}" || return; fi
+    listed=$(jq "${NQ_JQ}"' any(.[]; .doc // {} | nq_steps | select(. != [] and (.[0] | nq_is_ready))
+      | .[0].settings // {} | (., .hints // {}) | .programs // {} | objects | . != {})' <<<"${flows}") || listed=false
+    cf=$(nq_check_files "${root}" "${flows}") || return
+    flows=$(jq --arg dir "${dir##*/}" --argjson cf "${cf}" "${NQ_CHECKS_JSON_JQ}" <<<"${flows}") || return
+    if ${json}; then printf '%s\n' "${flows}"; else jq -r --argjson listed "${listed}" "${NQ_CHECKS_JQ}" <<<"${flows}" || return; fi
     return "${rc}"
   fi
   if ${json}; then

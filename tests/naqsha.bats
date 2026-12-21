@@ -1576,17 +1576,24 @@ EOF
   assert_line '{"step":"publish","setting":"username","from_secret":"docker_username"}'
 }
 
-# checked <name> <stage, or ""> <checks, YAML flow>: a workflow whose step lint runs those checks.
+# checked <name> <stage, or ""> <checks, YAML flow> [<programs, YAML flow>]: a workflow whose step
+# lint runs those checks, its ready step listing those programs, each with its reason.
 checked() {
+  local programs=""
+  [[ -z ${4:-} ]] || programs="      programs: $4"$'\n'"      why: {programs: $(yq -o=json -I=0 'map_values("a check runs it.")' <<<"$4")}"$'\n'
   mkdir -p "${WS}/.woodpecker"
-  printf 'steps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n%s      checks: %s\n  - {name: lint, image: bash, commands: [make lint]}\n' \
-    "${2:+      stage: $2$'\n'}" "$3" >"${WS}/.woodpecker/$1.yml"
+  printf 'steps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n%s%s      checks: %s\n  - {name: lint, image: bash, commands: [make lint]}\n' \
+    "${2:+      stage: $2$'\n'}" "${programs}" "$3" >"${WS}/.woodpecker/$1.yml"
 }
 
+# From an image with a fixed tag, so a program needs no pin.
+TOOLS_IMAGE='{from: "image:alpine:3.20"}'
+
 @test "checks: explain shows each, with the tools it runs inside, and --checks is one table by tool and stage" {
-  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: changed}, md: {does: Checks a|b., step: lint, tool: markdownlint, files: changed}}'
-  checked queue merge-queue '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: every, again: the code is joined, options: {mode: quick}, otherwise: the full check}}'
-  checked extra '' '{spell: {does: Finds typos., step: lint, tool: codespell, files: docs}}'
+  local p="{shellcheck: ${TOOLS_IMAGE}, prek: ${TOOLS_IMAGE}, bazel: ${TOOLS_IMAGE}, markdownlint: ${TOOLS_IMAGE}, codespell: ${TOOLS_IMAGE}}"
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: changed}, md: {does: Checks a|b., step: lint, tool: markdownlint, files: changed}}' "${p}"
+  checked queue merge-queue '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: every, again: the code is joined, options: {mode: quick}, otherwise: the full check}}' "${p}"
+  checked extra '' '{spell: {does: Finds typos., step: lint, tool: codespell, files: docs}}' "${p}"
   run "${NQ}" lint "${WS}/.woodpecker" --strict
   assert_success
   run "${NQ}" explain "${WS}/.woodpecker"
@@ -1597,19 +1604,21 @@ checked() {
   refute_line --partial 'checks sh'
   run "${NQ}" explain "${WS}/.woodpecker" --checks
   assert_success
-  assert_output '| Tool | Check | pull-request | merge-queue | extra | What it finds |
-| --- | --- | --- | --- | --- | --- |
-| codespell | spell | – | – | docs | Finds typos. |
-| markdownlint | md | changed (pr) | – | – | Checks a\|b. |
-| shellcheck (in prek → bazel) | sh | changed (pr) | every (queue) | – | Finds shell mistakes. |'
+  local img='from the image alpine:3.20'
+  assert_output "| Tool | Check | pull-request | merge-queue | extra | What it finds | Programs |
+| --- | --- | --- | --- | --- | --- | --- |
+| codespell | spell | – | – | docs | Finds typos. | codespell: ${img} |
+| markdownlint | md | changed (pr) | – | – | Checks a\\|b. | markdownlint: ${img} |
+| shellcheck (in prek → bazel) | sh | changed (pr) | every (queue) | – | Finds shell mistakes. | shellcheck: ${img}; prek: ${img}; bazel: ${img} |"
   run bash -c '"$1" explain "$2" --checks --json | jq -c ".columns, (.checks[] | [.tool, .workflow, .stage, .files, .again])"' _ "${NQ}" "${WS}/.woodpecker"
   assert_line '["pull-request","merge-queue","extra"]'
   assert_line '["shellcheck","queue","merge-queue","every","the code is joined"]'
 }
 
 @test "checks: lint warns when a tool gets overlapping files twice before a merge, and --strict fails on it" {
-  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}'
-  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}'
+  local p="{shellcheck: ${TOOLS_IMAGE}}"
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
   local said='warning: shellcheck runs twice before a merge on files that overlap: check sh in pr, step lint (files: changed), and check scripts in queue, step lint (files: every): take one off, or say under again why it runs again'
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_success
@@ -1618,10 +1627,10 @@ checked() {
   assert_failure 1
   assert_line "${said}"
   # Not before a merge, or other files: no repeat.
-  checked queue nightly '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}'
+  checked queue nightly '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
   run "${NQ}" lint --strict "${WS}/.woodpecker"
   assert_success
-  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: vendored}}'
+  checked queue merge-queue '{scripts: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: vendored}}' "${p}"
   run "${NQ}" lint --strict "${WS}/.woodpecker"
   assert_success
   rm "${WS}/.woodpecker/queue.yml"
@@ -1648,8 +1657,9 @@ checked() {
 
 # bats test_tags=issue:38
 @test "checks: a fix is on the map, in explain, in --checks and its JSON, and counts for repeats like any check" {
-  checked pr pull-request '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, fix: {command: "tools/regen --push", push: true}}, sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}'
-  checked queue merge-queue '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, again: the code is joined, fix: {command: tools/regen}}}'
+  local p="{gazelle: ${TOOLS_IMAGE}, bazel: ${TOOLS_IMAGE}, shellcheck: ${TOOLS_IMAGE}}"
+  checked pr pull-request '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, fix: {command: "tools/regen --push", push: true}}, sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  checked queue merge-queue '{build: {does: Finds a stale BUILD file., step: lint, tool: gazelle, via: [bazel], files: every, again: the code is joined, fix: {command: tools/regen}}}' "${p}"
   run "${NQ}" lint --strict "${WS}/.woodpecker"
   assert_success
   run "${NQ}" explain "${WS}/.woodpecker"
@@ -1659,10 +1669,11 @@ checked() {
   assert_line '  check sh: shellcheck, files: changed, in step lint — Finds shell mistakes.'
   run "${NQ}" explain "${WS}/.woodpecker" --checks
   assert_success
-  assert_output '| Tool | Check | pull-request | merge-queue | What it finds | Fixes it with |
-| --- | --- | --- | --- | --- | --- |
-| gazelle (in bazel) | build | every (pr) | every (queue) | Finds a stale BUILD file. | `tools/regen --push`, pushed (pr); `tools/regen` (queue) |
-| shellcheck | sh | changed (pr) | – | Finds shell mistakes. | – |'
+  local img='from the image alpine:3.20'
+  assert_output "| Tool | Check | pull-request | merge-queue | What it finds | Programs | Fixes it with |
+| --- | --- | --- | --- | --- | --- | --- |
+| gazelle (in bazel) | build | every (pr) | every (queue) | Finds a stale BUILD file. | gazelle: ${img}; bazel: ${img} | \`tools/regen --push\`, pushed (pr); \`tools/regen\` (queue) |
+| shellcheck | sh | changed (pr) | – | Finds shell mistakes. | shellcheck: ${img} | – |"
   run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .workflow, .fix]"' _ "${NQ}" "${WS}/.woodpecker"
   assert_line '["build","pr",{"command":"tools/regen --push","push":true}]'
   assert_line '["build","queue",{"command":"tools/regen","push":false}]'
@@ -1813,4 +1824,89 @@ programmed() {
   run "${NQ}" paths "${WS}/.woodpecker" tools
   assert_line 'tools.lock'
   assert_line '.bazelversion'
+}
+
+# bats test_tags=issue:40
+@test "check programs: lint warns on a check's tool or via that the map doesn't say the source of, and --strict fails on it" {
+  mkdir -p "${WS}/tools/lint" "${WS}/scratch"
+  printf 'lint:\n\ttools/hook\n' >"${WS}/Makefile"
+  printf '#!/bin/sh\n' >"${WS}/tools/hook"
+  printf '#!/bin/sh\n' >"${WS}/tools/lint/check-portable"
+  printf '#!/bin/sh\n' >"${WS}/scratch/check-untracked"
+  printf '#!/bin/sh\n' >"${WS}/check-root"
+  git -C "${WS}" add Makefile tools
+  mkdir -p "${WS}/.woodpecker"
+  cat >"${WS}/.woodpecker/pr.yml" <<'YAML'
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the change.
+      leaves: []
+      programs:
+        prek: {from: "image:alpine:3.20"}
+      hints:
+        programs:
+          go: {from: "image:golang:1.23"}
+      runs:
+        lint: ["Makefile: lint", tools/hook]
+      why:
+        programs: {prek: Each check runs in it.}
+        hints: {programs: {go: The vet check runs it.}}
+      checks:
+        sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek, bazel], files: changed}
+        vet: {does: Finds Go mistakes., step: lint, tool: go vet, files: changed}
+        hook: {does: Runs the hook., step: lint, tool: hook, files: changed}
+        portable: {does: Finds GNU-only flags., step: lint, tool: check-portable, via: [prek], files: changed}
+        path: {does: Runs a script by its path., step: lint, tool: ./tools/lint/check-portable --all, files: every}
+        root: {does: Runs a script at the root., step: lint, tool: check-root, files: every}
+        untracked: {does: Runs a script git doesn't track., step: lint, tool: check-untracked, files: every}
+  - {name: lint, image: bash, commands: [make lint]}
+YAML
+  local fix='so the map doesn'"'"'t say where it comes from: add'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "pr.yml: warning: its ready step's check sh runs shellcheck, which isn't under programs, a file in the checkout, or in its step's runs, ${fix} shellcheck under programs, with its from"
+  assert_line "pr.yml: warning: its ready step's check sh runs bazel, which isn't under programs, a file in the checkout, or in its step's runs, ${fix} bazel under programs, with its from"
+  assert_line "pr.yml: warning: its ready step's check untracked runs check-untracked, which isn't under programs, a file in the checkout, or in its step's runs, ${fix} check-untracked under programs, with its from"
+  # On the list (at the top, or under hints), in runs, or a file in the checkout: no warning.
+  refute_line --partial 'runs prek'
+  refute_line --partial 'runs go'
+  refute_line --partial 'runs hook'
+  refute_line --partial 'runs check-portable'
+  refute_line --partial 'runs tools/lint/check-portable'
+  refute_line --partial 'runs check-root'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'naqsha lint: a warning fails it (--strict)'
+}
+
+# bats test_tags=issue:40
+@test "check programs: explain --checks shows each check's programs and their source, --json carries them, and no column without programs" {
+  mkdir -p "${WS}/tools"
+  printf '#!/bin/sh\n' >"${WS}/tools/check-portable"
+  printf '1\n' >"${WS}/tools.lock"
+  git -C "${WS}" add tools
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, via: [prek], files: changed}, portable: {does: Finds GNU-only flags., step: lint, tool: check-portable, files: changed}, md: {does: Finds long lines., step: lint, tool: markdownlint, files: changed}}' \
+    '{prek: {from: "image:alpine:3.20"}, shellcheck: {from: bazel, pin: tools.lock}, bazel: {from: "https://get.example.test/bazel", pin: tools.lock, fallback: "https://mirror.example.test/bazel"}}'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output '| Tool | Check | pull-request | What it finds | Programs |
+| --- | --- | --- | --- | --- |
+| check-portable | portable | changed (pr) | Finds GNU-only flags. | check-portable: a file in the checkout, tools/check-portable |
+| markdownlint | md | changed (pr) | Finds long lines. | markdownlint: not on the map |
+| shellcheck (in prek) | sh | changed (pr) | Finds shell mistakes. | shellcheck: through bazel, pinned in tools.lock; prek: from the image alpine:3.20 |'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | .programs"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '[{"program":"check-portable","source":"checkout","path":"tools/check-portable"}]'
+  assert_line '[{"program":"markdownlint","source":null}]'
+  assert_line '[{"program":"shellcheck","source":"programs","from":"bazel","pin":"tools.lock"},{"program":"prek","source":"programs","from":"image:alpine:3.20"}]'
+  # No workflow lists programs: the table is as it was, and the JSON still says each source.
+  checked pr pull-request '{md: {does: Finds long lines., step: lint, tool: markdownlint, files: changed}}'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output '| Tool | Check | pull-request | What it finds |
+| --- | --- | --- | --- |
+| markdownlint | md | changed (pr) | Finds long lines. |'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[0].programs"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[{"program":"markdownlint","source":null}]'
 }
