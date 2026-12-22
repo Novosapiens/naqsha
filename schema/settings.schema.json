@@ -94,7 +94,7 @@
       "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
     },
     "checks": {
-      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other. Said on the map; the plugin doesn't check it, nor that the steps run them.",
+      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other, and when a check's when says paths or a label its step's when doesn't. Said on the map; the plugin doesn't check it, nor that the steps run them.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
@@ -116,6 +116,19 @@
           "options": { "description": "The project's own choices for the check, such as a mode: said on the map as they are.", "type": "object", "minProperties": 1 },
           "otherwise": { "description": "What runs when the check can't: a plain sentence.", "type": "string", "pattern": "\\S" },
           "again": { "description": "Why it runs although the tool already gets those files elsewhere before a merge: a plain sentence.", "type": "string", "pattern": "\\S" },
+          "when": {
+            "description": "When it runs, beyond its workflow's own when: each kind it says must hold. Said on the map; naqsha lint warns when paths or label isn't in its step's own when or the workflow's.",
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "paths": { "description": "It runs only when a change touches one of these globs.", "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "\\S" } },
+              "label": { "description": "It runs only on a pull request with this label.", "type": "string", "pattern": "\\S" },
+              "title": { "description": "It runs only on a pull request whose title holds this text.", "type": "string", "pattern": "\\S" },
+              "cron": { "description": "It runs only on the cron of this name.", "type": "string", "pattern": "\\S" },
+              "every-files-when": { "description": "When a change touches one of these globs, it gets every file in place of its files.", "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "\\S" } }
+            }
+          },
           "fix": {
             "description": "The command the step runs in place of the check alone: it writes what the check would only find. Said on the map; the plugin doesn't run it, the step does.",
             "type": "object",
