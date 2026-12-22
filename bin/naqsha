@@ -47,9 +47,11 @@
 # docker), and the builder of each image makes names (the first on its list that works here,
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
 # extension's to say), and reaches on GitHub (the token reaches the repo with its access, asked of
-# GitHub's API). options, uses, leaves, keeps, cleans and alone are said on the map. Every other
-# kind, a service or image given by a bare name, and a place reached that isn't on GitHub, is the
-# extension's: the command the extension setting names, run
+# GitHub's API). options, uses, leaves, keeps, cleans and alone are said on the map, as is a
+# service by a bare name that is a container the workflow starts (its own services:): Woodpecker
+# starts it with the steps, after ready, so it is noted. Every other kind, a service or image given
+# by a bare name, and a place reached that isn't on GitHub, is the extension's: the command the
+# extension setting names, run
 # from the checkout's root as
 #   <extension> schema    prints a JSON object whose properties are its kinds, added to the schema's
 #   <extension> check     reads {needs, hints} as JSON on stdin, prints a line per need, exits 1
@@ -305,6 +307,20 @@ NQ_JQ='
     | if (.reaches | type) == "object" then .reaches |= with_entries(select(.key | nq_reach_kind == "other")) else . end
     | with_entries(select(.value != [] and .value != {} and .value != null));
   def nq_ext: {needs: nq_theirs, hints: (.hints // {} | nq_theirs)};
+  # nq_containers: the service containers a workflow ({doc}'"'"'s doc) starts, its own services:, a map
+  # by name or a list of {name, image}, as [{name, image}] (image null when it has none). Woodpecker
+  # starts them with the steps, after ready.
+  def nq_containers: (.services // null)
+    | if type == "object" then [to_entries[] | select(.value | type == "object") | .value + {name: .key}]
+      elif type == "array" then [.[] | objects | select(.name | type == "string")]
+      else [] end
+    | map({name, image: (.image | if type == "string" then . else null end)});
+  # nq_listed: the services a ready step'"'"'s settings name, at the top and under hints.
+  def nq_listed: [(., .hints // {}) | objects | .services // [] | arrays | .[] | strings];
+  # nq_drop_services($x): what the extension is handed ({needs, hints}), without the services in $x.
+  def nq_drop_services($x): map_values(if (.services | type) == "array"
+    then .services |= map(select(. as $v | any($x[]; . == $v) | not)) | if .services == [] then del(.services) else . end
+    else . end);
   def nq_kind_paths: to_entries[] | .key as $k | .value
     | if $k == "settings" then [$k]
       elif type == "object" then keys[] | [$k, .]
@@ -850,12 +866,29 @@ nq_part_check() {
 # check, and the services and images given by a bare name), checked by the extension, with each
 # secret in its environment. Returns 0, 1 when it finds one missing, 2 when it can't run.
 nq_ext_check() {
-  local root=$1 settings=$2 ext theirs kinds name rc=0 gh=true
+  local root=$1 settings=$2 ext theirs kinds name containers='[]' rc=0 gh=true
   ext=$(jq -r '.extension // ""' <<<"${settings}")
   # reaches: self is the extension's too when this repo isn't on GitHub.
   nq_self_github >/dev/null || gh=false
   theirs=$(jq -c --argjson gh "${gh}" "${NQ_JQ}"' . as $s | nq_ext
     | if $gh or ($s.reaches | if type == "object" then .self else null end | type) != "object" then . else .needs.reaches.self = $s.reaches.self end' <<<"${settings}") || return 2
+  # A service by a bare name is a container the workflow starts (its own services:), or one the
+  # extension knows. The plugin has only its settings, not the workflow's file, so: with no
+  # extension, each is a container (lint holds it to that); with an extension that says its names,
+  # each it doesn't declare is (lint holds that too); with one that doesn't say them, each is the
+  # extension's, as before. Woodpecker starts a container with the steps, after ready, so it is
+  # only noted.
+  if [[ -z ${ext} ]]; then
+    containers=$(jq -c '[.needs, .hints | .services // [] | .[]] | unique' <<<"${theirs}")
+  else
+    nq_names_load "${root}" "${ext}"
+    containers=$(jq -c --arg e "${ext}" --argjson t "${theirs}" '.[$e] | if type == "object"
+      then .services as $n | [$t.needs, $t.hints | .services // [] | .[] | select(. as $x | $n | has($x) | not)] | unique else [] end' <<<"${NQ_NAMES}")
+  fi
+  while IFS= read -r name; do
+    [[ -z ${name} ]] || echo "ready: note: service ${name}: a container the workflow starts (its services:), with the steps, after ready; not checked here"
+  done < <(jq -r '.[]' <<<"${containers}" || true)
+  theirs=$(jq -c --argjson x "${containers}" "${NQ_JQ}"' nq_drop_services($x)' <<<"${theirs}") || return 2
   if [[ -z ${ext} ]]; then
     # uses, leaves, keeps, cleans and alone are said on the map, and need no extension.
     # An image by a bare name is one a workflow on the map makes: lint holds it to that. A place
@@ -1310,6 +1343,19 @@ nq_lint() {
       ($w[] | .file as $f | select((.r.extension // "") == "") | .r.makes.images // {} | objects | to_entries[]
         | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings | select(. != "native")
         | "\($f): the image \($i) may be built by \(.), which only an extension checks, and its ready step has no extension: set one, or take \(.) off its builder list")' <<<"${flows}" || true)
+  # services: a workflow's own service containers (its services:) are on the map: each is in its
+  # ready step's services, with its reason; and with no extension, a service by a bare name is one
+  # of them.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r | ($d | nq_containers) as $c
+    | ($r | nq_listed) as $l
+    | ($c[] | select(.name as $x | any($l[]; . == $x) | not)
+        | "\($f): starts the service container \(.name) (\(if .image then "image \(.image)" else "no image" end)), which its ready step'"'"'s services don'"'"'t list: add \(.name) under services, with its reason"),
+      (select(($r.extension // "") == "") | ([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
+        | $p.services // [] | arrays | .[] | strings | select(nq_bare) | . as $x | select(any($c[]; .name == $x) | not)
+        | "\($f): its ready step'"'"'s \($in)services names \($x), which is no service container of the workflow (its services:), and its ready step has no extension: start it under the workflow'"'"'s services:, give it as a URL, or set an extension")' <<<"${flows}" || true)
   # names: a short name a workflow with an extension gives is one the extension declares in that
   # place (<extension> names): a service by a bare name; an image by a bare name, or a program's
   # image:<bare name>, that no workflow makes; a builder but native. An extension that doesn't say
@@ -1321,13 +1367,16 @@ nq_lint() {
   while IFS= read -r line; do
     [[ -n ${line} ]] && problems+=("${line}")
   done < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' [.[] | .file as $f | (.doc // {} | nq_steps) as $s
-      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {})}] as $w
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {}), c: [.doc // {} | nq_containers[] | .name]}] as $w
     | [$w[] | .r.makes.images // {} | objects | keys[]] as $made
     | def declared($n; $k; $what): $n[$k] | keys | if . == [] then "it declares no \($what)" else "it declares \(join(", "))" end;
-      $w[] | .file as $f | .r as $r | ($r.extension // "" | tostring) as $e | ($names[$e] // null | objects) as $n
+      $w[] | .file as $f | .r as $r | .c as $c | ($r.extension // "" | tostring) as $e | ($names[$e] // null | objects) as $n
     | (([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
         | ($p.services // [] | arrays | .[] | strings | select(nq_bare) | . as $x | select($n.services | has($x) | not)
+            | select(any($c[]; . == $x) | not)
             | "\($f): its ready step'"'"'s \($in)services names \($x), which its extension (\($e)) doesn'"'"'t declare as a service (\(declared($n; "services"; "services"))): fix the name, or give the service as a URL"),
+          ($p.services // [] | arrays | .[] | strings | . as $x | select(any($c[]; . == $x) and ($n.services | has($x)))
+            | "\($f): its ready step'"'"'s \($in)services names \($x), which is both a service container of the workflow (its services:) and a service its extension (\($e)) declares: rename the container, so the name says one thing"),
           ($p.images // [] | arrays | .[] | strings | select(nq_bare) | . as $x | select((any($made[]; . == $x) or ($n.images | has($x))) | not)
             | "\($f): its ready step'"'"'s \($in)images names \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as an image (\(declared($n; "images"; "images"))): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry"),
           ($p.programs // {} | objects | to_entries[] | .key as $q | .value | objects | .from | strings | select(startswith("image:"))
@@ -1375,6 +1424,12 @@ nq_lint() {
             | "\($f): warning: its ready step'"'"'s program \($p) comes from the image \(.), which has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest")),
       (.images // [] | arrays | .[] | strings | select((nq_bare or nq_fixed_ref) | not)
         | "\($f): warning: its ready step'"'"'s image \(.) has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest")' <<<"${flows}" || true)
+  # A service container's image is one of the workflow's images too.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && warnings+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $d | nq_containers[] | select(.image != null and (.image | nq_fixed_ref | not))
+    | "\($f): warning: its service container \(.name) starts the image \(.image), which has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest"' <<<"${flows}" || true)
   # rules: what holds the steps to each rule is there: its file in the checkout, its name in it.
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} ]] || continue
@@ -1599,7 +1654,10 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
                images: used("images"; [$r | (., .hints // {}) | (.images // [] | arrays | .[] | strings | select(nq_bare)),
                  (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("image:")) | ltrimstr("image:") | select(nq_bare))]),
                builders: used("builders"; [$r.makes.images // {} | objects | .[] | objects | .builder // [] | arrays | .[] | strings])}}] | .[0] // {})
-         else null end)}]}'
+         else null end)}
+      + (($d | nq_containers) as $c | if $c == [] then {} else
+          {containers: [($s != [] and ($s[0] | nq_is_ready)) as $ready | ($s[0].settings // {} | nq_listed) as $l
+            | $c[] | . + {listed: ($ready and (.name as $x | any($l[]; . == $x)))}]} end)]}'
 
 NQ_EXPLAIN_JQ="${NQ_JQ}"'
   def link($p): "[\($p)](\($base)\($p))";
@@ -1612,7 +1670,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   # of its hints ($h); then a line with its reason for each of the others (the extension'"'"'s kinds,
   # uses, leaves, cleans and alone, a service or image given by a bare name). keeps has its own line,
   # apart from what is left; reaches, a line for each place, with its access and token.
-  def kinds($r; $h):
+  def kinds($r; $h; $c):
     (if $h then " (the steps run without it)" else "" end) as $w
     | (if $h then ["hints"] else [] end) as $at
     | (if $h then ($r.hints // {}) else $r end) as $n
@@ -1639,9 +1697,11 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       | ($o | nq_kind_paths) as $p
       | (try ($o | getpath($p)) catch null) as $v
       | "\($p | join(" "))\(if ($v | type) == "string" or ($v | type) == "number" then ": \($v)" else "" end)\(
-          if ($p | length) == 2 and ($p[0] == "services" or $p[0] == "images") then said($r; $p[0]; $p[1]) else "" end)\($w)\(because($r; $at + $p))"),
+          if ($p | length) == 2 and $p[0] == "services" and any($c[]; .name == $p[1]) then
+            first($c[] | select(.name == $p[1])) | if .image then ": the container \(.image), which the workflow starts" else ": a container the workflow starts" end
+          elif ($p | length) == 2 and ($p[0] == "services" or $p[0] == "images") then said($r; $p[0]; $p[1]) else "" end)\($w)\(because($r; $at + $p))"),
       ($n.keeps // [] | arrays | .[] | tostring | "keeps \(.), on purpose: nothing cleans it\($w)\(because($r; $at + ["keeps", .]))");
-  (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f
+  (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f | ($d | nq_containers) as $c
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$s[].name] | join(", "))",
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
@@ -1679,15 +1739,19 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         else empty end)),
     ([$d | nq_step_secrets
       | "line\t  step \(.step): secret \(.variable // "in its settings, \(.setting)"), Woodpecker'"'"'s \(.from_secret)"] | unique[]),
+    # A container the ready step lists is said among its needs; any other here.
+    (($s != [] and ($s[0] | nq_is_ready)) as $ready | (if $ready then $s[0].settings // {} | nq_listed else [] end) as $l
+     | $c[] | select(.name as $x | any($l[]; . == $x) | not)
+     | "line\t  starts the service container \(.name)\(if .image then ", the image \(.image)" else "" end)\(if $ready then ", which its ready step'"'"'s services don'"'"'t list" else "" end)"),
     (if $s != [] and ($s[0] | nq_is_ready) then
        ($s[0].settings // {}) as $r
        | "line\t  needs, checked by ready before \([$s[1:][].name] | join(", ")):",
          ($r.secrets // {} | to_entries[]
            | "line\t    secret \(.key)\(if (.value | type) == "object" then ", Woodpecker'"'"'s \(.value.from_secret)" else "" end)\(because($r; ["secrets", .key]))"),
          ($r.settings // empty | "line\t    settings from \(link(.file))\(if .schema then ", defaults from \(link(.schema))" else "" end), as \(.to // ".naqsha/settings.json"): \(.keys | join(", "))\(because($r; ["settings"]))"),
-         (kinds($r; false) | "line\t    \(.)"),
-         (kinds($r; true) | "line\t    \(.)"),
-         (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | tojson)" else empty end)
+         (kinds($r; false; $c) | "line\t    \(.)"),
+         (kinds($r; true; $c) | "line\t    \(.)"),
+         (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | nq_drop_services([$c[].name]) | tojson)" else empty end)
      else "line\t  lists no needs: it has no ready step" end)'
 
 # NQ_CHECKS_JSON_JQ: every check on the map, by tool, as data, given the files and the folder's name

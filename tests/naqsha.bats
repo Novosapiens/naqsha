@@ -2593,3 +2593,186 @@ names_flow() {
   run grep -c '^| `names` | \|^| `source <kind> <name>` | ' "${NAQSHA_ROOT}/README.md"
   assert_output 2
 }
+
+# containers_flow <name> <services: block> <ready settings YAML lines>: a workflow that starts
+# service containers, with the ready step's settings given.
+containers_flow() {
+  workflow "$1" "$2"'
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests against a database.
+      leaves: []
+'"$3"'
+  - name: test
+    image: bash
+    commands: [make test]'
+}
+
+@test "services: lint takes the name of a container in the workflow's services:, a map or a list, with no extension" {
+  # Issue: #47
+  containers_flow map 'services:
+  database:
+    image: postgres:18-alpine' '      services: [database]
+      why: {services: {database: The tests read and write Postgres.}}'
+  containers_flow list 'services:
+  - name: mysql
+    image: mysql:8.0
+  - name: cache
+    image: redis@sha256:abc' '      services: [mysql]
+      hints: {services: [cache]}
+      why: {services: {mysql: The tests read and write MySQL.}, hints: {services: {cache: The tests are faster with it.}}}'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  assert_equal "${stderr}" ""
+  # The README's example passes too.
+  rm "${WS}/.woodpecker/"*.yml
+  sed -n '/^## Service containers/,/^## /p' "${NAQSHA_ROOT}/README.md" | sed -n '/^```yaml/,/^```/p' | sed '1d;$d' >"${WS}/.woodpecker/test.yml"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+}
+
+@test "services: lint fails on a container services doesn't list, and on a bare name that is no container with no extension" {
+  # Issue: #47
+  containers_flow test 'services:
+  database:
+    image: postgres:18-alpine
+  mail:
+    image: axllent/mailpit:v1.20' '      services: [database, other]
+      hints: {services: [cache]}
+      why: {services: {database: The tests read and write Postgres., other: x}, hints: {services: {cache: y}}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: starts the service container mail (image axllent/mailpit:v1.20), which its ready step's services don't list: add mail under services, with its reason"
+  assert_line "test.yml: its ready step's services names other, which is no service container of the workflow (its services:), and its ready step has no extension: start it under the workflow's services:, give it as a URL, or set an extension"
+  assert_line "test.yml: its ready step's hints.services names cache, which is no service container of the workflow (its services:), and its ready step has no extension: start it under the workflow's services:, give it as a URL, or set an extension"
+  refute_line --partial 'container database'
+  refute_line --partial 'names database'
+}
+
+@test "services: with an extension, a container isn't a short name of its; one both a container and declared fails" {
+  # Issue: #47
+  names_ext
+  containers_flow test 'services:
+  database:
+    image: postgres:18-alpine' '      extension: ./ext-names
+      services: [database, engine]
+      why: {services: {database: The tests read and write Postgres., engine: the steps use it}}'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  containers_flow test 'services:
+  github:
+    image: postgres:18-alpine' '      extension: ./ext-names
+      services: [github]
+      why: {services: {github: the steps use it}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its ready step's services names github, which is both a service container of the workflow (its services:) and a service its extension (./ext-names) declares: rename the container, so the name says one thing"
+  refute_line --partial "doesn't declare as a service"
+}
+
+@test "services: lint warns on a container's image with no fixed tag or digest, and --strict fails on it" {
+  # Issue: #47
+  containers_flow test 'services:
+  database:
+    image: postgres
+  cache:
+    image: redis:latest
+  mail:
+    image: axllent/mailpit:v1.20' '      services: [database, cache, mail]
+      why: {services: {database: a., cache: b., mail: c.}}'
+  local tag='which has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "test.yml: warning: its service container database starts the image postgres, ${tag}"
+  assert_line "test.yml: warning: its service container cache starts the image redis:latest, ${tag}"
+  refute_line --partial 'container mail'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'naqsha lint: a warning fails it (--strict)'
+}
+
+@test "services: explain shows each container with its image, --json carries them, and the extension isn't handed one" {
+  # Issue: #47
+  containers_flow test 'services:
+  - name: database
+    image: pgautoupgrade/pgautoupgrade:18-alpine
+  - name: mail
+    image: axllent/mailpit:v1.20' '      extension: ./ext
+      services: [database]
+      widgets: [w]
+      why: {services: {database: The tests read and write Postgres.}, widgets: {w: x}}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    services database: the container pgautoupgrade/pgautoupgrade:18-alpine, which the workflow starts — The tests read and write Postgres.'
+  assert_line "  starts the service container mail, the image axllent/mailpit:v1.20, which its ready step's services don't list"
+  assert_line '    widget w'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '.workflows[0].containers' <<<"${output}"
+  assert_output '[{"name":"database","image":"pgautoupgrade/pgautoupgrade:18-alpine","listed":true},{"name":"mail","image":"axllent/mailpit:v1.20","listed":false}]'
+  # A workflow with no containers has no containers field.
+  workflow plain 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Builds., leaves: []}
+  - name: build
+    image: bash
+    commands: [make]'
+  run bash -c '"$1" explain --json "$2" | jq -c "[.workflows[] | has(\"containers\")]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[false,true]'
+  # The extension's explain is handed only its own kinds.
+  cat >"${WS}/ext" <<'X'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {"widgets": {"type": "array"}}}' ;;
+  explain) echo "handed $(jq -c .)" ;;
+esac
+X
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '    handed {"needs":{"widgets":["w"]},"hints":{}}'
+}
+
+@test "services: ready checks nothing for a container, and hands the extension only a name it may know" {
+  # Issue: #47
+  plugin '{"services": ["database"], "hints": {"services": ["cache"]}}'
+  assert_success
+  assert_line 'ready: note: service database: a container the workflow starts (its services:), with the steps, after ready; not checked here'
+  assert_line 'ready: note: service cache: a container the workflow starts (its services:), with the steps, after ready; not checked here'
+  assert_line 'ready: test has all it needs'
+  run cat "${FAKE_CURL_LOG}"
+  refute_output --partial database
+  unset PLUGIN_HINTS
+  # An extension that says its names is handed those it declares; the others are containers.
+  cat >"${WS}/ext-named" <<'X'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {}}' ;;
+  names) echo '{"services": {"engine": "CI'"'"'s engine"}}' ;;
+  check) echo "handed $(jq -c .)" ;;
+  *) exit 2 ;;
+esac
+X
+  chmod +x "${WS}/ext-named"
+  plugin '{"extension": "./ext-named", "services": ["database", "engine"]}'
+  assert_success
+  assert_line 'ready: note: service database: a container the workflow starts (its services:), with the steps, after ready; not checked here'
+  assert_line 'handed {"needs":{"services":["engine"]},"hints":{}}'
+  # One that doesn't say its names is handed each, as before.
+  cat >"${WS}/ext" <<'X'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {}}' ;;
+  check) echo "handed $(jq -c .)" ;;
+  *) exit 2 ;;
+esac
+X
+  plugin '{"extension": "./ext", "services": ["database"]}'
+  assert_success
+  assert_line 'handed {"needs":{"services":["database"]},"hints":{}}'
+  refute_line --partial 'a container the workflow starts'
+}

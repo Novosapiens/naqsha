@@ -220,7 +220,7 @@
       "description": "The kinds of need, at the top of the settings and under hints. An extension's schema adds its properties here.",
       "properties": {
         "services": {
-          "description": "Services the steps call. A URL (http or https) is checked to answer; a name is the extension's to check.",
+          "description": "Services the steps call. A URL (http or https) is checked to answer; a name is a service container the workflow starts (its own services:), or else the extension's to check.",
           "type": "array",
           "items": { "type": "string", "pattern": "^([a-z][a-z0-9-]*|https?://\\S+)$" }
         },
