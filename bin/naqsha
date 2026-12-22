@@ -62,6 +62,16 @@
 #                         (optional) whether the tool <name>, on an image's builder list, can build
 #                         images here: exits 0 when it can, 1 when it can't, with a line saying why;
 #                         each secret is in its environment
+#   <extension> names     (optional) prints a JSON object of the short names it knows, by where they
+#                         are used (services, images, builders, sources, only), each a map of name to
+#                         one sentence; lint fails on a short name it doesn't declare there, and
+#                         explain says each one's sentence. One that doesn't know the word keeps any
+#                         name, with a note from lint
+#   <extension> source <kind> <name>
+#                         (optional) whether a source only it knows is there (a program from
+#                         image:<name> it declares under images): exits 0 when it is, 1 when it
+#                         isn't, with a line saying why; any other exit is a note; each secret is in
+#                         its environment
 # Exits 2 for settings it can't read, or a tool it can't run (yq to read the files, jsonschema to
 # check them against the schema). It uses bash, jq, git and curl.
 # shellcheck disable=SC2016,SC2310,SC2311 # $ in single quotes is jq's; no set -e here: each function's status is read where it is called
@@ -146,6 +156,34 @@ nq_schema() {
   more=$(nq_ext_run "${root}" "${ext}" schema </dev/null) || nq_fail "the extension (${ext}) gave no schema"
   nq_own_schema | jq --argjson more "${more:-null}" '.["$defs"].needs.properties += ($more.properties // {})' 2>/dev/null \
     || nq_fail "the extension's schema (${ext} schema) isn't a JSON object with properties"
+}
+
+# NQ_NAMES: the short names each extension declares (<extension> names), as one JSON object by its
+# command: {services, images, builders, sources, only}, each a map of name to its sentence; null
+# for an extension that doesn't say them (an exit but 0, or no JSON object). Other places are left
+# out. nq_names_load fills it, once for each command.
+NQ_NAMES='{}'
+
+# nq_names_load <root> <extension>: the extension's names, asked once, into NQ_NAMES.
+nq_names_load() {
+  local root=$1 ext=$2 out
+  [[ -n ${ext} ]] || return 0
+  if jq -e --arg e "${ext}" 'has($e)' <<<"${NQ_NAMES}" >/dev/null; then return 0; fi
+  out=$(nq_ext_run "${root}" "${ext}" names </dev/null 2>/dev/null) || out=""
+  out=$(jq -sc 'if length == 1 and (.[0] | type) == "object" then .[0] as $n
+      | reduce ("services", "images", "builders", "sources", "only") as $k ({};
+          .[$k] = ($n[$k] | if type == "object" then with_entries(select(.value | type == "string")) else {} end))
+    else null end' <<<"${out}" 2>/dev/null) || out=null
+  NQ_NAMES=$(jq -c --arg e "${ext}" --argjson n "${out:-null}" '.[$e] = $n' <<<"${NQ_NAMES}")
+}
+
+# nq_names_all <root> <flows>: the names of each extension the ready steps name, into NQ_NAMES.
+nq_names_all() {
+  local root=$1 ext
+  while IFS= read -r ext; do
+    nq_names_load "${root}" "${ext}"
+  done < <(jq -r "${NQ_JQ}"' [.[] | select(.unreadable | not) | .doc // {} | nq_steps
+    | select(. != [] and (.[0] | nq_is_ready)) | .[0].settings.extension // empty | strings | select(. != "")] | unique[]' <<<"$2" || true)
 }
 
 # NQ_JQ: the jq definitions the commands share:
@@ -674,6 +712,43 @@ nq_builders() {
     | select(.value.builder | type == "array" and length > 0) | "\(.key)\t\(.value.builder | tojson)"' <<<"${settings}" || true)
 }
 
+# nq_ext_source <root> <extension> <settings> <kind> <name> <need>: whether a source only the
+# extension knows is there, asked of it (<extension> source <kind> <name>, with the secrets in its
+# environment): 0 is there, 1 is missing, its first line saying why; any other exit, it couldn't
+# say, which is noted.
+nq_ext_source() {
+  local root=$1 ext=$2 settings=$3 kind=$4 name=$5 need=$6 out rc=0
+  out=$(nq_secrets_env "${settings}"; nq_ext_run "${root}" "${ext}" source "${kind}" "${name}" </dev/null 2>/dev/null) || rc=$?
+  out=${out%%$'\n'*}
+  case ${rc} in
+    0) nq_ok "${need}" "${out:-the extension (${ext}) says the ${kind} ${name} is there}" ;;
+    1)
+      [[ -n ${out} ]] || out="the extension (${ext}) says the ${kind} ${name} isn't there"
+      nq_missing "${need}" "${out}" "Make the ${kind} ${name} there (${ext} source ${kind} ${name}), or fix where the map says it comes from." ;;
+    *) echo "ready: note: ${need}: not checked: the extension (${ext}) couldn't say whether the ${kind} ${name} is there (exit status ${rc})" ;;
+  esac
+}
+
+# nq_part_sources <root> <settings> <needs>: in one part of the settings, each source only the
+# extension knows, asked of it (nq_ext_source): a program from image:<bare name> that this
+# workflow doesn't make and the extension declares under images. A source it doesn't declare, or
+# an extension that doesn't say its names, is left as before.
+nq_part_sources() {
+  local root=$1 settings=$2 needs=$3 ext item name
+  ext=$(jq -r '.extension // ""' <<<"${settings}")
+  [[ -n ${ext} ]] || return 0
+  while IFS=$'\t' read -r item name; do
+    [[ -n ${item} ]] || continue
+    nq_names_load "${root}" "${ext}"
+    if jq -e --arg e "${ext}" --arg i "${name}" '.[$e].images // {} | has($i)' <<<"${NQ_NAMES}" >/dev/null; then
+      nq_ext_source "${root}" "${ext}" "${settings}" image "${name}" "program ${item}"
+    fi
+  done < <(jq -r --argjson s "${settings}" "${NQ_JQ}"' ($s.makes.images // {} | objects | keys) as $made
+    | .programs // {} | objects | to_entries[] | select(.value | type == "object" and (.from | type == "string" and startswith("image:")))
+    | .key as $p | .value.from | ltrimstr("image:") | select(nq_bare) | . as $i | select(any($made[]; . == $i) | not)
+    | "\($p)\t\($i)"' <<<"${needs}" || true)
+}
+
 # nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
 # NQ_HTTP.
 NQ_HTTP=000
@@ -823,6 +898,7 @@ nq_check() {
     NQ_HINT=$(jq -r .hint <<<"${part}")
     needs=$(jq -c .needs <<<"${part}")
     nq_part_check "${root}" "${needs}"
+    nq_part_sources "${root}" "${settings}" "${needs}"
   done < <(jq -c "${NQ_JQ}"' nq_parts[]' <<<"${settings}" || true)
   NQ_HINT=false
   nq_ext_check "${root}" "${settings}" || rc=$?
@@ -1234,6 +1310,32 @@ nq_lint() {
       ($w[] | .file as $f | select((.r.extension // "") == "") | .r.makes.images // {} | objects | to_entries[]
         | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings | select(. != "native")
         | "\($f): the image \($i) may be built by \(.), which only an extension checks, and its ready step has no extension: set one, or take \(.) off its builder list")' <<<"${flows}" || true)
+  # names: a short name a workflow with an extension gives is one the extension declares in that
+  # place (<extension> names): a service by a bare name; an image by a bare name, or a program's
+  # image:<bare name>, that no workflow makes; a builder but native. An extension that doesn't say
+  # its names takes any, as before, with a note, once for each.
+  nq_names_all "${root}" "${flows}"
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && echo "naqsha lint: note: the extension ${line} doesn't say its short names (${line} names), so lint takes any short name its workflows give" >&2
+  done < <(jq -r 'to_entries[] | select(.value == null) | .key' <<<"${NQ_NAMES}" || true)
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {})}] as $w
+    | [$w[] | .r.makes.images // {} | objects | keys[]] as $made
+    | def declared($n; $k; $what): $n[$k] | keys | if . == [] then "it declares no \($what)" else "it declares \(join(", "))" end;
+      $w[] | .file as $f | .r as $r | ($r.extension // "" | tostring) as $e | ($names[$e] // null | objects) as $n
+    | (([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
+        | ($p.services // [] | arrays | .[] | strings | select(nq_bare) | . as $x | select($n.services | has($x) | not)
+            | "\($f): its ready step'"'"'s \($in)services names \($x), which its extension (\($e)) doesn'"'"'t declare as a service (\(declared($n; "services"; "services"))): fix the name, or give the service as a URL"),
+          ($p.images // [] | arrays | .[] | strings | select(nq_bare) | . as $x | select((any($made[]; . == $x) or ($n.images | has($x))) | not)
+            | "\($f): its ready step'"'"'s \($in)images names \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as an image (\(declared($n; "images"; "images"))): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry"),
+          ($p.programs // {} | objects | to_entries[] | .key as $q | .value | objects | .from | strings | select(startswith("image:"))
+            | ltrimstr("image:") | select(nq_bare) | . as $x | select((any($made[]; . == $x) or ($n.images | has($x))) | not)
+            | "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the image \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as an image (\(declared($n; "images"; "images"))): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry")),
+      ($r.makes.images // {} | objects | to_entries[] | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings
+        | select(. != "native") | . as $b | select($n.builders | has($b) | not)
+        | "\($f): the image \($i) may be built by \($b), which its extension (\($e)) doesn'"'"'t declare as a builder (\(declared($n; "builders"; "builders"))): fix the name, or take \($b) off its builder list")' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
@@ -1491,12 +1593,21 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
           needs: [$r | nq_need_paths | . as $p | {need: nq_path_name, path: $p, why: ($r | nq_why($p))}],
           settings: (($s[0].settings // {}) | if .secrets then .secrets |= map_values(
             if type == "object" then {from_secret: .from_secret} else "set in the file" end) else . end)}
+         + ([$names[$r.extension // "" | tostring] // null | objects
+           | . as $n | def used($k; $l): [$l[] | select(. as $x | $n[$k] | has($x))] | unique | map({key: ., value: $n[$k][.]}) | from_entries;
+             {names: {services: used("services"; [$r | (., .hints // {}) | .services // [] | arrays | .[] | strings | select(nq_bare)]),
+               images: used("images"; [$r | (., .hints // {}) | (.images // [] | arrays | .[] | strings | select(nq_bare)),
+                 (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("image:")) | ltrimstr("image:") | select(nq_bare))]),
+               builders: used("builders"; [$r.makes.images // {} | objects | .[] | objects | .builder // [] | arrays | .[] | strings])}}] | .[0] // {})
          else null end)}]}'
 
 NQ_EXPLAIN_JQ="${NQ_JQ}"'
   def link($p): "[\($p)](\($base)\($p))";
   # because($r; $p): the reason at $p under $r'"'"'s why, after " — ", or nothing.
   def because($r; $p): ($r | nq_why($p)) | if . == null then "" else " — \(.)" end;
+  # said($r; $k; $x): the sentence the extension of ready'"'"'s settings $r declares for the short
+  # name $x in the place $k ($names, by extension), after ": ", or nothing.
+  def said($r; $k; $x): [$names[$r.extension // "" | tostring] // null | objects | .[$k] // {} | .[$x] // null | strings | ": \(.)"] | .[0] // "";
   # kinds($r; $h): the lines of the kinds this program knows, of the top of ready'"'"'s settings $r, or
   # of its hints ($h); then a line with its reason for each of the others (the extension'"'"'s kinds,
   # uses, leaves, cleans and alone, a service or image given by a bare name). keeps has its own line,
@@ -1527,7 +1638,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
       | (try ($o | getpath($p)) catch null) as $v
-      | "\($p | join(" "))\(if ($v | type) == "string" or ($v | type) == "number" then ": \($v)" else "" end)\($w)\(because($r; $at + $p))"),
+      | "\($p | join(" "))\(if ($v | type) == "string" or ($v | type) == "number" then ": \($v)" else "" end)\(
+          if ($p | length) == 2 and ($p[0] == "services" or $p[0] == "images") then said($r; $p[0]; $p[1]) else "" end)\($w)\(because($r; $at + $p))"),
       ($n.keeps // [] | arrays | .[] | tostring | "keeps \(.), on purpose: nothing cleans it\($w)\(because($r; $at + ["keeps", .]))");
   (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
@@ -1550,7 +1662,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
        | .value as $m
        | "line\t  makes image \(.key): built from \(link($m.build))",
-         ($m.builder // [] | arrays | select(length > 0) | "line\t    built by the first that works here of: \(join(", ")) (ready picks it)"),
+         ($m.builder // [] | arrays | select(length > 0) | "line\t    built by the first that works here of: \(join(", ")) (ready picks it)",
+           (.[] | strings | . as $b | said($s[0].settings // {}; "builders"; $b) | select(. != "") | "line\t      \($b)\(.)")),
          ($m.holds // {} | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
          ($m.lacks // [] | .[] | "line\t    lacks \(.)"),
          ($m.test // empty | "line\t    checked by \(link(.))"),
@@ -1633,7 +1746,9 @@ Before you change, debug or run anything in CI:
    that no workflow `cleans` on a cron (a thing that stays on purpose, as a release, goes under
    `keeps`, which nothing may clean), and a workflow with `trigger: ci-changes` whose `when` path list isn't the CI
    process's paths, or with `trigger: own-changes` whose list isn't the paths its own needs name:
-   `naqsha paths --write` sets both. It warns on a `path.include` written by hand in a workflow
+   `naqsha paths --write` sets both. With an extension that says its names (`<extension> names`),
+   it fails on a short name it doesn't declare: a service or image by a bare name, or a builder;
+   `naqsha explain` says what each one is. It warns on a `path.include` written by hand in a workflow
    with no `trigger`: say `trigger: by-hand` when the list is a choice. It warns on a check's
    program that isn't under `programs`, a file in the checkout, or in its step's `runs`: add it
    under `programs`, with its `from`.
@@ -1675,8 +1790,9 @@ nq_explain() {
     if ${json}; then printf '%s\n' "${flows}"; else jq -r --argjson listed "${listed}" "${NQ_CHECKS_JQ}" <<<"${flows}" || return; fi
     return "${rc}"
   fi
+  nq_names_all "${root}" "${flows}"
   if ${json}; then
-    jq --arg dir "${dir##*/}" --arg base "${base}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
+    jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
     return "${rc}"
   fi
   while IFS=$'\t' read -r kind text more; do
@@ -1688,7 +1804,7 @@ nq_explain() {
           || echo "    (the extension, ${ext}, couldn't explain its needs)" ;;
       *) ;;
     esac
-  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" ".[] | select(.unreadable | not) | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
+  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" ".[] | select(.unreadable | not) | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
   return "${rc}"
 }
 
