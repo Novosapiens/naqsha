@@ -2230,3 +2230,186 @@ YAML
   run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[0].programs"' _ "${NQ}" "${WS}/.woodpecker"
   assert_output '[{"program":"markdownlint","source":null}]'
 }
+
+# reaching <workflow> <settings lines> [<skip_clone>]: a workflow whose ready step says the lines
+# given (reaches, secrets, why), with one step after it.
+reaching() {
+  workflow "$1" "${3:+skip_clone: true
+}steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Publishes the release.
+      leaves: []
+$2
+  - {name: publish, image: bash, commands: [make publish]}"
+}
+
+# github <owner/repo> <status> [<push>]: what fake curl answers for GitHub's API on that repo: its
+# permissions, push true or false.
+github() {
+  printf '{"permissions": {"pull": true, "push": %s}}' "${3:-false}" >"${BATS_TEST_TMPDIR}/gh-$2-${3:-false}.json"
+  printf '%s\t%s\t%s\n' "https://api.github.com/repos/$1" "$2" "${BATS_TEST_TMPDIR}/gh-$2-${3:-false}.json" >>"${FAKE_CURL_RULES}"
+}
+
+# bats test_tags=issue:45
+@test "reaches: the schema takes each place with its access and token, and refuses others" {
+  printf 'E2E_REPO=o/e2e\n' >"${WS}/repos.env"
+  reaching release '      secrets: {GH_TOKEN: {from_secret: gh}, DOCKER_PASSWORD: {from_secret: docker}, CARGO_TOKEN: {from_secret: cargo}}
+      reaches:
+        self: {access: write, token: GH_TOKEN}
+        github.com/o/docs: {access: read, token: GH_TOKEN}
+        repos.env#E2E_REPO: {access: write, token: GH_TOKEN}
+        docker.io/dessalines/lemmy: {access: write, token: DOCKER_PASSWORD}
+        quay.io/o/app: {access: write, token: DOCKER_PASSWORD}
+        crates.io/lemmy_server: {access: write, token: CARGO_TOKEN}
+      why:
+        secrets: {GH_TOKEN: it pushes., DOCKER_PASSWORD: it pushes images., CARGO_TOKEN: it publishes the crate.}
+        reaches:
+          self: it pushes the release tag.
+          github.com/o/docs: it reads the docs.
+          repos.env#E2E_REPO: it pushes to the test repo.
+          docker.io/dessalines/lemmy: it pushes the image.
+          quay.io/o/app: it pushes the image.
+          crates.io/lemmy_server: it publishes the crate.'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  local bad
+  for bad in '{self: {access: admin, token: GH_TOKEN}}' '{self: {access: read}}' '{self: {access: read, token: gh_token}}' \
+    '{self: {access: read, token: GH_TOKEN, scope: repo}}' '{lemmy: {access: read, token: GH_TOKEN}}' '{"repos.env#e2e": {access: read, token: GH_TOKEN}}'; do
+    reaching release "      secrets: {GH_TOKEN: {from_secret: gh}}
+      reaches: ${bad}
+      why: {secrets: {GH_TOKEN: it pushes.}, reaches: $(yq -o=json -I=0 'map_values("a reason.")' <<<"${bad}")}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "release.yml: the ready step's settings aren't what the schema allows"
+  done
+}
+
+# bats test_tags=issue:45
+@test "reaches: lint fails on a token the secrets don't list, and a file#NAME whose file or line isn't there" {
+  printf 'OTHER=o/x\n' >"${WS}/repos.env"
+  reaching release '      secrets: {GH_TOKEN: {from_secret: gh}}
+      reaches:
+        self: {access: write, token: GH_TOKEN}
+        docker.io/o/app: {access: write, token: DOCKER_PASSWORD}
+        repos.env#E2E_REPO: {access: read, token: GH_TOKEN}
+        gone.env#E2E_REPO: {access: read, token: GH_TOKEN}
+      why:
+        secrets: {GH_TOKEN: it pushes.}
+        reaches: {self: a., docker.io/o/app: b., "repos.env#E2E_REPO": c., "gone.env#E2E_REPO": d.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "release.yml: its ready step reaches docker.io/o/app with the token DOCKER_PASSWORD, which its secrets don't list: add DOCKER_PASSWORD under secrets, with its from_secret, or fix the token"
+  assert_line "release.yml: its ready step reaches repos.env#E2E_REPO, but repos.env has no E2E_REPO= line: write E2E_REPO=<owner>/<repo> there, or fix the key"
+  assert_line "release.yml: its ready step reaches gone.env#E2E_REPO, but gone.env isn't in the checkout: fix the key, or add the file"
+  refute_line --partial 'reaches self'
+  # With no clone, a file#NAME can't be read.
+  printf 'E2E_REPO=o/e2e\n' >"${WS}/repos.env"
+  reaching gate '      secrets: {GH_TOKEN: {from_secret: gh}}
+      reaches: {repos.env#E2E_REPO: {access: read, token: GH_TOKEN}}
+      why: {secrets: {GH_TOKEN: a.}, reaches: {"repos.env#E2E_REPO": b.}}' noclone
+  rm "${WS}/.woodpecker/release.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "gate.yml: has no clone, but its ready step reaches repos.env#E2E_REPO, which reads repos.env from the checkout, which it doesn't have: name the repo as github.com/<owner>/<repo>, or give the workflow a clone"
+}
+
+# bats test_tags=issue:45
+@test "reaches: ready asks GitHub whether each token reaches its repo with its access, and never prints a token" {
+  export CI_REPO=o/self CI_FORGE_URL=https://github.com CI_REPO_URL=https://github.com/o/self CI_FORGE_TYPE=github
+  printf 'E2E_REPO="o/e2e"\n' >"${WS}/repos.env"
+  github o/self 200 true
+  github o/e2e 200 false
+  github o/docs 200 false
+  github o/private 404
+  plugin '{"secrets": {"GH_TOKEN": "gh-secret-value", "E2E_TOKEN": "e2e-secret-value"},
+    "reaches": {"self": {"access": "write", "token": "GH_TOKEN"}, "github.com/o/docs": {"access": "read", "token": "E2E_TOKEN"},
+      "repos.env#E2E_REPO": {"access": "write", "token": "E2E_TOKEN"}, "github.com/o/private": {"access": "read", "token": "E2E_TOKEN"}}}'
+  assert_failure 1
+  assert_line 'ready: reaches self: GH_TOKEN can write github.com/o/self'
+  assert_line 'ready: reaches github.com/o/docs: E2E_TOKEN can read github.com/o/docs'
+  assert_line "ready: MISSING reaches repos.env#E2E_REPO: E2E_TOKEN can only read github.com/o/e2e, and the steps write to it. To fix it: Give E2E_TOKEN's account write access to github.com/o/e2e, or set a E2E_TOKEN that has it."
+  assert_line "ready: MISSING reaches github.com/o/private: E2E_TOKEN can't reach github.com/o/private (HTTP 404). To fix it: Give E2E_TOKEN's account access to github.com/o/private, or set a E2E_TOKEN that has it."
+  assert_line "ready: test doesn't run: 2 of its needs missing: reaches repos.env#E2E_REPO; reaches github.com/o/private"
+  refute_output --partial secret-value
+  run grep -c 'GET https://api.github.com/repos/o/self auth=Bearer gh-secret-value' "${FAKE_CURL_LOG}"
+  assert_output 1
+}
+
+# bats test_tags=issue:45
+@test "reaches: a token whose secret is missing fails once, under secrets; GitHub down, or no line in the file, fails" {
+  export CI_REPO=o/self CI_FORGE_URL=https://github.com CI_REPO_URL=https://github.com/o/self CI_FORGE_TYPE=github
+  printf 'OTHER=o/x\n' >"${WS}/repos.env"
+  github o/self 503
+  plugin '{"placeholder": "not-set", "secrets": {"GH_TOKEN": "not-set", "E2E_TOKEN": "e2e"},
+    "reaches": {"github.com/o/a": {"access": "write", "token": "GH_TOKEN"}, "self": {"access": "read", "token": "E2E_TOKEN"},
+      "repos.env#E2E_REPO": {"access": "read", "token": "E2E_TOKEN"}, "github.com/o/b": {"access": "read", "token": "NONE"}}}'
+  assert_failure 1
+  assert_line 'ready: note: reaches github.com/o/a: not checked, as its token, GH_TOKEN, is missing (above)'
+  assert_line "ready: MISSING reaches self: GitHub doesn't answer (HTTP 503). To fix it: Check this machine's network and GitHub's status, then run the pipeline again."
+  assert_line "ready: MISSING reaches repos.env#E2E_REPO: repos.env has no E2E_REPO= line that names a repo as <owner>/<repo>. To fix it: Write E2E_REPO=<owner>/<repo> in repos.env."
+  assert_line "ready: MISSING reaches github.com/o/b: its token, NONE, isn't under the ready step's secrets. To fix it: Add NONE under the ready step's secrets, with its from_secret."
+  assert_line "ready: test doesn't run: 4 of its needs missing: secret GH_TOKEN; reaches self; reaches repos.env#E2E_REPO; reaches github.com/o/b"
+  run grep -c 'repos/o/a' "${FAKE_CURL_LOG}"
+  assert_output 0
+}
+
+# bats test_tags=issue:45
+@test "reaches: a place not on GitHub goes to the extension, with self on another forge; with none, it is noted" {
+  export CI_REPO=o/self CI_FORGE_URL=https://codeberg.org CI_REPO_URL=https://codeberg.org/o/self CI_FORGE_TYPE=forgejo
+  github o/docs 200 false
+  cat >"${WS}/ext-reach" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {}}' ;;
+  check) jq -r '.needs.reaches | to_entries[] | "ext: reaches \(.key): \(.value.access) with \(.value.token), which is \(env[.value.token])"' ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${WS}/ext-reach"
+  local reaches='"reaches": {"self": {"access": "write", "token": "GH_TOKEN"}, "docker.io/o/app": {"access": "write", "token": "DOCKER_PASSWORD"},
+    "github.com/o/docs": {"access": "read", "token": "GH_TOKEN"}}'
+  plugin '{"extension": "./ext-reach", "secrets": {"GH_TOKEN": "gh", "DOCKER_PASSWORD": "dk"}, '"${reaches}"'}'
+  assert_success
+  assert_line 'ext: reaches self: write with GH_TOKEN, which is gh'
+  assert_line 'ext: reaches docker.io/o/app: write with DOCKER_PASSWORD, which is dk'
+  refute_line --partial 'ext: reaches github.com/o/docs'
+  assert_line 'ready: reaches github.com/o/docs: GH_TOKEN can read github.com/o/docs'
+  unset PLUGIN_EXTENSION
+  plugin '{"secrets": {"GH_TOKEN": "gh", "DOCKER_PASSWORD": "dk"}, '"${reaches}"'}'
+  assert_success
+  assert_line "ready: note: reaches self: not checked: this repo isn't on GitHub, or Woodpecker didn't say which it is (CI_REPO), and no extension is set to check it"
+  assert_line 'ready: note: reaches docker.io/o/app: not checked: Naqsha checks only repos on GitHub, and no extension is set to check it'
+  assert_line 'ready: test has all it needs'
+  # On GitHub, self is Naqsha's to check, and isn't handed over.
+  export CI_FORGE_URL=https://github.com CI_REPO_URL=https://github.com/o/self CI_FORGE_TYPE=github
+  github o/self 200 true
+  plugin '{"extension": "./ext-reach", "secrets": {"GH_TOKEN": "gh", "DOCKER_PASSWORD": "dk"}, '"${reaches}"'}'
+  assert_success
+  assert_line 'ready: reaches self: GH_TOKEN can write github.com/o/self'
+  refute_line --partial 'ext: reaches self'
+}
+
+# bats test_tags=issue:45
+@test "reaches: explain lists each place with its access and token, --json carries them, paths counts a file#NAME's file" {
+  printf 'E2E_REPO=o/e2e\n' >"${WS}/repos.env"
+  reaching release '      secrets: {GH_TOKEN: {from_secret: gh}, DOCKER_PASSWORD: {from_secret: docker}}
+      reaches:
+        self: {access: write, token: GH_TOKEN}
+        repos.env#E2E_REPO: {access: read, token: GH_TOKEN}
+        docker.io/o/app: {access: write, token: DOCKER_PASSWORD}
+      why:
+        secrets: {GH_TOKEN: it pushes., DOCKER_PASSWORD: it pushes images.}
+        reaches: {self: it pushes the tag., "repos.env#E2E_REPO": it reads the test repo., docker.io/o/app: it pushes the image.}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    reaches self (this repo): write, with the token GH_TOKEN — it pushes the tag.'
+  assert_line "    reaches repos.env#E2E_REPO (the repo repos.env's E2E_REPO line names): read, with the token GH_TOKEN — it reads the test repo."
+  assert_line '    reaches docker.io/o/app: write, with the token DOCKER_PASSWORD — it pushes the image.'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[0].ready | (.settings.reaches.\"docker.io/o/app\", [.needs[] | select(.path[0] == \"reaches\") | .need])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '{"access":"write","token":"DOCKER_PASSWORD"}'
+  assert_line '["reaches[\"docker.io/o/app\"]","reaches[\"repos.env#E2E_REPO\"]","reaches.self"]'
+  run "${NQ}" paths "${WS}/.woodpecker" release
+  assert_line 'repos.env'
+}

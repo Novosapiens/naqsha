@@ -172,6 +172,21 @@
         ]
       }
     },
+    "reaches": {
+      "description": "Every place a token lets the steps read or write, by where it is: self (this repo); a git repo (github.com/<owner>/<repo>, or another forge's host and path); an image repository (docker.io/<namespace>/<name>, ghcr.io/..., quay.io/...); a package (crates.io/<name>, npmjs.com/<name>); or <file>#<NAME>, the repo the NAME=<owner>/<repo> line of a file in the checkout names. Each has its access, read or write, and token, the variable of the secret that holds it, one of the ready step's secrets. Each reason is at why.reaches.<place>. The plugin asks GitHub's API whether the token reaches a repo on GitHub with that access; any other place is the extension's to check, else it is noted. naqsha lint fails on a token the secrets don't list, and on a <file>#<NAME> whose file isn't in the checkout or has no NAME= line.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^(self|[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+(:[0-9]+)?/[^#\\s]+|[^#\\s]+#[A-Z_][A-Z0-9_]*)$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["access", "token"],
+        "properties": {
+          "access": { "description": "read: the steps only read it; write: they write to it (push, publish).", "enum": ["read", "write"] },
+          "token": { "description": "The variable of the secret that reaches it, one of the ready step's secrets.", "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" }
+        }
+      }
+    },
     "settings": {
       "description": "Settings the steps after ready read from the project's config file, handed to them as one file. The ready step checks each key has a value, the file's or its schema's default, and writes them to `to` in the workspace, which the workflow's steps share, as one JSON object by key. Naqsha keeps nothing: the config file stays the one source of the values.",
       "type": "object",
