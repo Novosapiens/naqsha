@@ -146,7 +146,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
-| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat and on a program whose source the map doesn't say (see below) |
+| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below) |
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing: the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
@@ -331,6 +331,7 @@ checks:
 - `options`: the project's own choices for the check, such as a mode, said on the map as they are.
 - `otherwise`: what runs when the check can't.
 - `again`: why it runs although the tool gets those files elsewhere too.
+- `when`: when it runs, beyond its workflow's own `when` (see [below](#when-a-check-runs)).
 - `fix`: when the step can also fix what the check finds, the `command` it runs in place of the check alone, which writes the fix; with `push: true` (default `false`), the step pushes what it changed to the branch as one commit. A check that fixes doesn't need a second workflow to run the tool again, and the map shows the one run.
 
 All but the first four are optional, and so are `checks` and `stage`.
@@ -345,7 +346,63 @@ With `--json`, it prints them as data, for a project to add to: each check's `pr
 It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose stages include `pull-request` or `merge-queue`. A check with a `fix` counts like any other.
 A check in a workflow whose stages are both `pull-request` and `merge-queue` runs twice before a merge too, and is warned of unless it says `again`.
 `every` overlaps any other files, and `changed` overlaps `reached`.
+Two checks whose `when` says other values of one `label`, `title` or `cron` can't both run on one change, so they aren't a repeat; any other `when` still counts.
 It is a warning as a merge queue runs some checks again on purpose: `naqsha lint --strict` fails on it, and on every other warning.
+
+### When a check runs
+
+A check may run only sometimes: on a pull request with a label, or when some files change.
+`when` says so, so the map doesn't show it as running on every change.
+Woodpecker's own `check-feature-docs` runs only on a pull request labelled `feature`:
+
+```yaml
+checks:
+  feature-docs:
+    does: Finds a feature with no docs.
+    step: check-feature-docs
+    tool: check-feature-docs.sh
+    files: changed
+    when: {label: feature}
+```
+
+Its step's own `when` says the same:
+
+```yaml
+  - name: check-feature-docs
+    when:
+      - event: pull_request
+        evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains "feature"'
+```
+
+Neev's `lint` checks the changed files, but every file when lint's own files change:
+
+```yaml
+checks:
+  shellcheck:
+    does: Finds mistakes in shell scripts.
+    step: lint
+    tool: shellcheck
+    files: changed
+    when: {every-files-when: [tests/lint/**, tests/run]}
+```
+
+`when` says one or more of these, and each must hold:
+
+- `paths`: the globs one of which a change must touch.
+- `label`: the label the pull request must have.
+- `title`: text the pull request's title must hold.
+- `cron`: the name of the cron that runs it.
+- `every-files-when`: the globs that make it get every file in place of its `files`, when a change touches one.
+
+`naqsha explain` says each check's condition on its line, `explain --checks` in its cell, beside its files and workflow, and `--json` carries it.
+
+`naqsha lint` warns when a check's `paths` or `label` isn't in its step's own `when`, or in the workflow's:
+
+- `paths`: a `path.include` each of whose globs is one of the check's `paths`;
+- `label`: an `evaluate` that is `CI_COMMIT_PULL_REQUEST_LABELS contains "<label>"`, alone.
+
+Where it can't read the `when` clearly, it doesn't warn: an item that isn't a map, an `evaluate` of `CI_PIPELINE_FILES` for `paths`, or an `evaluate` of the labels in any other form for a `label`.
+`title`, `cron` and `every-files-when` are said on the map, and not checked.
 
 ### Stages and events
 
@@ -600,7 +657,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, and a program from an image whose `holds` doesn't list it; warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest, on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |

@@ -1885,6 +1885,140 @@ naqsha lint: 1 ready steps, all as the schema says"
   done
 }
 
+# whenned <checks, YAML flow> <the lint step's when, or ""> [<the workflow's when>]: a workflow, w,
+# at pull-request, whose step lint runs those checks with the programs from an image.
+whenned() {
+  mkdir -p "${WS}/.woodpecker"
+  printf '%ssteps:\n  - name: ready\n    image: naqsha\n    settings:\n      does: Lints the change.\n      leaves: []\n      stage: pull-request\n      programs: {shellcheck: %s}\n      why: {programs: {shellcheck: a check runs it.}}\n      checks: %s\n  - {name: lint, image: bash, commands: [make lint]%s}\n' \
+    "${3:+when: $3$'\n'}" "${TOOLS_IMAGE}" "$1" "${2:+, when: $2}" >"${WS}/.woodpecker/w.yml"
+}
+
+# bats test_tags=issue:44
+@test "check when: the schema takes paths, label, title, cron and every-files-when, and nothing else; the plugin takes it" {
+  local c='does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed'
+  whenned "{sh: {${c}, when: {paths: [src/**], label: feature, title: release, cron: nightly, every-files-when: [tests/lint/**]}}}" \
+    '{path: {include: [src/**]}, evaluate: "CI_COMMIT_PULL_REQUEST_LABELS contains \"feature\""}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  local bad
+  for bad in '{}' '{branch: main}' '{paths: src/**}' '{paths: []}' '{label: [feature]}' '{every-files-when: tests/run}' '{title: " "}'; do
+    whenned "{sh: {${c}, when: ${bad}}}" ''
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "w.yml: the ready step's settings aren't what the schema allows"
+  done
+  plugin '{"does": "Lints.", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed", "when": {"label": "feature", "every-files-when": ["tests/run"]}}}}'
+  assert_success
+  assert_output 'ready: test has all it needs'
+}
+
+# bats test_tags=issue:44
+@test "check when: explain says each check's condition, --checks puts it in its cell, --json carries it" {
+  whenned '{docs: {does: Finds a feature with no docs., step: lint, tool: shellcheck, files: changed, when: {label: feature, paths: [docs/**]}}, sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, when: {title: release, cron: nightly, every-files-when: [tests/lint/**, tests/run]}}, all: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every, again: the nightly run}}' \
+    '{path: [docs/**], evaluate: "CI_COMMIT_PULL_REQUEST_LABELS contains \"feature\""}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  check docs: shellcheck, files: changed, in step lint — Finds a feature with no docs.; only when one of these changes: docs/**; only on a pull request labelled feature'
+  assert_line '  check sh: shellcheck, files: changed, in step lint — Finds shell mistakes.; only on a pull request whose title has release; only on the cron nightly; every file when one of these changes: tests/lint/**, tests/run'
+  assert_line '  check all: shellcheck, files: every, in step lint — Finds shell mistakes.; runs again: the nightly run'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_output "| Tool | Check | pull-request | What it finds | Programs |
+| --- | --- | --- | --- | --- |
+| shellcheck | all | every (w) | Finds shell mistakes. | shellcheck: from the image alpine:3.20 |
+| shellcheck | docs | changed (w; only when one of these changes: docs/**; only on a pull request labelled feature) | Finds a feature with no docs. | shellcheck: from the image alpine:3.20 |
+| shellcheck | sh | changed (w; only on a pull request whose title has release; only on the cron nightly; every file when one of these changes: tests/lint/**, tests/run) | Finds shell mistakes. | shellcheck: from the image alpine:3.20 |"
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .when]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["all",null]'
+  assert_line '["docs",{"label":"feature","paths":["docs/**"]}]'
+  assert_line '["sh",{"title":"release","cron":"nightly","every-files-when":["tests/lint/**","tests/run"]}]'
+  # A workflow with no stage: the condition alone in the cell.
+  checked pr '' '{docs: {does: Finds a feature with no docs., step: lint, tool: shellcheck, files: changed, when: {cron: weekly}}}'
+  rm "${WS}/.woodpecker/w.yml"
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_line '| shellcheck | docs | changed (only on the cron weekly) | Finds a feature with no docs. |'
+}
+
+# bats test_tags=issue:44
+@test "check when: lint warns when a check's paths or label isn't in its step's when or the workflow's, and --strict fails on it" {
+  local c='does: Finds a feature with no docs., step: lint, tool: shellcheck, files: changed'
+  local paths="w.yml: warning: its ready step's check docs runs only when one of docs/**, api/** changes, but neither step lint's when nor the workflow's has a path.include within those paths: give step lint a when with path.include docs/**, api/**"
+  local label="w.yml: warning: its ready step's check docs runs only on a pull request labelled feature, but neither step lint's when nor the workflow's says so: give step lint a when with evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"feature\"'"
+  whenned "{docs: {${c}, when: {paths: [docs/**, api/**], label: feature}}}" ''
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "${paths}"
+  assert_line "${label}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  # Another label, or a path beyond the check's: still warned of.
+  whenned "{docs: {${c}, when: {paths: [docs/**, api/**], label: feature}}}" \
+    "{event: pull_request, path: {include: [docs/**, src/**]}, evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"breaking\"'}"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_line "${paths}"
+  assert_line "${label}"
+  # The step's own when says both.
+  whenned "{docs: {${c}, when: {paths: [docs/**, api/**], label: feature}}}" \
+    "[{event: pull_request, path: {include: [docs/**]}, evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"feature\"'}]"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # The workflow's when says both (its hand-written path.include is warned of on its own).
+  whenned "{docs: {${c}, when: {paths: [docs/**, api/**], label: feature}}}" '' \
+    "{event: pull_request, path: [api/**, docs/**], evaluate: \"CI_COMMIT_PULL_REQUEST_LABELS contains 'feature'\"}"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  refute_line --partial "check docs runs only"
+}
+
+# bats test_tags=issue:44
+@test "check when: lint doesn't warn where it can't read the when clearly, nor on title, cron or every-files-when" {
+  local c='does: Finds a feature with no docs., step: lint, tool: shellcheck, files: changed'
+  # The labels in another form, or the files in an evaluate.
+  whenned "{docs: {${c}, when: {label: feature}}}" "{evaluate: '\"feature\" in CI_COMMIT_PULL_REQUEST_LABELS'}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  whenned "{docs: {${c}, when: {label: feature}}}" "{evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"feature\" && CI_PIPELINE_EVENT == \"pull_request\"'}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  whenned "{docs: {${c}, when: {paths: [docs/**]}}}" "{evaluate: 'len(CI_PIPELINE_FILES) > 0'}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # A when that isn't a map.
+  whenned "{docs: {${c}, when: {paths: [docs/**]}}}" '[nonsense]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  refute_line --partial "runs only when one of"
+  # Said on the map only.
+  whenned "{docs: {${c}, when: {title: release, cron: nightly, every-files-when: [tests/run]}}}" ''
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# bats test_tags=issue:44
+@test "check when: two checks on other labels, titles or crons aren't a repeat; any other when still is" {
+  local c='does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed'
+  local w="[{event: pull_request, evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"a\"'}, {event: pull_request, evaluate: 'CI_COMMIT_PULL_REQUEST_LABELS contains \"b\"'}]"
+  whenned "{a: {${c}, when: {label: a}}, b: {${c}, when: {label: b}}}" "${w}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  whenned "{a: {${c}, when: {title: x}}, b: {${c}, when: {title: y}}}" ''
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # The same label, a label and none, or other paths: they may both run on one change.
+  local said='warning: shellcheck runs twice before a merge on files that overlap: check a in w, step lint (files: changed), and check b in w, step lint (files: changed): take one off, or say under again why it runs again'
+  whenned "{a: {${c}, when: {label: a}}, b: {${c}, when: {label: a}}}" "${w}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "${said}"
+  whenned "{a: {${c}, when: {label: a}}, b: {${c}}}" "${w}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "${said}"
+  whenned "{a: {${c}, when: {title: x}}, b: {${c}, when: {cron: y}}}" ''
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "${said}"
+}
+
 @test "explain --checks says so when no ready step lists checks" {
   gate '  - {name: a, image: bash, commands: [a]}'
   run "${NQ}" explain "${WS}/.woodpecker" --checks
