@@ -1,0 +1,32 @@
+load("@bazel_lib//lib:bats.bzl", "bats_test")
+load("@rules_shell//shell:sh_library.bzl", "sh_library")
+
+sh_library(
+    name = "fake-curl_bin",
+    srcs = ["fake-curl"],
+    visibility = ["//:__subpackages__"],
+)
+
+sh_library(
+    name = "helpers",
+    srcs = ["helpers.bash"],
+    visibility = ["//:__subpackages__"],
+)
+
+sh_library(
+    name = "local-ci_bin",
+    srcs = ["local-ci"],
+    visibility = ["//:__subpackages__"],
+)
+
+bats_test(
+    name = "naqsha",
+    srcs = ["naqsha.bats"],
+    data = [":helpers"],
+)
+
+bats_test(
+    name = "woodpecker",
+    srcs = ["woodpecker.bats"],
+    data = [":helpers"],
+)

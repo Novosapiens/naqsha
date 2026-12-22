@@ -1,0 +1,9 @@
+# Which files Neev's quality sweep leaves alone (Neev's settings.md, under quality.sweep).
+# neev-testdata: test data, which no signal measures.
+# neev-copy: a copy kept on purpose, which the duplicate-code signals skip.
+# linguist-generated and linguist-vendored: GitHub's own marks for generated and third-party
+# files, which no signal measures either.
+
+**/fixtures/** neev-testdata
+**/__fixtures__/** neev-testdata
+**/testdata/** neev-testdata

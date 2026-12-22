@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# tools/bazel: Bazelisk runs this file in place of Bazel on every `bazel` command in this project,
+# with the real Bazel in BAZEL_REAL (Bazelisk's wrapper feature). A project with no Bazel never
+# runs it.
+#
+# On a CI run it loads CI's test settings (#4621): .kit/config.json's ci.bazel (each test time
+# limit tier, how many times a failed test runs, how many tests run at once), their only source
+# (#5272), as bazelrc lines. A CI run is one with NEEV_BAZEL_CONFIG=ci (Neev's Dagger module sets
+# it for the project's commands) or CI=true (most CI services set it).
+# A CI run also gets Bazel's own startup flag --nohome_rc (#5272), unless the command already says
+# --home_rc or --nohome_rc: the machine's own ~/.bazelrc, whoever's account the CI runs under,
+# never changes CI's Bazel. Bazel's system rc (/etc/bazel.bazelrc) and the project's .bazelrc
+# still apply.
+# The lines come from NEEV_CI_BAZEL_RC when it is set (the Dagger module's, made by Neev's own
+# `neev-ci bazel-rc`), else from `neev-ci bazel-rc` (NEEV_CI_CMD, else neev-ci on the PATH).
+# They go in a bazelrc file in the temporary folder, loaded as a startup option: its name and a
+# startup line in it hold a checksum of the lines, so a changed setting restarts Bazel's server
+# rather than mixing old and new flags.
+#
+# With no setting, no neev-ci, or any other run, Bazel gets the command unchanged.
+# Written for macOS's bash 3.2 too: every local bazel run starts here.
+set -eu
+
+real=${BAZEL_REAL:?tools/bazel: BAZEL_REAL is not set (run bazel through Bazelisk)}
+here=$(cd "$(dirname "$0")" && pwd)
+
+if [[ ${NEEV_BAZEL_CONFIG:-} != ci && ${CI:-} != true ]]; then exec "${real}" "$@"; fi
+
+home_rc=0
+for arg in "$@"; do
+  case ${arg} in --home_rc | --nohome_rc | --home_rc=* | --nohome_rc=*) home_rc=1 ;; *) ;; esac
+done
+[[ ${home_rc} -eq 1 ]] || set -- --nohome_rc "$@"
+
+# lines: the rc lines, empty when none is set or neev-ci can't be run.
+lines=""
+if [[ -n ${NEEV_CI_BAZEL_RC+set} ]]; then
+  lines=${NEEV_CI_BAZEL_RC}
+else
+  cmd=${NEEV_CI_CMD:-neev-ci}
+  if command -v "${cmd}" >/dev/null 2>&1; then
+    lines=$(cd "${here}/.." && CLAUDE_PROJECT_DIR=$(pwd) "${cmd}" bazel-rc) || lines=""
+  fi
+fi
+[[ -n ${lines} ]] || exec "${real}" "$@"
+
+sum=$(cksum <<<"${lines}")
+sum=${sum%% *}
+file=${TMPDIR:-/tmp}
+file=${file%/}/neev-ci-bazel-${sum}.bazelrc
+if [[ ! -f ${file} ]]; then
+  tmp=$(mktemp "${file}.XXXXXX") || exec "${real}" "$@"
+  if ! printf 'startup --host_jvm_args=-Dneev.ci_bazel=%s\n%s\n' "${sum}" "${lines}" >"${tmp}" \
+    || ! mv -f "${tmp}" "${file}"; then
+    rm -f "${tmp}"
+    exec "${real}" "$@"
+  fi
+fi
+exec "${real}" "--bazelrc=${file}" "$@"

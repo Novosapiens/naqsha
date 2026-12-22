@@ -1,0 +1,10 @@
+# The BUILD files are generated (neev-bazel setup --stack bash):
+#   bazel run //:gazelle        write them (Neev's CI runs it on each pull request)
+#   bazel run //:gazelle.check  fail if one is stale
+load("@gazelle_bash//:defs.bzl", "gazelle_bash")
+
+gazelle_bash(
+    name = "gazelle",
+    languages = [],
+    with_check = True,
+)

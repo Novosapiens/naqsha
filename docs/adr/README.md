@@ -1,0 +1,8 @@
+Decisions, one file per decision. Each file is an ADR (architecture decision record): it says what was decided and why. A file is named after the issue that made the decision: `<issue>-<slug>.md` (the slug is the title in lowercase with dashes; its PR's number is used if it had no issue). Gaps in the numbers are expected: the number means "from issue N", not a count. There's no next free number to pick.
+
+- **New:** `neev-adr new <issue> "<title>"` copies `0000-template.md` and fills in the number, title, date and issue link. One file per issue; a related choice is a section in the same file.
+- **Superseding** (a new decision replaces an old one): `neev-adr supersede <new> <old>` writes `Supersedes` into the new file's Status and `Superseded by` into the old one's. An accepted ADR changes only in its Status.
+- **Other links:** `neev-adr link <a> <rel> <b> <reverse>`. `neev-adr index` prints the list of decisions and `neev-adr graph` prints the links between them as a diagram (in Mermaid, a text format GitHub draws); nothing is committed.
+- **Check:** `neev-adr check` (also run on GitHub by the `adr-check` workflow) checks the file names, that each file has a `## Status` heading, that relative links point at files that exist, and that each number has one file.
+- **Conventions:** keep the fixed headings (`## Status`, `## Context`, `## Decision`, `## Alternatives considered`, `## Consequences`); link one decision to another with a relative link (`[57. Old](57-old.md)`), never a full GitHub URL; name code by its path (`` `src/auth/session.ts::refresh` ``).
+- **Old ADRs** named `0001-…` (numbers padded with zeros, a `- **Status:**` line) stay as they are. When an old and a new file share a number, refer to them by file name; `neev-adr check` warns.
