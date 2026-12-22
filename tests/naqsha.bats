@@ -1492,6 +1492,101 @@ image() {
   assert_line "steps-image.yml: the image steps may be built by dagger, which only an extension checks, and its ready step has no extension: set one, or take dagger off its builder list"
 }
 
+@test "builder: ready picks a plugin step of the workflow with nothing to check, after native when native works" {
+  # Issue: #48
+  stand_in podman 'exit 125'
+  stand_in docker 'exit 1'
+  plugin '{"makes": {"images": {"lemmy": {"build": "docker/Dockerfile", "builder": ["native", "step:publish_release_docker_amd64"]}}}}'
+  assert_success
+  assert_line "ready: builder lemmy: step:publish_release_docker_amd64 (a plugin step, which Woodpecker runs after ready), the first of native, step:publish_release_docker_amd64 that works here (native: podman doesn't answer (podman info), docker doesn't answer (docker info)), in .naqsha/settings.json for the steps after ready"
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"builders":{"lemmy":{"builder":"step:publish_release_docker_amd64"}}}'
+  rm -r "${WS}/.naqsha"
+  stand_in docker '[[ $1 == info ]]'
+  plugin '{"makes": {"images": {"lemmy": {"build": "docker/Dockerfile", "builder": ["native", "step:publish_release_docker_amd64"]}}}}'
+  assert_success
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"builders":{"lemmy":{"builder":"native","program":"docker"}}}'
+}
+
+# plugin_builder <builder step's YAML lines>: Lemmy's release workflow, whose image lemmy is built
+# by the step publish_release_docker_amd64, given after the ready step.
+plugin_builder() {
+  mkdir -p "${WS}/docker"
+  printf 'FROM rust\n' >"${WS}/docker/Dockerfile"
+  workflow release 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Publishes the release image.
+      leaves: []
+      makes:
+        images:
+          lemmy: {build: docker/Dockerfile, builder: [step:publish_release_docker_amd64]}
+'"$1"
+}
+
+@test "builder: lint passes a plugin step of the workflow that builds the image's build file, with no extension; explain shows the plugin" {
+  # Issue: #48
+  plugin_builder '  - name: publish_release_docker_amd64
+    image: woodpeckerci/plugin-docker-buildx
+    settings: {repo: dessalines/lemmy, dockerfile: ./docker/Dockerfile, platforms: linux/amd64}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    built by the first that works here of: step:publish_release_docker_amd64 (ready picks it)'
+  assert_line '      step:publish_release_docker_amd64: built by the step publish_release_docker_amd64 (the plugin woodpeckerci/plugin-docker-buildx)'
+  # A plugin with no dockerfile setting builds its own default: nothing to hold it to.
+  plugin_builder '  - name: publish_release_docker_amd64
+    image: woodpeckerci/plugin-docker-buildx
+    settings: {repo: dessalines/lemmy}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "builder: an extension's names needn't declare a plugin step builder" {
+  # Issue: #48
+  names_ext
+  printf 'FROM x\n' >"${WS}/Dockerfile"
+  workflow tools 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the tools.
+      leaves: []
+      extension: ./ext-names
+      makes: {images: {steps: {build: Dockerfile, builder: [dagger, step:build]}}}
+  - name: build
+    image: woodpeckerci/plugin-docker-buildx
+    settings: {dockerfile: Dockerfile}'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_equal "${stderr}" ""
+}
+
+@test "builder: lint fails on a plugin step builder that isn't there, isn't a plugin step, or builds another file" {
+  # Issue: #48
+  plugin_builder '  - name: publish_release_docker_arm64
+    image: woodpeckerci/plugin-docker-buildx
+    settings: {dockerfile: docker/Dockerfile}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "release.yml: the image lemmy may be built by step:publish_release_docker_amd64, which no step after ready is: name one of publish_release_docker_arm64"
+  plugin_builder '  - name: publish_release_docker_amd64
+    image: docker
+    commands: [docker build -f docker/Dockerfile .]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "release.yml: the image lemmy may be built by step:publish_release_docker_amd64, which isn't a plugin step (a plugin step has settings and no commands): name the plugin step that builds it, or take step:publish_release_docker_amd64 off its builder list"
+  plugin_builder '  - name: publish_release_docker_amd64
+    image: woodpeckerci/plugin-docker-buildx
+    settings: {dockerfile: Dockerfile}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "release.yml: the image lemmy is built from docker/Dockerfile, but step publish_release_docker_amd64, its builder, builds Dockerfile (its dockerfile setting): make them the same file"
+}
+
 @test "rules: lint checks what keeps each rule is there, explain marks one kept by nothing, paths counts its files" {
   mkdir -p "${WS}/tests"
   printf '@test "no step pushes to main" {\n  true\n}\n' >"${WS}/tests/no-main.bats"

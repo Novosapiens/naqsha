@@ -144,7 +144,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
-| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it, what it holds and lacks, and its check | Nothing; `lint` holds each image a step starts by a bare name to the workflow that makes it (see below) |
+| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, and its check | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, and a plugin step builder to its step (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below) |
@@ -228,13 +228,14 @@ images: [steps]
 - `lacks`: what it must not hold, kept out on purpose.
 - `test`: a check of its contents that holds it to `holds` and `lacks`, such as a [container-structure-test](https://github.com/GoogleContainerTools/container-structure-test) file (`fileExistenceTests` with `shouldExist: false` for what it lacks, `commandTests` for a tool's version). Naqsha doesn't run it.
 - `note`: plain sentences, for anything else.
-- `builder`: the tools that may build it, in order, such as `[native, dagger]`. See below.
+- `builder`: the tools that may build it, in order, such as `[native, dagger]` or `[step:publish]`. See below.
 
 ### Which tool builds it
 
 `builder` is the one part of `makes` the plugin checks.
 The ready step tries each tool on the list in order and uses the first that works here:
 - `native` is podman, else docker, on the machine and answering (`podman info`, `docker info`);
+- `step:<name>` is a plugin step of the same workflow that builds it, such as `woodpeckerci/plugin-docker-buildx`: Woodpecker runs it after ready, so ready checks nothing for it;
 - any other name, such as `dagger`, is the extension's to check: `<extension> builder <name>`.
 
 Ready writes its choice to the settings file it hands to the steps after it (the settings' `to`, else `.naqsha/settings.json`), beside any `limits`, so the build step reads it and decides nothing itself:
@@ -243,8 +244,45 @@ Ready writes its choice to the settings file it hands to the steps after it (the
 {"builders": {"steps": {"builder": "native", "program": "docker"}}}
 ```
 
+A `step:<name>` it picks is written with no `program`: `{"builder": "step:publish"}`.
+Ready can't see the workflow file, so the step's image is the map's to say, not the settings file's.
 Its log says which tool it chose, and why the ones before it didn't work.
 When no tool on the list works, ready fails, naming each and why, so Woodpecker starts no step after it.
+With `[native, step:publish]`, native is picked when podman or docker answers, and the plugin step only when neither does.
+
+Most projects build their images with a plugin step.
+[Lemmy](https://github.com/LemmyNet/lemmy/blob/main/.woodpecker.yml) builds `dessalines/lemmy` with `woodpeckerci/plugin-docker-buildx`:
+
+```yaml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Publishes the release image.
+      leaves: []
+      makes:
+        images:
+          lemmy:
+            build: docker/Dockerfile
+            builder: [step:publish_release_docker_amd64]
+  - name: publish_release_docker_amd64
+    image: woodpeckerci/plugin-docker-buildx
+    settings:
+      repo: dessalines/lemmy
+      dockerfile: docker/Dockerfile
+      platforms: linux/amd64
+```
+
+`naqsha explain` shows the plugin as the builder:
+
+```
+  makes image lemmy: built from [docker/Dockerfile](docker/Dockerfile)
+    built by the first that works here of: step:publish_release_docker_amd64 (ready picks it)
+      step:publish_release_docker_amd64: built by the step publish_release_docker_amd64 (the plugin woodpeckerci/plugin-docker-buildx)
+```
+
+`naqsha lint` fails on a `step:<name>` that is no step after ready, on one that isn't a plugin step (a plugin step has `settings` and no `commands`), and on one whose `dockerfile` setting, when it has one, isn't the image's `build` file.
+It needs no extension, and an extension needn't declare it.
 
 `naqsha lint` fails on an image a step starts by a bare name that no workflow makes (in a workflow with no extension, which would know it), on an image made by more than one workflow, on a builder other than `native` in a workflow with no extension, and on a file `makes` names that isn't in the checkout.
 With an extension that says its [names](#the-names-it-knows), it fails on an image or builder the extension doesn't declare.
@@ -780,7 +818,7 @@ Neev's would be:
 
 - `services`: a service given by a bare name.
 - `images`: an image given by a bare name, or a program's `from: image:<name>`, that no workflow makes.
-- `builders`: a tool on an image's `builder` list, but `native`.
+- `builders`: a tool on an image's `builder` list, but `native` and a `step:<name>`.
 - `sources` and `only`: read, and kept for later; nothing uses them yet.
 
 Any other place is left out.
@@ -798,7 +836,7 @@ The ready step still hands each short name to the extension to check (`check`, `
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image whose `holds` doesn't list it, a [service container](#service-containers) that `services` doesn't list, a bare service name that is no container where there's no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image whose `holds` doesn't list it, a [service container](#service-containers) that `services` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
