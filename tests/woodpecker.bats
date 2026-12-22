@@ -285,3 +285,22 @@ steps:
   refute_output --partial 'gated ran'
   refute_output --partial 'chained ran'
 }
+
+# bats test_tags=issue:49
+@test "Woodpecker hands the plugin a service named by its secret whole, and ready asks its address without printing it" {
+  # A list with a map in it reaches the plugin as JSON. Nothing listens on port 9, so the address
+  # doesn't answer.
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      services: [{secret: HOOK}]
+      secrets: {HOOK: {from_secret: hook}}
+  - name: after
+    image: bash
+    commands: [echo "after ran"]' 'hook: http://127.0.0.1:9/s3cr3t-path'
+  assert_failure
+  assert_output --partial "ready: MISSING service secret:HOOK: the address in HOOK doesn't answer (HTTP 000)"
+  refute_output --partial s3cr3t
+  refute_output --partial 'after ran'
+}
