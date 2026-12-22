@@ -9,6 +9,7 @@
 # Stand-ins: curl (fake-curl) for the services; an extension script that knows one kind, widgets,
 # and one builder, dagger (down when FAKE_DAGGER=down); podman and docker where a test needs them.
 load helpers
+bats_require_minimum_version 1.5.0
 
 setup() {
   naqsha_setup
@@ -301,9 +302,15 @@ steps:
     image: bash
     commands: [echo ok]'
   stand_in ci-needs 'case $1 in schema) echo "{\"properties\": {}}" ;; *) exit 0 ;; esac'
-  run "${NQ}" lint "${WS}/.woodpecker"
+  run --separate-stderr "${NQ}" lint "${WS}/.woodpecker"
   assert_success
   assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  # Neither extension says its names (./ext exits 2, ci-needs prints nothing): a note for each, on
+  # stderr, once, and no warning.
+  assert_equal "${stderr}" "naqsha lint: note: the extension ./ext doesn't say its short names (./ext names), so lint takes any short name its workflows give
+naqsha lint: note: the extension ci-needs doesn't say its short names (ci-needs names), so lint takes any short name its workflows give"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
 }
 
 @test "lint fails on a workflow with no clone and no ready step, and on a need there that reads the checkout" {
@@ -514,7 +521,7 @@ steps:
   assert_line 'ready: config bazel: .bazelrc is in the checkout'
   run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha" lint "${WS}/.woodpecker"
   assert_success
-  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  assert_line 'naqsha lint: 1 ready steps, all as the schema says'
   run env -i PATH="${tools}" HOME="${HOME}" "${tools}/bash" "${alone}/naqsha" version
   assert_output 1.2.3
 }
@@ -2412,4 +2419,177 @@ EOF
   assert_line '["reaches[\"docker.io/o/app\"]","reaches[\"repos.env#E2E_REPO\"]","reaches.self"]'
   run "${NQ}" paths "${WS}/.woodpecker" release
   assert_line 'repos.env'
+}
+
+# names_ext: an extension, ./ext-names, that says its short names, as Neev's would, and checks a
+# source: the image tools is there, gone isn't, and odd it can't say. Each names it is asked is
+# logged, so a test counts them. Its other words are ./ext's.
+names_ext() {
+  cat >"${WS}/ext-names" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  names)
+    echo names >>"${NAMES_LOG}"
+    echo '{"services": {"engine": "CI'"'"'s Dagger engine, at ci.engine", "github": "GitHub'"'"'s API, with gh signed in"},
+      "images": {"tools": "the tools image, on the registry", "gone": "an image the registry dropped", "odd": "an image nobody can see"},
+      "builders": {"dagger": "Dagger'"'"'s own build, on CI'"'"'s engine"},
+      "sources": {"cache": "a volume on CI'"'"'s engine"}, "only": {"main-changed": "a nightly runs only when main changed"},
+      "weather": {"sunny": "a place nobody reads"}}' ;;
+  source)
+    [[ -z ${GH_TOKEN:-} ]] || echo "handed GH_TOKEN" >>"${NAMES_LOG}"
+    case $3 in
+      tools) echo "the registry has tools"; exit 0 ;;
+      gone) echo "the registry has no gone"; exit 1 ;;
+      *) exit 3 ;;
+    esac ;;
+  *) exec ./ext "$@" ;;
+esac
+EOF
+  chmod +x "${WS}/ext-names"
+  export NAMES_LOG="${BATS_TEST_TMPDIR}/names-log"
+}
+
+# names_flow <name> <settings YAML lines>: a workflow with the ready step's settings given (its
+# needs' reasons too), its extension ./ext-names.
+names_flow() {
+  workflow "$1" 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the tools.
+      leaves: []
+      extension: ./ext-names
+'"$2"'
+  - name: build
+    image: bash
+    commands: [make]'
+}
+
+@test "names: lint fails on a short name the extension doesn't declare in its place, and passes one it does" {
+  # Issue: #46
+  names_ext
+  printf 'FROM x\n' >"${WS}/Dockerfile"
+  names_flow tools '      services: [engine, "https://ci.example.test/api"]
+      images: [tools, steps]
+      programs: {jq: {from: "image:tools"}}
+      hints: {services: [github]}
+      makes: {images: {steps: {build: Dockerfile, builder: [native, dagger]}}}
+      why: {services: {engine: the steps use it, "https://ci.example.test/api": the steps use it}, images: {tools: the steps use it, steps: the steps use it},
+        programs: {jq: the steps run it}, hints: {services: {github: the steps use it}}}'
+  names_flow other '      services: [github]
+      why: {services: {github: the steps use it}}'
+  run --separate-stderr "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  assert_equal "${stderr}" ""
+  # Asked once for the two workflows that name it.
+  run cat "${NAMES_LOG}"
+  assert_output names
+  names_flow tools '      services: [enginee, "https://ci.example.test/api"]
+      images: [toolz, steps]
+      programs: {jq: {from: "image:toolx"}}
+      hints: {services: [signoz]}
+      makes: {images: {steps: {build: Dockerfile, builder: [native, podman]}}}
+      why: {services: {enginee: the steps use it, "https://ci.example.test/api": the steps use it}, images: {toolz: the steps use it, steps: the steps use it},
+        programs: {jq: the steps run it}, hints: {services: {signoz: the steps use it}}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "tools.yml: its ready step's services names enginee, which its extension (./ext-names) doesn't declare as a service (it declares engine, github): fix the name, or give the service as a URL"
+  assert_line "tools.yml: its ready step's hints.services names signoz, which its extension (./ext-names) doesn't declare as a service (it declares engine, github): fix the name, or give the service as a URL"
+  assert_line "tools.yml: its ready step's images names toolz, which no workflow makes and its extension (./ext-names) doesn't declare as an image (it declares gone, odd, tools): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry"
+  assert_line "tools.yml: its ready step's programs.jq comes from the image toolx, which no workflow makes and its extension (./ext-names) doesn't declare as an image (it declares gone, odd, tools): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry"
+  assert_line "tools.yml: the image steps may be built by podman, which its extension (./ext-names) doesn't declare as a builder (it declares dagger): fix the name, or take podman off its builder list"
+  # The URL, the image the workflow makes, and native are no short names of the extension's.
+  refute_output --partial 'https://ci.example.test/api, which'
+  refute_output --partial 'images names steps'
+  refute_output --partial 'built by native'
+}
+
+@test "names: an extension with no names keeps any short name, as before, with one note for it, and no warning" {
+  # Issue: #46
+  printf 'FROM x\n' >"${WS}/Dockerfile"
+  workflow one 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds.
+      leaves: []
+      extension: ./ext
+      services: [enginee]
+      makes: {images: {steps: {build: Dockerfile, builder: [native, anything]}}}
+      why: {services: {enginee: the steps call it}}
+  - name: build
+    image: bash
+    commands: [make]'
+  workflow two 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Tests., leaves: [], extension: ./ext, images: [whatever], why: {images: {whatever: the steps start it}}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  assert_equal "${stderr}" "naqsha lint: note: the extension ./ext doesn't say its short names (./ext names), so lint takes any short name its workflows give"
+  run --separate-stderr "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '[.workflows[].ready | has("names")]' <<<"${output}"
+  assert_output '[false,false]'
+}
+
+@test "names: explain says each short name's sentence where it is on the map, and --json carries them" {
+  # Issue: #46
+  names_ext
+  printf 'FROM x\n' >"${WS}/Dockerfile"
+  names_flow tools '      services: [engine, "https://ci.example.test/api"]
+      images: [tools]
+      programs: {jq: {from: "image:tools"}}
+      hints: {services: [github]}
+      makes: {images: {steps: {build: Dockerfile, builder: [native, dagger]}}}
+      why: {services: {engine: the steps use it, "https://ci.example.test/api": the steps use it}, images: {tools: the steps use it},
+        programs: {jq: the steps run it}, hints: {services: {github: the steps use it}}}'
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  assert_line "    services engine: CI's Dagger engine, at ci.engine — the steps use it"
+  assert_line "    images tools: the tools image, on the registry — the steps use it"
+  assert_line "    services github: GitHub's API, with gh signed in (the steps run without it) — the steps use it"
+  assert_line '    built by the first that works here of: native, dagger (ready picks it)'
+  assert_line "      dagger: Dagger's own build, on CI's engine"
+  assert_line '    service https://ci.example.test/api — the steps use it'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '.workflows[0].ready.names' <<<"${output}"
+  assert_output "{\"services\":{\"engine\":\"CI's Dagger engine, at ci.engine\",\"github\":\"GitHub's API, with gh signed in\"},\"images\":{\"tools\":\"the tools image, on the registry\"},\"builders\":{\"dagger\":\"Dagger's own build, on CI's engine\"}}"
+}
+
+@test "names: ready asks the extension source image <name> for a program from an image it declares, and nothing else" {
+  # Issue: #46
+  names_ext
+  plugin '{"extension": "./ext-names", "secrets": {"GH_TOKEN": "gh"},
+    "programs": {"jq": {"from": "image:tools"}, "yq": {"from": "image:toolx"}, "bazel": {"from": "image:steps"}},
+    "makes": {"images": {"steps": {"build": "Dockerfile"}}},
+    "hints": {"programs": {"odd": {"from": "image:odd"}}}}'
+  assert_success
+  assert_line 'ready: program jq: the registry has tools'
+  assert_line 'ready: note: program odd: not checked: the extension (./ext-names) couldn'"'"'t say whether the image odd is there (exit status 3)'
+  refute_output --partial 'program yq'
+  refute_output --partial 'program bazel'
+  run grep -c 'handed GH_TOKEN' "${NAMES_LOG}"
+  assert_output 2
+  run grep -c '^names$' "${NAMES_LOG}"
+  assert_output 1
+  plugin '{"extension": "./ext-names", "programs": {"gone": {"from": "image:gone"}}}'
+  assert_failure 1
+  assert_line 'ready: MISSING program gone: the registry has no gone. To fix it: Make the image gone there (./ext-names source image gone), or fix where the map says it comes from.'
+  # With no names, it isn't asked.
+  plugin '{"extension": "./ext", "programs": {"gone": {"from": "image:gone"}}}'
+  assert_success
+  refute_output --partial 'program gone'
+}
+
+@test "names: the README's extension table has names and source" {
+  # Issue: #46
+  run grep -c '^| `names` | \|^| `source <kind> <name>` | ' "${NAQSHA_ROOT}/README.md"
+  assert_output 2
 }
