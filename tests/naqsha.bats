@@ -2517,8 +2517,9 @@ EOF
 }
 
 # names_ext: an extension, ./ext-names, that says its short names, as Neev's would, and checks a
-# source: the image tools is there, gone isn't, and odd it can't say. Each names it is asked is
-# logged, so a test counts them. Its other words are ./ext's.
+# source: the image tools is there, gone isn't, and odd it can't say; and only: the condition holds,
+# or doesn't (FAKE_ONLY=not), or it can't say (any other FAKE_ONLY). Each names and only it is
+# asked is logged, so a test counts them. Its other words are ./ext's.
 names_ext() {
   cat >"${WS}/ext-names" <<'EOF'
 #!/usr/bin/env bash
@@ -2537,6 +2538,13 @@ case $1 in
       gone) echo "the registry has no gone"; exit 1 ;;
       browsers) echo "the bucket has browsers"; exit 0 ;;
       browsers-gone) echo "the bucket has no browsers-gone"; exit 1 ;;
+      *) exit 3 ;;
+    esac ;;
+  only)
+    echo "only $2${GH_TOKEN:+ handed GH_TOKEN}" >>"${NAMES_LOG}"
+    case ${FAKE_ONLY:-holds} in
+      holds) echo "main has a commit its last passed run didn't check"; exit 0 ;;
+      not) echo "main has no commit since its last passed run checked it"; exit 1 ;;
       *) exit 3 ;;
     esac ;;
   *) exec ./ext "$@" ;;
@@ -2683,6 +2691,170 @@ names_flow() {
   plugin '{"extension": "./ext", "programs": {"gone": {"from": "image:gone"}}}'
   assert_success
   refute_output --partial 'program gone'
+}
+
+# only_ext_old: ./ext-old, an extension as Neev's is today: it doesn't say its names, its schema has
+# only as a kind of its own, and its check prints what it is handed.
+only_ext_old() {
+  cat >"${WS}/ext-old" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {"only": {"description": "its own", "enum": ["main-changed"]}}}' ;;
+  check) echo "check: $(jq -c .)" ;;
+  explain) jq -r '.needs.only // empty | "only \(.)"' ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${WS}/ext-old"
+}
+
+@test "only: the schema takes only, a name, and keeps its own definition over an extension's" {
+  # Issue: #53
+  run "${NQ}" schema
+  assert_success
+  run jq -c '.properties.only | {type, pattern}' <<<"${output}"
+  assert_output '{"type":"string","pattern":"^[a-z][a-z0-9-]*$"}'
+  only_ext_old
+  cd "${WS}"
+  run "${NQ}" schema ./ext-old
+  assert_success
+  run jq -c '[.properties.only.type, (."$defs".needs.properties | has("only"))]' <<<"${output}"
+  assert_output '["string",false]'
+}
+
+@test "only: ready asks the extension, and when the condition doesn't hold writes skip, checks nothing more and passes" {
+  # Issue: #53
+  names_ext
+  plugin '{"extension": "./ext-names", "only": "main-changed", "secrets": {"GH_TOKEN": "gh"}, "files": ["gone.txt"],
+    "limits": {"time": "1m"}}'
+  # It holds: the steps do their work, and skip is false.
+  assert_failure 1
+  assert_line "ready: only main-changed: main has a commit its last passed run didn't check"
+  assert_line --partial 'ready: MISSING file gone.txt'
+  run jq -c '{skip, limits}' "${WS}/.naqsha/settings.json"
+  assert_output '{"skip":false,"limits":{"time":60}}'
+  run grep -c '^only main-changed handed GH_TOKEN$' "${NAMES_LOG}"
+  assert_output 1
+  # It doesn't: skip is true, nothing else is checked, and ready passes.
+  rm -rf "${WS}/.naqsha"
+  unset PLUGIN_SECRETS PLUGIN_LIMITS
+  export FAKE_ONLY=not
+  plugin '{"extension": "./ext-names", "only": "main-changed", "files": ["gone.txt"], "settings": {"file": "c.json", "keys": ["a"], "to": "out/s.json"}}'
+  assert_success
+  assert_line "ready: only main-changed: it doesn't hold: main has no commit since its last passed run checked it"
+  assert_line 'ready: test skips its work: skip is true in out/s.json, so the steps after ready pass without it'
+  refute_output --partial 'gone.txt'
+  refute_output --partial 'c.json'
+  run jq -c . "${WS}/out/s.json"
+  assert_output '{"skip":true}'
+}
+
+@test "only: when the extension can't say, or doesn't declare the name, or there is none, the steps do their work, with a note" {
+  # Issue: #53
+  names_ext
+  export FAKE_ONLY=odd
+  plugin '{"extension": "./ext-names", "only": "main-changed"}'
+  assert_success
+  assert_line "ready: note: only main-changed: not checked: the extension (./ext-names) couldn't say whether it holds (exit status 3); the steps do their work"
+  assert_line 'ready: test has all it needs'
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"skip":false}'
+  plugin '{"extension": "./ext-names", "only": "weekly"}'
+  assert_success
+  assert_line "ready: note: only weekly: not checked: the extension (./ext-names) doesn't declare it under only (./ext-names names); the steps do their work"
+  run grep -c '^only weekly' "${NAMES_LOG}"
+  assert_output 0
+  unset PLUGIN_EXTENSION
+  plugin '{"only": "main-changed"}'
+  assert_success
+  assert_line 'ready: note: only main-changed: not checked: no extension is set to check it; the steps do their work'
+  assert_line 'ready: test has all it needs'
+}
+
+@test "only: with an extension that doesn't say its names, only is handed to its check, as before" {
+  # Issue: #53
+  only_ext_old
+  plugin '{"extension": "./ext-old", "only": "main-changed"}'
+  assert_success
+  assert_line 'check: {"needs":{"only":"main-changed"},"hints":{}}'
+  refute_output --partial 'ready: only'
+  refute_output --partial 'ready: note: only'
+  assert [ ! -e "${WS}/.naqsha/settings.json" ]
+  # lint takes it, and explain says it, its extension's explain too.
+  workflow nightly 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs at night.
+      leaves: []
+      extension: ./ext-old
+      only: main-changed
+      why: {only: It runs only when main changed.}
+  - name: night
+    image: bash
+    commands: [make]'
+  run --separate-stderr "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '    only: main-changed — It runs only when main changed.'
+  assert_line '    only main-changed'
+}
+
+@test "only: lint fails on a name the extension doesn't declare, and on only with no extension" {
+  # Issue: #53
+  names_ext
+  names_flow nightly '      only: main-changed
+      why: {only: It runs only when main changed.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  names_flow nightly '      only: main-changd
+      why: {only: It runs only when main changed.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "nightly.yml: its ready step's only names main-changd, which its extension (./ext-names) doesn't declare as a condition (it declares main-changed): fix the name, or take only off"
+  workflow nightly 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs at night.
+      leaves: []
+      only: main-changed
+      why: {only: It runs only when main changed.}
+  - name: night
+    image: bash
+    commands: [make]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "nightly.yml: its ready step's only names main-changed, a condition only an extension checks, and its ready step has no extension: set one that declares main-changed under only, or take only off"
+  # Its reason is at why.only.
+  names_flow nightly '      only: main-changed'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "nightly.yml: the ready step's need only has no reason: add why.only, a plain sentence on why the steps need it"
+}
+
+@test "only: explain shows the condition with the extension's sentence, and --json carries it" {
+  # Issue: #53
+  names_ext
+  names_flow nightly '      only: main-changed
+      why: {only: It runs only when main changed.}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    only: main-changed: a nightly runs only when main changed — It runs only when main changed.'
+  # The extension's explain isn't handed it: it is Naqsha's.
+  refute_line '    only main-changed'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '.workflows[0].ready | [.names.only, (.needs[] | select(.need == "only")), .settings.only]' <<<"${output}"
+  assert_output '[{"main-changed":"a nightly runs only when main changed"},{"need":"only","path":["only"],"why":"It runs only when main changed."},"main-changed"]'
+}
+
+@test "only: the README says it, with the step's side, and the extension table has only" {
+  # Issue: #53
+  run grep -c '^| `only <name>` | ' "${NAQSHA_ROOT}/README.md"
+  assert_output 1
+  run grep -c "jq -r '.skip // false' .naqsha/settings.json" "${NAQSHA_ROOT}/README.md"
+  assert_output 1
 }
 
 @test "names: the README's extension table has names and source" {
