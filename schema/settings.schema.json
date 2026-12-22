@@ -221,17 +221,20 @@
       }
     },
     "reaches": {
-      "description": "Every place a token lets the steps read or write, by where it is: self (this repo); a git repo (github.com/<owner>/<repo>, or another forge's host and path); an image repository (docker.io/<namespace>/<name>, ghcr.io/..., quay.io/...); a package (crates.io/<name>, npmjs.com/<name>); or <file>#<NAME>, the repo the NAME=<owner>/<repo> line of a file in the checkout names. Each has its access, read or write, and token, the variable of the secret that holds it, one of the ready step's secrets. Each reason is at why.reaches.<place>. The plugin asks GitHub's API whether the token reaches a repo on GitHub with that access; any other place is the extension's to check, else it is noted. naqsha lint fails on a token the secrets don't list, and on a <file>#<NAME> whose file isn't in the checkout or has no NAME= line.",
+      "description": "Every place a token lets the steps read or write, by where it is: self (this repo); a git repo (github.com/<owner>/<repo>, or another forge's host and path); an image repository (docker.io/<namespace>/<name>, ghcr.io/..., quay.io/...); a package (crates.io/<name>, npmjs.com/<name>); or <file>#<NAME>, the repo the NAME=<owner>/<repo> line of a file in the checkout names. Each has its access, read or write; its token, the variable of the secret that holds it, one of the ready step's secrets, which only a place the steps read may go without; and its pin, the file in the checkout that pins the commit the steps read it at, if they read it at one. Each reason is at why.reaches.<place>. The plugin asks GitHub's API whether the token reaches a repo on GitHub with that access, or with no token whether anyone can read it; any other place is the extension's to check, else it is noted. naqsha lint fails on a token the secrets don't list, on a <file>#<NAME> whose file isn't in the checkout or has no NAME= line, and on a pin that isn't in the checkout.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "pattern": "^(self|[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+(:[0-9]+)?/[^#\\s]+|[^#\\s]+#[A-Z_][A-Z0-9_]*)$" },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["access", "token"],
+        "required": ["access"],
+        "if": { "properties": { "access": { "const": "write" } } },
+        "then": { "required": ["token"] },
         "properties": {
           "access": { "description": "read: the steps only read it; write: they write to it (push, publish).", "enum": ["read", "write"] },
-          "token": { "description": "The variable of the secret that reaches it, one of the ready step's secrets.", "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" }
+          "token": { "description": "The variable of the secret that reaches it, one of the ready step's secrets. Writing always needs one; a public repo the steps only read needs none.", "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+          "pin": { "description": "The file in the checkout that pins the commit or version the steps read it at, as .gitmodules pins a submodule. naqsha lint fails when it isn't in the checkout, and warns when it doesn't name the repo.", "$ref": "#/$defs/path" }
         }
       }
     },

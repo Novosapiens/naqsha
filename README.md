@@ -116,7 +116,7 @@ steps:
     commands: [ci-passed lint test]
 ```
 
-Its workspace is empty, so `naqsha lint` fails on a need there that reads the checkout (`configs`, `files`, `history`, `settings`, at the top or under `hints`), and on an extension that is a file in the checkout (`tools/ci-needs`): name a program on the agent's `PATH` instead.
+Its workspace is empty, so `naqsha lint` fails on a need there that reads the checkout (`configs`, `files`, `history`, `settings`, at the top or under `hints`), on a place under `reaches` that reads a file in the checkout (`<file>#<NAME>`, or a `pin`), and on an extension that is a file in the checkout (`tools/ci-needs`): name a program on the agent's `PATH` instead.
 Every workflow with steps has a `ready` step first, with a clone or without one, so none is missing from the map.
 
 ## Settings
@@ -139,7 +139,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `cleans` | What the steps clear that workflows leave | Nothing; `lint` fails on one that no workflow leaves |
 | `alone` | What only one step may use at a time | Nothing: said on the map |
 | `secrets` | The secrets the steps get, under their variable names | Each is set, and isn't the `placeholder` |
-| `reaches` | Every place a token lets the steps read or write: `self`, a git repo, an image repository, a package, or `<file>#<NAME>`; each with its `access` (`read` or `write`) and `token` | A repo on GitHub is reached by its token with its access; any other place is the extension's, else noted; `lint` fails on a token `secrets` doesn't list (see below) |
+| `reaches` | Every place a token lets the steps read or write: `self`, a git repo, an image repository, a package, or `<file>#<NAME>`; each with its `access` (`read` or `write`), its `token` (none for a public repo the steps only read), and the `pin` that fixes the commit they read, if one does | A repo on GitHub is reached by its token with its access, or read with no token; any other place is the extension's, else noted; `lint` fails on a token `secrets` doesn't list, and a `pin` not in the checkout (see below) |
 | `placeholder` | A value a secret holds while it isn't really set | |
 | `settings` | Settings the steps read from the project's config file: `{file, schema, keys, to}` | Each key has a value, the file's or the schema's default; then they are written to `to` for the steps |
 | `hints` | Needs the steps do without, of the kinds above | A missing one is only noted |
@@ -760,6 +760,7 @@ A thing is the same thing in every workflow by its name. Each one, left, kept or
 
 A step with a token can read or write somewhere else: push to a repo, publish an image or a package.
 The ready step lists each place under `reaches`, with its `access` (`read` or `write`) and its `token`, the variable of one of its `secrets`.
+A repo the steps read at a pinned commit has its [`pin`](#a-repo-the-steps-read-at-a-pin).
 So the map shows every step that can publish, and where.
 
 ```yaml
@@ -802,6 +803,41 @@ No token is printed.
 - a `token` that the ready step's `secrets` don't list
 - a `<file>#<NAME>` place whose file isn't in the checkout, or has no `NAME=` line
 - a `<file>#<NAME>` place in a workflow with no clone: name the repo as `github.com/<owner>/<repo>` there
+- a [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, or is in a workflow with no clone
+
+### A repo the steps read at a pin
+
+Some steps read another repo at a commit a file in the checkout pins: a git submodule, or a repo fetched at a commit.
+That place has a `pin`, the file that pins it.
+A public repo the steps only read needs no `token`; writing always needs one.
+
+```yaml
+# Lemmy's translations are a git submodule, pinned in .gitmodules and the commit it records.
+reaches:
+  github.com/LemmyNet/lemmy-translations: {access: read, pin: .gitmodules}
+why:
+  reaches:
+    github.com/LemmyNet/lemmy-translations: The build reads the translations.
+```
+
+```yaml
+# OpenCloud's UI tests fetch the web repo's test runner at the commit WEB_COMMITID pins in .woodpecker.env.
+reaches:
+  github.com/opencloud-eu/web: {access: read, pin: .woodpecker.env}
+why:
+  reaches:
+    github.com/opencloud-eu/web: The UI tests run its test runner.
+```
+
+The plugin asks GitHub's API about a repo with no token without one: it must answer 200, so anyone can read it.
+A 404 is missing: the repo is private, or isn't there.
+GitHub limits how often it is asked without a token, so a 403 or 429 is missing too, with its fix.
+
+`naqsha explain` shows each place with its pin, and with no token when it has none; `--json` has `pin` under `settings.reaches`.
+`naqsha paths` counts each `pin`.
+`naqsha lint` fails on a `pin` that isn't in the checkout, and on one in a workflow with no clone.
+It warns on a `pin` that doesn't name the repo: the file has no mention of the repo's name (its path's last part), in any case.
+So `.gitmodules`' `url` line names `lemmy-translations`, and `WEB_COMMITID` names `web`.
 
 Neev's `repos` kind maps to `reaches` one to one: each key (`self`, `<file>#<NAME>`) and value (`access`, `token`) stays as it is.
 
@@ -1014,7 +1050,7 @@ The ready step still hands each short name to the extension to check (`check`, `
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |

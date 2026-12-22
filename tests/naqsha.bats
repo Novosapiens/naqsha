@@ -2377,7 +2377,7 @@ github() {
   run "${NQ}" lint --strict "${WS}/.woodpecker"
   assert_success
   local bad
-  for bad in '{self: {access: admin, token: GH_TOKEN}}' '{self: {access: read}}' '{self: {access: read, token: gh_token}}' \
+  for bad in '{self: {access: admin, token: GH_TOKEN}}' '{self: {access: write}}' '{self: {access: read, token: gh_token}}' \
     '{self: {access: read, token: GH_TOKEN, scope: repo}}' '{lemmy: {access: read, token: GH_TOKEN}}' '{"repos.env#e2e": {access: read, token: GH_TOKEN}}'; do
     reaching release "      secrets: {GH_TOKEN: {from_secret: gh}}
       reaches: ${bad}
@@ -2514,6 +2514,92 @@ EOF
   assert_line '["reaches[\"docker.io/o/app\"]","reaches[\"repos.env#E2E_REPO\"]","reaches.self"]'
   run "${NQ}" paths "${WS}/.woodpecker" release
   assert_line 'repos.env'
+}
+
+# bats test_tags=issue:54
+@test "reaches pin: a repo the steps read can have a pin, and needs no token; writing needs one" {
+  printf '[submodule "translations"]\n\turl = https://github.com/LemmyNet/lemmy-translations.git\n' >"${WS}/.gitmodules"
+  printf 'WEB_COMMITID=c2e1a30\n' >"${WS}/.woodpecker.env"
+  reaching release '      secrets: {GH_TOKEN: {from_secret: gh}}
+      reaches:
+        github.com/LemmyNet/lemmy-translations: {access: read, pin: .gitmodules}
+        github.com/opencloud-eu/web: {access: read, token: GH_TOKEN, pin: .woodpecker.env}
+        github.com/o/docs: {access: read}
+      why:
+        secrets: {GH_TOKEN: it reads the runner.}
+        reaches: {github.com/LemmyNet/lemmy-translations: it builds the translations., github.com/opencloud-eu/web: it runs the UI tests., github.com/o/docs: it reads the docs.}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  local bad
+  for bad in '{github.com/o/t: {access: write, pin: .gitmodules}}' '{github.com/o/t: {access: read, pin: /etc/x}}'; do
+    reaching release "      reaches: ${bad}
+      why: {reaches: $(yq -o=json -I=0 'map_values("a reason.")' <<<"${bad}")}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "release.yml: the ready step's settings aren't what the schema allows"
+  done
+}
+
+# bats test_tags=issue:54
+@test "reaches pin: lint fails on a pin not in the checkout, or in a workflow with no clone, and warns on one that doesn't name the repo" {
+  printf 'OTHER=1\n' >"${WS}/versions.env"
+  reaching release '      reaches:
+        github.com/o/translations: {access: read, pin: .gitmodules}
+        github.com/o/web: {access: read, pin: versions.env}
+      why:
+        reaches: {github.com/o/translations: a., github.com/o/web: b.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "release.yml: its ready step reaches github.com/o/translations pinned in .gitmodules, which isn't in the checkout: fix its pin, or add the file"
+  assert_line "release.yml: warning: its ready step reaches github.com/o/web pinned in versions.env, which doesn't name web: check the pin is the file that pins it"
+  printf 'WEB_COMMITID=abc\n' >"${WS}/versions.env"
+  printf 'url = https://github.com/o/translations\n' >"${WS}/.gitmodules"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  rm "${WS}/.woodpecker/release.yml"
+  reaching gate '      reaches: {github.com/o/web: {access: read, pin: versions.env}}
+      why: {reaches: {github.com/o/web: b.}}' noclone
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "gate.yml: has no clone, but its ready step reaches github.com/o/web pinned in versions.env, which is in the checkout, which it doesn't have: take the pin off, or give the workflow a clone"
+}
+
+# bats test_tags=issue:54
+@test "reaches pin: ready reads a repo with no token without one, and fails on one it can't read" {
+  github o/public 200
+  github o/private 404
+  printf '%s\t%s\t%s\n' "https://api.github.com/repos/o/limited" 403 "${BATS_TEST_TMPDIR}/gh-200-false.json" >>"${FAKE_CURL_RULES}"
+  plugin '{"secrets": {"GH_TOKEN": "gh-secret-value"},
+    "reaches": {"github.com/o/public": {"access": "read", "pin": ".gitmodules"}, "github.com/o/private": {"access": "read"},
+      "github.com/o/limited": {"access": "read"}, "github.com/o/docs": {"access": "read", "token": "GH_TOKEN"}}}'
+  assert_failure 1
+  assert_line 'ready: reaches github.com/o/public: github.com/o/public can be read without a token'
+  assert_line "ready: MISSING reaches github.com/o/private: github.com/o/private can't be read without a token (HTTP 404): it is private, or isn't there. To fix it: Give it a token that can read it, or fix the repo's name."
+  assert_line "ready: MISSING reaches github.com/o/limited: GitHub won't answer without a token (HTTP 403), as it limits how often it is asked. To fix it: Run the pipeline again later, or give it a token, one of the ready step's secrets."
+  run grep -c 'GET https://api.github.com/repos/o/public auth=$' "${FAKE_CURL_LOG}"
+  assert_output 1
+  run grep -c 'GET https://api.github.com/repos/o/docs auth=Bearer gh-secret-value' "${FAKE_CURL_LOG}"
+  assert_output 1
+}
+
+# bats test_tags=issue:54
+@test "reaches pin: explain shows each repo with its pin, --json carries it, paths counts the pin" {
+  printf 'url = https://github.com/o/translations\n' >"${WS}/.gitmodules"
+  reaching release '      secrets: {GH_TOKEN: {from_secret: gh}}
+      reaches:
+        github.com/o/translations: {access: read, pin: .gitmodules}
+        github.com/o/translations-private: {access: read, token: GH_TOKEN, pin: .gitmodules}
+      why:
+        secrets: {GH_TOKEN: it reads them.}
+        reaches: {github.com/o/translations: it builds them., github.com/o/translations-private: it builds them too.}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line --regexp '^    reaches github.com/o/translations: read, pinned in \[\.gitmodules\]\(.*\.gitmodules\), with no token — it builds them\.$'
+  assert_line --regexp '^    reaches github.com/o/translations-private: read, pinned in \[\.gitmodules\]\(.*\.gitmodules\), with the token GH_TOKEN — it builds them too\.$'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[0].ready.settings.reaches.\"github.com/o/translations\""' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '{"access":"read","pin":".gitmodules"}'
+  run "${NQ}" paths "${WS}/.woodpecker" release
+  assert_line '.gitmodules'
 }
 
 # names_ext: an extension, ./ext-names, that says its short names, as Neev's would, and checks a

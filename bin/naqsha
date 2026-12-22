@@ -349,7 +349,8 @@ NQ_JQ='
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
   def nq_files: (., .hints // {}) | (.configs // {} | .[] | if type == "array" then .[] else . end),
     (.files // [] | .[]), (.settings // {} | .file, .schema), (.programs // {} | objects | .[] | objects | .pin),
-    (.reaches // {} | objects | keys[] | select(nq_reach_kind == "file") | split("#")[0]) | strings;
+    (.reaches // {} | objects | keys[] | select(nq_reach_kind == "file") | split("#")[0]),
+    (.reaches // {} | objects | .[] | objects | .pin) | strings;
   def nq_made_files: .makes // {} | objects
     | (.images // {} | objects | .[] | objects | .build, .test, (.holds // {} | objects | .[])),
       (.files, .caches | objects | .[] | objects | (.holds // {} | objects | .[]), .key) | strings;
@@ -524,7 +525,8 @@ nq_self_github() {
 
 # nq_reaches <root> <settings>: each repo on GitHub a ready step's reaches names (self, a
 # github.com/<owner>/<repo>, or the repo a file's NAME= line names) is reached by its token with its
-# access, asked of GitHub's API: 200 is read, and .permissions.push write. A token whose secret is
+# access, asked of GitHub's API: 200 is read, and .permissions.push write. One with no token (the
+# steps only read it) is asked of without one: 200 is a repo anyone can read. A token whose secret is
 # missing already isn't asked with. Any other place is the extension's (nq_ext_check hands it
 # over), else it is noted as one nobody here checks. No token is printed.
 nq_reaches() {
@@ -532,6 +534,9 @@ nq_reaches() {
   ext=$(jq -r '.extension // ""' <<<"${settings}")
   while IFS=$'\t' read -r key access token kind; do
     [[ -n ${key} ]] || continue
+    # A tab is whitespace to read, so an empty field is sent as -, which no access or token is.
+    [[ ${access} != - ]] || access=""
+    [[ ${token} != - ]] || token=""
     need="reaches ${key}" repo=""
     case ${kind} in
       self) repo=$(nq_self_github) || repo="" ;;
@@ -558,6 +563,21 @@ nq_reaches() {
       else
         echo "ready: note: ${need}: not checked: Naqsha checks only repos on GitHub, and no extension is set to check it"
       fi
+      continue
+    fi
+    if [[ -z ${token} ]]; then
+      # A repo the steps only read, with no token: anyone can read it, or the steps can't.
+      code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -o /dev/null -w '%{http_code}' \
+        -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${repo}" 2>/dev/null) || code=${code:-000}
+      case ${code} in
+        200) nq_ok "${need}" "github.com/${repo} can be read without a token" ;;
+        000 | 5??)
+          nq_missing "${need}" "GitHub doesn't answer (HTTP ${code})" "Check this machine's network and GitHub's status, then run the pipeline again." ;;
+        403 | 429)
+          nq_missing "${need}" "GitHub won't answer without a token (HTTP ${code}), as it limits how often it is asked" "Run the pipeline again later, or give it a token, one of the ready step's secrets." ;;
+        *)
+          nq_missing "${need}" "github.com/${repo} can't be read without a token (HTTP ${code}): it is private, or isn't there" "Give it a token that can read it, or fix the repo's name." ;;
+      esac
       continue
     fi
     if ! jq -e --arg t "${token}" '.secrets // {} | has($t)' <<<"${settings}" >/dev/null; then
@@ -589,7 +609,7 @@ nq_reaches() {
         nq_missing "${need}" "${token} can't reach github.com/${repo} (HTTP ${code})" "Give ${token}'s account access to github.com/${repo}, or set a ${token} that has it." ;;
     esac
   done < <(jq -r "${NQ_JQ}"' .reaches // {} | objects | to_entries[] | select(.value | type == "object")
-    | "\(.key)\t\(.value.access // "")\t\(.value.token // "")\t\(.key | nq_reach_kind)"' <<<"${settings}" || true)
+    | "\(.key)\t\(.value.access // "-")\t\(.value.token // "-")\t\(.key | nq_reach_kind)"' <<<"${settings}" || true)
 }
 
 # NQ_SETTINGS_JQ: each key's value, given the config file ($c), its schema ($s, null for none) and
@@ -1403,6 +1423,12 @@ nq_lint() {
     | select(($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready))
     | $s[0].settings.reaches // {} | objects | keys[] | select(nq_reach_kind == "file")
     | "\($f): has no clone, but its ready step reaches \(.), which reads \(split("#")[0]) from the checkout, which it doesn'"'"'t have: name the repo as github.com/<owner>/<repo>, or give the workflow a clone"' <<<"${flows}" || true)
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
+    | select(($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready))
+    | $s[0].settings.reaches // {} | objects | to_entries[] | select(.value | type == "object" and (.pin | type == "string"))
+    | "\($f): has no clone, but its ready step reaches \(.key) pinned in \(.value.pin), which is in the checkout, which it doesn'"'"'t have: take the pin off, or give the workflow a clone"' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} ]] || continue
     read -ra words <<<"${line}"
@@ -1455,7 +1481,7 @@ nq_lint() {
   # step's commands name the first, and each hop's file names the next. A step with no commands is a
   # plugin step: its image is the program it runs, so the image's name is the first hop's file name.
   # A folder or glob hop is only checked to be there.
-  local step hops first_by cmds i count hop name prev prev_file kind hfile base found
+  local step hops first_by cmds i count hop name prev prev_file kind hfile base found key pin
   while IFS=$'\t' read -r file step hops first_by cmds; do
     [[ -n ${file} ]] || continue
     if [[ ${hops} == none ]]; then
@@ -1724,6 +1750,19 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings.reaches // {} | objects | keys[]
     | select(nq_reach_kind == "file" and test("^[^#\\s]+#[A-Z_][A-Z0-9_]*$")) | "\($f)\t\(.)"' <<<"${flows}" || true)
+  # A pinned place's pin is in the checkout, and names it: a repo's name (its path's last part, so
+  # .gitmodules' url line, or a WEB_COMMITID line for a repo named web), found in any case.
+  while IFS=$'\t' read -r file key pin; do
+    [[ -n ${file} ]] || continue
+    name=${key##*/} name=${name%.git}
+    if [[ ! -f "${root}/${pin}" ]]; then
+      problems+=("${file}: its ready step reaches ${key} pinned in ${pin}, which isn't in the checkout: fix its pin, or add the file")
+    elif [[ ${key} != self && ${key} != *#* ]] && ! grep -qiF -- "${name}" "${root}/${pin}"; then
+      warnings+=("${file}: warning: its ready step reaches ${key} pinned in ${pin}, which doesn't name ${name}: check the pin is the file that pins it")
+    fi
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings.reaches // {} | objects | to_entries[]
+    | select(.value | type == "object" and (.pin | type == "string")) | "\($f)\t\(.key)\t\(.value.pin)"' <<<"${flows}" || true)
   # The map says what each workflow does and why each need is there, so that when a system goes the
   # map still says what it was for: does, a reason for each need, and no reason naming no need.
   while IFS= read -r line; do
@@ -1920,7 +1959,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   # of its hints ($h); then a line with its reason for each of the others (the extension'"'"'s kinds,
   # uses, leaves, cleans and alone, a service or image given by a bare name, and only, with the
   # sentence its extension declares for it). keeps has its own line,
-  # apart from what is left; reaches, a line for each place, with its access and token.
+  # apart from what is left; reaches, a line for each place, with its access, pin and token.
   def kinds($r; $h; $c; $f):
     (if $h then " (the steps run without it)" else "" end) as $w
     | (if $h then ["hints"] else [] end) as $at
@@ -1943,7 +1982,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
             if .fallback then ", else from \(.fallback)" else "" end)\($w)\(because($r; $at + ["programs", $p]))"),
       ($n.reaches // {} | objects | to_entries[] | .key as $k | .value | objects
         | "reaches \($k)\($k | nq_reach_kind | if . == "self" then " (this repo)"
-            elif . == "file" then " (the repo \($k | split("#")[0])'"'"'s \($k | split("#")[1]) line names)" else "" end): \(.access), with the token \(.token)\($w)\(because($r; $at + ["reaches", $k]))"),
+            elif . == "file" then " (the repo \($k | split("#")[0])'"'"'s \($k | split("#")[1]) line names)" else "" end): \(.access)\(
+            if .pin then ", pinned in \(link(.pin))" else "" end), \(if .token then "with the token \(.token)" else "with no token" end)\($w)\(because($r; $at + ["reaches", $k]))"),
       ($n.takes // [] | arrays | .[] | strings | . as $x | first($things[] | select(.name == $x)) // null
         | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
             elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
