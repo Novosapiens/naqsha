@@ -14,6 +14,12 @@ And when a system goes, the map still says what the steps did with it.
 
 The one statement of the format is [`schema/settings.schema.json`](schema/settings.schema.json).
 
+Naqsha maps one setup of a project's CI.
+Some CI runs differently in different setups: a public repo and a private copy of it, each with its own secrets and registry, as [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud)'s `PROFILES` does.
+The map is of one of them; what the other needs isn't on it.
+Naqsha reads the YAML in `.woodpecker/`, so CI that a program writes when the pipeline starts (Woodpecker's Starlark) isn't mapped either.
+[Issue #51](https://github.com/Novosapiens/naqsha/issues/51) is open to discuss it.
+
 ## A ready step
 
 ```yaml
