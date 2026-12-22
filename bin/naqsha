@@ -42,6 +42,7 @@
 # placeholder setting's value), settings (each key has a value in the config file, or its schema's
 # default, and they are written to one file the steps read), limits (handed to the steps in that
 # file, in seconds, for a step runner to keep them to), services given as a URL (they answer),
+# or by the secret that holds the address ({secret: NAME}: it answers, and isn't printed),
 # programs from an https:// URL (it answers, else the program's fallback, which the log names),
 # images given with a registry, tag or digest (they can be pulled, with crane, skopeo or
 # docker), and the builder of each image makes names (the first on its list that works here,
@@ -291,7 +292,10 @@ NQ_JQ='
         | {step: $n, setting: ($p | map(tostring) | join(".")), from_secret: ($set | getpath($p).from_secret)});
   def nq_props: (.properties // {}) + (.["$defs"].needs.properties // {});
   def nq_parts: [{hint: false, needs: (. | del(.hints))}, {hint: true, needs: (.hints // {})}];
-  def nq_bare: test("^[a-z][a-z0-9-]*$");
+  def nq_bare: type == "string" and test("^[a-z][a-z0-9-]*$");
+  # nq_service_key: a service as its reason'"'"'s key under why.services, and as the map says it: a
+  # URL or a name as itself, a service named by its secret ({secret: NAME}) as secret:NAME.
+  def nq_service_key: if type == "object" then "secret:\(.secret)" else tostring end;
   # nq_reach_kind: what a key of reaches names: self (this repo), file (<file>#<NAME>, the repo a
   # file'"'"'s NAME= line names), github (github.com/<owner>/<repo>), or other (a place this program
   # can'"'"'t check: an image repository, a package, another forge'"'"'s repo).
@@ -324,7 +328,7 @@ NQ_JQ='
   def nq_kind_paths: to_entries[] | .key as $k | .value
     | if $k == "settings" then [$k]
       elif type == "object" then keys[] | [$k, .]
-      elif type == "array" then .[] | [$k, tostring]
+      elif type == "array" then .[] | [$k, (if $k == "services" then nq_service_key else tostring end)]
       else [$k] end;
   def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
@@ -843,7 +847,7 @@ nq_part_check() {
     # shellcheck disable=SC2310 # its status is the test
     if nq_answers "${item}"; then nq_ok "service ${item}" "it answers"
     else nq_missing "service ${item}" "it doesn't answer (HTTP ${NQ_HTTP})" "Start the service, or check this machine's network, then run the pipeline again."; fi
-  done < <(jq -r "${NQ_JQ}"' .services // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
+  done < <(jq -r "${NQ_JQ}"' .services // [] | .[] | strings | select(nq_bare | not)' <<<"${needs}" || true)
   # A program from a URL: the URL answers, else its fallback stands in, and the log says so. A
   # program from an image, the checkout or another program has nothing more to check here.
   while IFS=$'\t' read -r item from fallback; do
@@ -866,6 +870,36 @@ nq_part_check() {
   while IFS= read -r item; do
     [[ -z ${item} ]] || nq_image "${item}"
   done < <(jq -r "${NQ_JQ}"' .images // [] | .[] | select(nq_bare | not)' <<<"${needs}" || true)
+}
+
+# nq_secret_services <settings> <needs>: each service named by the secret that holds its address
+# ({secret: NAME}), in one part of the settings: the address in NAME, one of the ready step's
+# secrets, answers, as a service given as a URL does. The address is never printed. A secret missing
+# already isn't asked with; an address that isn't an http(s) URL (a proxy's host:port) is noted.
+nq_secret_services() {
+  local settings=$1 name need value
+  while IFS= read -r name; do
+    [[ -n ${name} ]] || continue
+    need="service secret:${name}"
+    if ! jq -e --arg n "${name}" '.secrets // {} | has($n)' <<<"${settings}" >/dev/null; then
+      nq_missing "${need}" "its address's secret, ${name}, isn't under the ready step's secrets" "Add ${name} under the ready step's secrets, with its from_secret."
+      continue
+    fi
+    # shellcheck disable=SC2310 # its status is the test
+    if nq_known_missing "secret ${name}"; then
+      echo "ready: note: ${need}: not checked, as its secret, ${name}, is missing (above)"
+      continue
+    fi
+    value=$(jq -j --arg n "${name}" '.secrets[$n] | if type == "string" then . else "" end' <<<"${settings}"; printf x)
+    value=${value%x}
+    if [[ ! ${value} =~ ^https?://[^[:space:]]+$ ]]; then
+      echo "ready: note: ${need}: not checked: the address in ${name} isn't an http or https URL, so ready can't ask it"
+    elif nq_answers "${value}"; then
+      nq_ok "${need}" "the address in ${name} answers"
+    else
+      nq_missing "${need}" "the address in ${name} doesn't answer (HTTP ${NQ_HTTP})" "Start the service, or check this machine's network and the address ${name} holds, then run the pipeline again."
+    fi
+  done < <(jq -r '.services // [] | arrays | .[] | objects | .secret | strings' <<<"$2" || true)
 }
 
 # nq_ext_check <root> <settings>: the extension's kinds (nq_ext: every kind this program doesn't
@@ -937,6 +971,7 @@ nq_check() {
     NQ_HINT=$(jq -r .hint <<<"${part}")
     needs=$(jq -c .needs <<<"${part}")
     nq_part_check "${root}" "${needs}"
+    nq_secret_services "${settings}" "${needs}"
     nq_part_sources "${root}" "${settings}" "${needs}"
   done < <(jq -c "${NQ_JQ}"' nq_parts[]' <<<"${settings}" || true)
   NQ_HINT=false
@@ -1492,6 +1527,16 @@ nq_lint() {
     | $r.reaches // {} | objects | to_entries[] | .key as $k | .value | objects | .token | strings
     | select(. as $t | $r.secrets // {} | objects | has($t) | not)
     | "\($f): its ready step reaches \($k) with the token \(.), which its secrets don'"'"'t list: add \(.) under secrets, with its from_secret, or fix the token"' <<<"${flows}" || true)
+  # services: a service named by its secret ({secret: NAME}) has NAME among the ready step's
+  # secrets, so ready has the address to ask.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
+    | ([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
+    | $p.services // [] | arrays | .[] | objects | .secret | strings
+    | select(. as $t | $r.secrets // {} | objects | has($t) | not)
+    | "\($f): its ready step'"'"'s \($in)services names the secret \(.), which its secrets don'"'"'t list: add \(.) under secrets, with its from_secret, or fix the name"' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} ]] || continue
     hfile=${line%%#*} name=${line#*#}
@@ -1699,7 +1744,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.files // [] | .[] | "file \(.): \(link(.))\($w)\(because($r; $at + ["files", .]))"),
       (if $n.history == "full" then "history: the clone has the whole history\($w)\(because($r; $at + ["history"]))" else empty end),
       ($n.machine // [] | .[] | "machine: \(.)\($w)\(because($r; $at + ["machine", .]))"),
-      ($n.services // [] | .[] | select(nq_bare | not) | "service \(.)\($w)\(because($r; $at + ["services", .]))"),
+      ($n.services // [] | .[] | select(nq_bare | not) | nq_service_key as $k
+        | "service \($k)\(if type == "object" then ": its address is in the secret \(.secret)" else "" end)\($w)\(because($r; $at + ["services", $k]))"),
       ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
       ($n.programs // {} | objects | to_entries[] | .key as $p | .value | objects

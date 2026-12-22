@@ -83,6 +83,7 @@ A workflow's own `depends_on`, at the top of its file, names other workflows: ea
 | A map's key (`configs`, `options`, `programs`, `uses`, `secrets`, `reaches`) | `why.<kind>.<key>` | `why.configs.bazel` |
 | A list's item (`files`, `machine`, `services`, `images`, `leaves`, `keeps`, `cleans`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
 | One value (`history`, `settings`) | `why.<kind>` | `why.history` |
+| A service named by its secret (`{secret: NAME}`) | `why.services."secret:NAME"` | `why.services."secret:ROCKETCHAT_WEBHOOK"` |
 | A hint | the same, under `why.hints` | `why.hints.services."https://traces.example.com"` |
 
 An extension's kinds follow the same shape: a map's key, a list's item, or one value.
@@ -127,7 +128,7 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `files` | Other files the steps read | Each is in the checkout |
 | `history` | `full`: the steps read the repo's whole history | The clone isn't shallow |
 | `machine` | `darwin` or `linux`, and `awake` | The machine's system; `awake`: `caffeinate` or `systemd-inhibit` is there |
-| `services` | A URL the steps call, a [service container](#service-containers) the workflow starts, or a name the extension knows | A URL answers (any HTTP status but 5xx); a container is only noted; `lint` fails on a container that `services` doesn't list, and on a name the extension doesn't [declare](#the-names-it-knows) |
+| `services` | A URL the steps call, a [service container](#service-containers) the workflow starts, a name the extension knows, or `{secret: NAME}`, a [service named by the secret](#a-service-named-by-its-secret) that holds its address | A URL answers (any HTTP status but 5xx), and so does the address in a secret, never printed; a container is only noted; `lint` fails on a container that `services` doesn't list, on a name the extension doesn't [declare](#the-names-it-knows), and on a secret that `secrets` doesn't list |
 | `images` | An image the steps start: a reference with a registry, tag or digest, or a name the extension knows | A reference can be pulled, asked with `crane`, `skopeo` or `docker`; with none, a note; `lint` fails on a name no workflow makes that the extension doesn't [declare](#the-names-it-knows) |
 | `programs` | Each program the steps run, by its name: where it comes `from`, the file that pins its version (`pin`), and one `fallback` site | A program from an `https://` URL answers, else its fallback, and the log says which; `lint` checks the rest (see below) |
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
@@ -201,6 +202,44 @@ It tells a container from a name the extension knows this way, and `lint` holds 
 - with no extension, each bare name in `services` is a container;
 - with an extension that says its [names](#the-names-it-knows), each bare name it doesn't declare is a container;
 - with an extension that doesn't say its names, each bare name is handed to the extension, as before.
+
+## A service named by its secret
+
+Some services can't be written in the open: their address is itself a secret, such as a chat webhook's URL.
+`services` names one by the secret that holds its address, `{secret: NAME}`, where `NAME` is one of the ready step's `secrets`:
+
+```yaml
+# .woodpecker/notify.yml, after OpenCloud's .woodpecker.star
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Posts the nightly run's result to the team's Rocket.Chat channel.
+      services: [{secret: ROCKETCHAT_WEBHOOK}]
+      secrets:
+        ROCKETCHAT_WEBHOOK: {from_secret: rocketchat_talk_webhook}
+      leaves: []
+      why:
+        secrets: {ROCKETCHAT_WEBHOOK: The notify step posts to the webhook.}
+        services: {"secret:ROCKETCHAT_WEBHOOK": The steps post the result to Rocket.Chat.}
+  - name: notify
+    image: bash
+    environment: {ROCKETCHAT_WEBHOOK: {from_secret: rocketchat_talk_webhook}}
+    commands: ['curl -sS -d "{\"text\": \"nightly done\"}" "$${ROCKETCHAT_WEBHOOK}"']
+```
+
+Its reason is at `why.services."secret:NAME"`, and the map calls it `secret:NAME`.
+- `ready` reads the address from the secret, and checks it answers as it does a URL: `ready: service secret:ROCKETCHAT_WEBHOOK: the address in ROCKETCHAT_WEBHOOK answers`.
+  One that doesn't answer is missing: `ready: MISSING service secret:ROCKETCHAT_WEBHOOK: the address in ROCKETCHAT_WEBHOOK doesn't answer (HTTP 503)`.
+  The address is never printed.
+- A secret that is missing fails once, under `secrets`: the service is noted as not checked.
+- An address that isn't an `http` or `https` URL, such as a proxy's `host:port`, is noted, not checked: `ready` can't ask it.
+- `lint` fails on a secret that the ready step's `secrets` don't list: `notify.yml: its ready step's services names the secret ROCKETCHAT_WEBHOOK, which its secrets don't list: add ROCKETCHAT_WEBHOOK under secrets, with its from_secret, or fix the name`.
+- It is no short name and no container: the extension isn't handed it, and the [names](#the-names-it-knows) and container rules leave it alone.
+- `naqsha explain` shows it by its secret's name: `service secret:ROCKETCHAT_WEBHOOK: its address is in the secret ROCKETCHAT_WEBHOOK — The steps post the result to Rocket.Chat.`
+  `--json` has it as it is written, under the ready step's `settings.services`, and its reason under `needs`.
+
+Woodpecker hands the plugin a list with a map in it as JSON, so `{secret: NAME}` arrives whole.
 
 ## Images a workflow makes
 
@@ -836,7 +875,7 @@ The ready step still hands each short name to the extension to check (`check`, `
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image whose `holds` doesn't list it, a [service container](#service-containers) that `services` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image whose `holds` doesn't list it, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
@@ -887,6 +926,7 @@ The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, in
 What the tests found Woodpecker does:
 - Once a step has `depends_on`, a step that names none starts at once, even when `ready` fails.
 - A top-level list of plain values reaches the plugin joined with commas, so an item with a comma arrives as two.
+  A list with a map in it, such as `services: [{secret: NAME}]`, reaches it as JSON, whole.
 - A secret Woodpecker doesn't have stops the pipeline before `ready` runs, so `ready`'s secret check is for one that is set but empty, or holds the placeholder.
 - Woodpecker substitutes `${...}` in the file itself, without the secrets, so a step that reads a secret in its shell writes `$${NAME}`.
 

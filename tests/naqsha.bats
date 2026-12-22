@@ -2871,3 +2871,128 @@ X
   assert_line 'handed {"needs":{"services":["database"]},"hints":{}}'
   refute_line --partial 'a container the workflow starts'
 }
+
+# bats test_tags=issue:49
+@test "services: the schema takes a service named by its secret, {secret: NAME}, and lint passes it with its reason" {
+  reaching notify '      services: [https://status.example.test, {secret: ROCKETCHAT_WEBHOOK}]
+      hints: {services: [{secret: CHAT_HOOK}]}
+      secrets:
+        ROCKETCHAT_WEBHOOK: {from_secret: rocketchat_talk_webhook}
+        CHAT_HOOK: {from_secret: chat_hook}
+      why:
+        secrets: {ROCKETCHAT_WEBHOOK: It posts the result., CHAT_HOOK: It posts a note.}
+        services: {https://status.example.test: It reads the status., "secret:ROCKETCHAT_WEBHOOK": The steps post the result to Rocket.Chat.}
+        hints: {services: {"secret:CHAT_HOOK": A note to the chat when it answers.}}'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  # Its reason is at why.services["secret:NAME"]: with none, lint says so.
+  reaching notify '      services: [{secret: ROCKETCHAT_WEBHOOK}]
+      secrets: {ROCKETCHAT_WEBHOOK: {from_secret: rocketchat_talk_webhook}}
+      why: {secrets: {ROCKETCHAT_WEBHOOK: It posts the result.}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial "notify.yml: the ready step's need services[\"secret:ROCKETCHAT_WEBHOOK\"] has no reason"
+  # A secret's name is a variable's; a map with more than secret isn't one.
+  reaching notify '      services: [{secret: rocketchat}, {secret: HOOK, url: x}]
+      secrets: {HOOK: {from_secret: h}}
+      why: {secrets: {HOOK: a.}, services: {"secret:rocketchat": b., "secret:HOOK": c.}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output --partial "notify.yml: the ready step's settings aren't what the schema allows"
+  # The README's example passes too.
+  rm "${WS}/.woodpecker/"*.yml
+  sed -n '/^## A service named by its secret/,/^## /p' "${NAQSHA_ROOT}/README.md" | sed -n '/^```yaml/,/^```/p' | sed '1d;$d' >"${WS}/.woodpecker/notify.yml"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+}
+
+# bats test_tags=issue:49
+@test "services: lint fails on a service's secret the ready step's secrets don't list, and doesn't take it as a short name" {
+  names_ext
+  reaching notify '      services: [{secret: ROCKETCHAT_WEBHOOK}]
+      hints: {services: [{secret: CHAT_HOOK}]}
+      secrets: {GH_TOKEN: {from_secret: gh_token}}
+      why: {secrets: {GH_TOKEN: a.}, services: {"secret:ROCKETCHAT_WEBHOOK": b.}, hints: {services: {"secret:CHAT_HOOK": c.}}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "notify.yml: its ready step's services names the secret ROCKETCHAT_WEBHOOK, which its secrets don't list: add ROCKETCHAT_WEBHOOK under secrets, with its from_secret, or fix the name"
+  assert_line "notify.yml: its ready step's hints.services names the secret CHAT_HOOK, which its secrets don't list: add CHAT_HOOK under secrets, with its from_secret, or fix the name"
+  refute_line --partial 'no service container'
+  # With an extension that says its names, it isn't one of them; nor is it a container.
+  reaching notify '      extension: ./ext-names
+      services: [{secret: HOOK}]
+      secrets: {HOOK: {from_secret: h}}
+      why: {secrets: {HOOK: a.}, services: {"secret:HOOK": b.}}'
+  run --separate-stderr "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+}
+
+# bats test_tags=issue:49
+@test "services: ready checks the address in a service's secret answers, and never prints it" {
+  answers 'https://chat.example.test/hooks/*' 200
+  plugin '{"secrets": {"ROCKETCHAT_WEBHOOK": "https://chat.example.test/hooks/s3cr3t-path"},
+    "services": [{"secret": "ROCKETCHAT_WEBHOOK"}]}'
+  assert_success
+  assert_line 'ready: service secret:ROCKETCHAT_WEBHOOK: the address in ROCKETCHAT_WEBHOOK answers'
+  assert_line 'ready: test has all it needs'
+  refute_output --partial s3cr3t
+  run grep -c 'GET https://chat.example.test/hooks/s3cr3t-path' "${FAKE_CURL_LOG}"
+  assert_output 1
+  # One that doesn't answer fails, still without its address.
+  unset PLUGIN_SERVICES PLUGIN_SECRETS
+  plugin '{"secrets": {"HOOK": "https://down.example.test/s3cr3t"}, "services": [{"secret": "HOOK"}]}'
+  assert_failure 1
+  assert_line "ready: MISSING service secret:HOOK: the address in HOOK doesn't answer (HTTP 000). To fix it: Start the service, or check this machine's network and the address HOOK holds, then run the pipeline again."
+  assert_line "ready: test doesn't run: 1 of its needs missing: service secret:HOOK"
+  refute_output --partial s3cr3t
+  # As a hint, only noted.
+  unset PLUGIN_SERVICES PLUGIN_SECRETS
+  plugin '{"secrets": {"HOOK": "https://down.example.test/s3cr3t"}, "hints": {"services": [{"secret": "HOOK"}]}}'
+  assert_success
+  assert_line "ready: note: service secret:HOOK: the address in HOOK doesn't answer (HTTP 000); the steps run without it"
+  refute_output --partial s3cr3t
+}
+
+# bats test_tags=issue:49
+@test "services: a service's secret that is missing fails once; one not listed fails; an address that isn't a URL is noted" {
+  plugin '{"secrets": {"HOOK": ""}, "services": [{"secret": "HOOK"}]}'
+  assert_failure 1
+  assert_line 'ready: note: service secret:HOOK: not checked, as its secret, HOOK, is missing (above)'
+  assert_line "ready: test doesn't run: 1 of its needs missing: secret HOOK"
+  [[ ! -s ${FAKE_CURL_LOG} ]]
+  unset PLUGIN_SERVICES PLUGIN_SECRETS
+  plugin '{"services": [{"secret": "HOOK"}]}'
+  assert_failure 1
+  assert_line "ready: MISSING service secret:HOOK: its address's secret, HOOK, isn't under the ready step's secrets. To fix it: Add HOOK under the ready step's secrets, with its from_secret."
+  unset PLUGIN_SERVICES PLUGIN_SECRETS
+  plugin '{"secrets": {"PROXY": "proxy.internal:3128"}, "services": [{"secret": "PROXY"}]}'
+  assert_success
+  assert_line "ready: note: service secret:PROXY: not checked: the address in PROXY isn't an http or https URL, so ready can't ask it"
+  refute_output --partial proxy.internal
+  [[ ! -s ${FAKE_CURL_LOG} ]]
+}
+
+# bats test_tags=issue:49
+@test "services: explain shows a service by its secret's name, --json carries it, and the extension isn't handed it" {
+  reaching notify '      extension: ./ext
+      services: [{secret: ROCKETCHAT_WEBHOOK}]
+      widgets: [w]
+      secrets: {ROCKETCHAT_WEBHOOK: {from_secret: rocketchat_talk_webhook}}
+      why: {secrets: {ROCKETCHAT_WEBHOOK: a.}, services: {"secret:ROCKETCHAT_WEBHOOK": The steps post the result to Rocket.Chat.}, widgets: {w: x}}'
+  cat >"${WS}/ext" <<'X'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {"widgets": {"type": "array"}}}' ;;
+  explain) echo "handed $(jq -c .)" ;;
+esac
+X
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    service secret:ROCKETCHAT_WEBHOOK: its address is in the secret ROCKETCHAT_WEBHOOK — The steps post the result to Rocket.Chat.'
+  assert_line '    handed {"needs":{"widgets":["w"]},"hints":{}}'
+  run bash -c '"$1" explain --json "$2" | jq -c "[.workflows[0].ready | .settings.services, (.needs[] | select(.path[0] == \"services\"))]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[[{"secret":"ROCKETCHAT_WEBHOOK"}],{"need":"services[\"secret:ROCKETCHAT_WEBHOOK\"]","path":["services","secret:ROCKETCHAT_WEBHOOK"],"why":"The steps post the result to Rocket.Chat."}]'
+}

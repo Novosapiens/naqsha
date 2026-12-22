@@ -220,9 +220,19 @@
       "description": "The kinds of need, at the top of the settings and under hints. An extension's schema adds its properties here.",
       "properties": {
         "services": {
-          "description": "Services the steps call. A URL (http or https) is checked to answer; a name is a service container the workflow starts (its own services:), or else the extension's to check.",
+          "description": "Services the steps call. A URL (http or https) is checked to answer; a name is a service container the workflow starts (its own services:), or else the extension's to check; {secret: NAME} is a service whose address the secret NAME holds, one of the ready step's secrets, checked to answer as a URL is, its address never printed. Its reason is at why.services[\"secret:NAME\"]. naqsha lint fails on a NAME the secrets don't list.",
           "type": "array",
-          "items": { "type": "string", "pattern": "^([a-z][a-z0-9-]*|https?://\\S+)$" }
+          "items": {
+            "oneOf": [
+              { "type": "string", "pattern": "^([a-z][a-z0-9-]*|https?://\\S+)$" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["secret"],
+                "properties": { "secret": { "description": "The variable of the secret that holds the service's address, one of the ready step's secrets.", "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" } }
+              }
+            ]
+          }
         },
         "images": {
           "description": "Images the steps start. A reference with a registry, a tag or a digest is checked to be pullable; a bare name is the extension's to check.",
