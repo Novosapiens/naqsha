@@ -18,7 +18,7 @@
       "$ref": "#/$defs/why"
     },
     "makes": {
-      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, and on a builder only an extension checks where there's no extension, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders.",
+      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, on a builder only an extension checks where there's no extension, and on a plugin step builder (step:<name>) that isn't one or builds another file, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
@@ -34,11 +34,11 @@
             "properties": {
               "build": { "description": "The file the image is built from, such as its Dockerfile.", "$ref": "#/$defs/path" },
               "builder": {
-                "description": "The tools that may build the image, in order: ready uses the first that works here and hands its choice to the steps after it, in the settings file (the settings' to, else .naqsha/settings.json) under builders, by image, as {builder} (and program, podman or docker, for native), so the build step decides nothing. native is podman, else docker, on the machine and answering; any other name is the extension's to check (<extension> builder <name>). When none works, ready fails, naming each.",
+                "description": "The tools that may build the image, in order: ready uses the first that works here and hands its choice to the steps after it, in the settings file (the settings' to, else .naqsha/settings.json) under builders, by image, as {builder} (and program, podman or docker, for native), so the build step decides nothing. native is podman, else docker, on the machine and answering; step:<name> is a plugin step of this workflow that builds it, which Woodpecker runs after ready, so ready checks nothing for it and hands over {builder: \"step:<name>\"}; any other name is the extension's to check (<extension> builder <name>). When none works, ready fails, naming each. naqsha lint fails on a step:<name> that is no plugin step after ready, or whose dockerfile setting isn't the image's build file.",
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": true,
-                "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+                "items": { "type": "string", "pattern": "^([a-z][a-z0-9-]*|step:\\S(.*\\S)?)$" }
               },
               "holds": {
                 "description": "The tools the image holds, each by the file that pins its version (its Dockerfile, a lock file, .bazelversion): the pin stays in one place.",

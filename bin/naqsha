@@ -650,7 +650,8 @@ nq_limits() {
 }
 
 # nq_builder_works <root> <extension> <settings> <name>: whether the tool <name> can build images
-# here. native: podman, else docker, that answers (its info), its name in NQ_DETAIL; any other:
+# here. native: podman, else docker, that answers (its info), its name in NQ_DETAIL; step:<name>:
+# a plugin step of the workflow, which Woodpecker runs after ready, so nothing is checked; any other:
 # the extension says (<extension> builder <name>, with the secrets in its environment), its line
 # in NQ_DETAIL. When it can't, why is in NQ_WHY.
 NQ_DETAIL="" NQ_WHY=""
@@ -668,6 +669,10 @@ nq_builder_works() {
     done
     NQ_WHY=${said:-no podman or docker on PATH}
     return 1
+  fi
+  if [[ ${name} == step:* ]]; then
+    NQ_DETAIL="a plugin step, which Woodpecker runs after ready"
+    return 0
   fi
   if [[ -z ${ext} ]]; then
     NQ_WHY="no extension is set to check it"
@@ -688,8 +693,9 @@ nq_builder_works() {
 # nq_builders <root> <settings>: for each image the workflow makes with a builder list, the first
 # tool on it that works here, handed to the steps after ready in the settings file (the settings'
 # to, else .naqsha/settings.json) under builders, by image, as {builder} (and program, podman or
-# docker, for native), so the build step decides nothing. None working is a missing need, naming
-# each tool and why it doesn't work. A file written this run keeps its keys.
+# docker, for native; none for a step:<name>, whose image ready can't see), so the build step
+# decides nothing. None working is a missing need, naming each tool and why it doesn't work. A file
+# written this run keeps its keys.
 nq_builders() {
   local root=$1 settings=$2 ext to file image list names name chosen tried entry had
   ext=$(jq -r '.extension // ""' <<<"${settings}")
@@ -1341,8 +1347,21 @@ nq_lint() {
         | select(nq_bare) | . as $i | select(any($made[]; .name == $i) | not)
         | "\($f): its steps start the image \($i), which no workflow makes: say it under makes.images in the workflow that builds it, or give it with its registry"),
       ($w[] | .file as $f | select((.r.extension // "") == "") | .r.makes.images // {} | objects | to_entries[]
-        | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings | select(. != "native")
+        | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings | select(. != "native" and (startswith("step:") | not))
         | "\($f): the image \($i) may be built by \(.), which only an extension checks, and its ready step has no extension: set one, or take \(.) off its builder list")' <<<"${flows}" || true)
+  # builder step:<name>: a plugin step after ready in the same workflow (settings, no commands)
+  # builds the image; its dockerfile setting, when it has one, is the image's build file.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings.makes.images // {} | objects | to_entries[]
+    | .key as $i | .value | objects | .build as $build | .builder // [] | arrays | .[] | strings | select(startswith("step:"))
+    | ltrimstr("step:") as $n | [$s[1:][] | select(.name == $n)] as $m
+    | if $m == [] then "\($f): the image \($i) may be built by step:\($n), which no step after ready is: name one of \([$s[1:][].name] | join(", "))"
+      elif ($m[0] | (has("settings") | not) or has("commands")) then
+        "\($f): the image \($i) may be built by step:\($n), which isn'"'"'t a plugin step (a plugin step has settings and no commands): name the plugin step that builds it, or take step:\($n) off its builder list"
+      else $m[0].settings.dockerfile | strings | select(ltrimstr("./") != ($build | tostring | ltrimstr("./")))
+        | "\($f): the image \($i) is built from \($build), but step \($n), its builder, builds \(.) (its dockerfile setting): make them the same file" end' <<<"${flows}" || true)
   # services: a workflow's own service containers (its services:) are on the map: each is in its
   # ready step's services, with its reason; and with no extension, a service by a bare name is one
   # of them.
@@ -1358,8 +1377,8 @@ nq_lint() {
         | "\($f): its ready step'"'"'s \($in)services names \($x), which is no service container of the workflow (its services:), and its ready step has no extension: start it under the workflow'"'"'s services:, give it as a URL, or set an extension")' <<<"${flows}" || true)
   # names: a short name a workflow with an extension gives is one the extension declares in that
   # place (<extension> names): a service by a bare name; an image by a bare name, or a program's
-  # image:<bare name>, that no workflow makes; a builder but native. An extension that doesn't say
-  # its names takes any, as before, with a note, once for each.
+  # image:<bare name>, that no workflow makes; a builder but native and a step:<name>. An extension
+  # that doesn't say its names takes any, as before, with a note, once for each.
   nq_names_all "${root}" "${flows}"
   while IFS= read -r line; do
     [[ -n ${line} ]] && echo "naqsha lint: note: the extension ${line} doesn't say its short names (${line} names), so lint takes any short name its workflows give" >&2
@@ -1383,7 +1402,7 @@ nq_lint() {
             | ltrimstr("image:") | select(nq_bare) | . as $x | select((any($made[]; . == $x) or ($n.images | has($x))) | not)
             | "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the image \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as an image (\(declared($n; "images"; "images"))): fix the name, say it under makes.images in the workflow that builds it, or give it with its registry")),
       ($r.makes.images // {} | objects | to_entries[] | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings
-        | select(. != "native") | . as $b | select($n.builders | has($b) | not)
+        | select(. != "native" and (startswith("step:") | not)) | . as $b | select($n.builders | has($b) | not)
         | "\($f): the image \($i) may be built by \($b), which its extension (\($e)) doesn'"'"'t declare as a builder (\(declared($n; "builders"; "builders"))): fix the name, or take \($b) off its builder list")' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
@@ -1723,7 +1742,9 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
        | .value as $m
        | "line\t  makes image \(.key): built from \(link($m.build))",
          ($m.builder // [] | arrays | select(length > 0) | "line\t    built by the first that works here of: \(join(", ")) (ready picks it)",
-           (.[] | strings | . as $b | said($s[0].settings // {}; "builders"; $b) | select(. != "") | "line\t      \($b)\(.)")),
+           (.[] | strings | . as $b | said($s[0].settings // {}; "builders"; $b) | select(. != "") | "line\t      \($b)\(.)"),
+           (.[] | strings | select(startswith("step:")) | ltrimstr("step:") as $n | first($s[1:][] | select(.name == $n)) // empty
+             | "line\t      step:\($n): built by the step \($n)\(if .image then " (the plugin \(.image))" else "" end)")),
          ($m.holds // {} | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
          ($m.lacks // [] | .[] | "line\t    lacks \(.)"),
          ($m.test // empty | "line\t    checked by \(link(.))"),
