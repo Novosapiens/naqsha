@@ -1275,13 +1275,15 @@ nq_expected() {
 # named); with --write, set as path.include of each push and pull_request event of each workflow
 # whose ready step says trigger: ci-changes (the CI process's paths) or own-changes (its own).
 nq_paths() {
-  local dir=.woodpecker write=false workflow="" file="" flows expected count trigger when
+  local dir=.woodpecker dir_given=false write=false workflow="" file="" flows expected count trigger when
   while [[ $# -gt 0 ]]; do
     case $1 in
       --write) write=true; shift ;;
       -*) nq_usage ;;
       *)
-        if [[ -d $1 ]]; then dir=${1%/}
+        # The folder comes first, once: after it, a word is the workflow's name, even when a folder
+        # of that name is in the current directory.
+        if ! ${dir_given} && [[ -z ${workflow} && -d $1 ]]; then dir=${1%/}; dir_given=true
         elif [[ -z ${workflow} ]]; then workflow=$1
         else nq_usage; fi
         shift ;;

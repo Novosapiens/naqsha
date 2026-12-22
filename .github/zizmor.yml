@@ -1,0 +1,19 @@
+# zizmor's configuration (#2012): the neev / zizmor job audits this
+# repo's workflows with it.
+# Each ignore says why. https://docs.zizmor.sh/configuration/
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Neev's caller follows Neev's v1 tag, which each Neev
+        # release moves: a SHA would keep the project on one Neev
+        # version.
+        "Novosapiens/*": ref-pin
+        "*": hash-pin
+  secrets-inherit:
+    ignore:
+      # Neev's caller passes its secrets on, so one that Neev's jobs
+      # add needs no change to the caller (Neev #666); Neev's jobs
+      # read only the ones they name. Kept over a caller that names
+      # each secret (Neev #2157).
+      - neev.yml

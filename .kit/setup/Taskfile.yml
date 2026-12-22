@@ -1,0 +1,12 @@
+# This project's own setup parts, the ones set up step by step (#4208). `neev doctor` and the
+# Setup page show each part here beside Neev's, with its next step and who does it, and
+# `neev-doctor --fix` runs the steps Neev does.
+# A part is the tasks <part>:on, <part>:configured and <part>:works, and its steps are the tasks
+# <part>:step:<n>-<name>; Neev's recipes in ./neev/ (a copy `gh-board migrate` writes and keeps up
+# to date) are parts ready to include. For example, ntfy, which sends notifications to a phone:
+#   includes:
+#     ntfy:
+#       taskfile: neev/recipes/ntfy/Taskfile.yml
+#       vars: {TOPICS: my-alerts}
+# How to write a part: the Neev plugin's docs/moving-parts/recipes.md.
+version: '3'

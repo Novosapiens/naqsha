@@ -2248,6 +2248,17 @@ programmed() {
   assert_line '.bazelversion'
 }
 
+@test "paths: a workflow named as a folder in the current directory is the workflow, not the folder" {
+  printf '1\n' >"${WS}/tools.lock"
+  programmed '{cli: {from: "https://get.example.test/cli", pin: tools.lock}}'
+  mkdir -p "${BATS_TEST_TMPDIR}/cwd/tools"
+  cd "${BATS_TEST_TMPDIR}/cwd"
+  run "${NQ}" paths "${WS}/.woodpecker" tools
+  assert_success
+  assert_line 'tools.lock'
+  refute_line 'tools/**'
+}
+
 # bats test_tags=issue:40
 @test "check programs: lint warns on a check's tool or via that the map doesn't say the source of, and --strict fails on it" {
   mkdir -p "${WS}/tools/lint" "${WS}/scratch"

@@ -1,0 +1,18 @@
+{
+  "owner": "Novosapiens",
+  "repo": "Novosapiens/naqsha",
+  "default_branch": "main",
+  "project_number": 10,
+  "project_id": "PVT_kwDOFM_rls4Bwxql",
+  "paths": {
+    "plan": "docs/PLAN.md",
+    "architecture": "docs/ARCHITECTURE.md",
+    "adr": "docs/adr"
+  },
+  "bazel": {
+    "gazelle": "//:gazelle",
+    "build_file": "BUILD.bazel"
+  },
+  "pr_title": "conventional",
+  "test_reports": false
+}

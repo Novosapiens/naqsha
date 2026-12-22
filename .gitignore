@@ -1,2 +1,7 @@
 .cache/
 dist/
+# This machine's runner settings (neev-run config): never committed
+.kit/config.local.json
+
+# Bazel output links
+/bazel-*
