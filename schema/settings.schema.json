@@ -18,7 +18,7 @@
       "$ref": "#/$defs/why"
     },
     "makes": {
-      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, on a builder only an extension checks where there's no extension, and on a plugin step builder (step:<name>) that isn't one or builds another file, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders.",
+      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, on a builder only an extension checks where there's no extension, and on a plugin step builder (step:<name>) that isn't one or builds another file, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders. files and caches: each file or cache the steps make for other steps, by a name that takes gives; naqsha lint fails on one made by more than one workflow, on a program from a cache that its holds don't list, and on a cache that no workflow cleans.",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
@@ -54,6 +54,49 @@
                 "items": { "type": "string", "pattern": "\\S" }
               },
               "test": { "description": "A check of the image's contents, such as a container-structure-test file, that holds it to holds and lacks.", "$ref": "#/$defs/path" },
+              "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
+            }
+          }
+        },
+        "files": {
+          "description": "Each file the steps write that other steps use, by a name: a build's output, a report. A step of the same workflow, or another workflow, says it under takes. A file lives in the workspace and goes with the run, so it needs no cleaner.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": { "description": "Where it is, a path from the workspace's root.", "$ref": "#/$defs/path" },
+              "step": { "description": "The step after ready that writes it. naqsha lint fails on one that no step after ready is.", "type": "string", "minLength": 1 },
+              "holds": {
+                "description": "The tools it holds, each by the file that pins its version, as for an image.",
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+                "additionalProperties": { "$ref": "#/$defs/path" }
+              },
+              "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
+            }
+          }
+        },
+        "caches": {
+          "description": "Each cache the steps fill that other workflows' steps restore, by a name: downloaded packages, a browser, built tools. A cache outlives the run, so it is a thing left: naqsha lint fails on one that no workflow cleans, on a cron or in this one, unless a workflow keeps it.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "holds": {
+                "description": "The tools it holds, each by the file that pins its version, as for an image. A program from the cache (from: cache:<name>) is one it holds.",
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+                "additionalProperties": { "$ref": "#/$defs/path" }
+              },
+              "key": { "description": "The file whose content keys it, such as a lock file, a path from the checkout's root.", "$ref": "#/$defs/path" },
               "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
             }
           }
@@ -257,7 +300,7 @@
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "programs": {
-          "description": "Each program the steps run, by its name, with where it comes from (from), the file that pins its version (pin) and one site the same pinned version comes from when from doesn't answer (fallback). naqsha lint fails on a from that names no program on the list, a pin that isn't in the checkout, and a program from an image a workflow makes whose holds doesn't list it; it warns on a program with no pin, and on an image reference with no fixed tag or digest. The plugin checks a program from an https:// URL answers, else its fallback, and says which it used; naqsha paths counts each pin.",
+          "description": "Each program the steps run, by its name, with where it comes from (from), the file that pins its version (pin) and one site the same pinned version comes from when from doesn't answer (fallback). naqsha lint fails on a from that names no program on the list, a pin that isn't in the checkout, a program from an image or a cache a workflow makes whose holds doesn't list it, and a program from a cache that no workflow makes and the extension doesn't know; it warns on a program with no pin (but one from the checkout, an image or a cache), and on an image reference with no fixed tag or digest. The plugin checks a program from an https:// URL answers, else its fallback, and says which it used; naqsha paths counts each pin.",
           "type": "object",
           "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
           "additionalProperties": {
@@ -267,9 +310,9 @@
             "dependentRequired": { "fallback": ["pin"] },
             "properties": {
               "from": {
-                "description": "Where it comes from: image:<name or reference>, the image that holds it (a bare name is an image a workflow makes); checkout, the checkout itself; an https:// URL it is downloaded from; or another program on the list that fetches it (go, npm, cargo-binstall).",
+                "description": "Where it comes from: image:<name or reference>, the image that holds it (a bare name is an image a workflow makes); cache:<name>, a cache a workflow makes (makes.caches) or the extension knows; checkout, the checkout itself; an https:// URL it is downloaded from; or another program on the list that fetches it (go, npm, cargo-binstall).",
                 "type": "string",
-                "pattern": "^(checkout|image:\\S+|https://\\S+|[a-z0-9][a-z0-9._-]*)$"
+                "pattern": "^(checkout|image:\\S+|cache:[a-z0-9][a-z0-9-]*|https://\\S+|[a-z0-9][a-z0-9._-]*)$"
               },
               "pin": { "description": "The file that pins its version, a path from the checkout's root.", "$ref": "#/$defs/path" },
               "fallback": {
@@ -324,8 +367,14 @@
             }
           }
         },
+        "takes": {
+          "description": "What the steps use that other steps make: each a name a workflow's makes.files or makes.caches gives (this workflow's too), or a source the extension knows (its names' sources). Each reason is at why.takes.<name>. naqsha lint fails on a name that no workflow makes and the extension doesn't declare. The plugin asks the extension about a source it declares (<extension> source cache <name>); one a workflow makes it only notes, as it can't see another workflow's cache. Said on the map.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+        },
         "leaves": {
-          "description": "What the steps leave behind that something must clear: caches, files on the agent, published images. [] when they leave nothing. naqsha lint fails on a ready step without it, and on a thing left that no workflow cleans (cleans), on a cron or in the same workflow. Said on the map.",
+          "description": "What the steps leave behind that something must clear: caches, files on the agent, published images. [] when they leave nothing. naqsha lint fails on a ready step without it, and on a thing left that no workflow cleans (cleans), on a cron or in the same workflow. A cache the workflow makes (makes.caches) is left by it too, listed here or not. Said on the map.",
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
         },

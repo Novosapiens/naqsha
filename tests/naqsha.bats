@@ -2186,11 +2186,11 @@ programmed() {
 }
 
 # bats test_tags=issue:41
-@test "programs: the schema takes from, pin and fallback, a fallback only with a pin, and from only as one of its four" {
+@test "programs: the schema takes from, pin and fallback, a fallback only with a pin, and from only as one of its five" {
   printf '1\n' >"${WS}/tools.lock"
   local bad
   for bad in '{x: {from: "https://a.test", fallback: "https://b.test"}}' '{x: {pin: tools.lock}}' \
-    '{x: {from: "cache:bazel"}}' '{x: {from: "http://a.test"}}' '{x: {from: "https://a.test", pin: tools.lock, fallback: "http://b.test"}}' \
+    '{x: {from: "store:bazel"}}' '{x: {from: "http://a.test"}}' '{x: {from: "https://a.test", pin: tools.lock, fallback: "http://b.test"}}' \
     '{x: {from: checkout, version: 1}}'; do
     programmed "${bad}"
     run "${NQ}" lint "${WS}/.woodpecker"
@@ -2528,13 +2528,15 @@ case $1 in
     echo '{"services": {"engine": "CI'"'"'s Dagger engine, at ci.engine", "github": "GitHub'"'"'s API, with gh signed in"},
       "images": {"tools": "the tools image, on the registry", "gone": "an image the registry dropped", "odd": "an image nobody can see"},
       "builders": {"dagger": "Dagger'"'"'s own build, on CI'"'"'s engine"},
-      "sources": {"cache": "a volume on CI'"'"'s engine"}, "only": {"main-changed": "a nightly runs only when main changed"},
+      "sources": {"cache": "a volume on CI'"'"'s engine", "browsers": "the browsers, in the bucket", "browsers-gone": "browsers the bucket dropped"}, "only": {"main-changed": "a nightly runs only when main changed"},
       "weather": {"sunny": "a place nobody reads"}}' ;;
   source)
     [[ -z ${GH_TOKEN:-} ]] || echo "handed GH_TOKEN" >>"${NAMES_LOG}"
     case $3 in
       tools) echo "the registry has tools"; exit 0 ;;
       gone) echo "the registry has no gone"; exit 1 ;;
+      browsers) echo "the bucket has browsers"; exit 0 ;;
+      browsers-gone) echo "the bucket has no browsers-gone"; exit 1 ;;
       *) exit 3 ;;
     esac ;;
   *) exec ./ext "$@" ;;
@@ -2687,6 +2689,262 @@ names_flow() {
   # Issue: #46
   run grep -c '^| `names` | \|^| `source <kind> <name>` | ' "${NAQSHA_ROOT}/README.md"
   assert_output 2
+}
+
+# made_things: OpenCloud's way and Lemmy's: cache-php fills the cache php-deps; purge-cache, on a
+# cron, cleans it; test restores from it, and its step cargo_build writes the file lemmy-server,
+# which a later step runs.
+made_things() {
+  printf '{}\n' >"${WS}/composer.lock"
+  workflow cache-php 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fills the cache with the PHP packages.
+      leaves: []
+      makes:
+        caches:
+          php-deps: {holds: {composer: composer.lock}, key: composer.lock, note: In the S3 bucket.}
+  - name: fill
+    image: bash
+    commands: [make cache]'
+  workflow purge-cache 'when:
+  - event: cron
+    cron: nightly
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Purges the cache.
+      leaves: []
+      cleans: [php-deps]
+      why: {cleans: {php-deps: it drops the old packages.}}
+  - name: purge
+    image: bash
+    commands: [purge]'
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      takes: [php-deps, lemmy-server]
+      programs: {composer: {from: "cache:php-deps"}}
+      makes:
+        files:
+          lemmy-server: {path: target/lemmy_server, step: cargo_build}
+      why:
+        takes: {php-deps: the tests restore the packages., lemmy-server: check_diesel_schema runs it.}
+        programs: {composer: the tests install with it.}
+  - name: cargo_build
+    image: bash
+    commands: [cargo build]
+  - name: check_diesel_schema
+    image: bash
+    commands: [target/lemmy_server --check]'
+}
+
+@test "makes: the schema takes makes.files and makes.caches, with holds, and the need takes; lint passes them" {
+  # Issue: #52
+  made_things
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 3 ready steps, all as the schema says'
+  run "${NQ}" schema
+  run jq -c '[(.properties.makes.properties | keys), (.properties.makes.properties.caches.additionalProperties.properties | keys),
+    (.properties.makes.properties.files.additionalProperties.properties | keys), (."$defs".needs.properties.takes.type)]' <<<"${output}"
+  assert_output '[["caches","files","images"],["holds","key","note"],["holds","note","path","step"],"array"]'
+  # A spec has no other keys, and a program's from takes cache:<name>, not another word.
+  workflow odd 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Odd.
+      leaves: []
+      makes: {caches: {odd: {size: 4}}}
+      cleans: [odd]
+      why: {cleans: {odd: it drops it.}}
+  - name: s
+    image: bash
+    commands: [x]'
+  workflow odder 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Odder.
+      leaves: []
+      programs: {x: {from: "store:odd", pin: composer.lock}}
+      why: {programs: {x: it runs.}}
+  - name: s
+    image: bash
+    commands: [x]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^odd\.yml: the ready step's settings aren't what the schema allows: .*size"
+  assert_line --regexp "^odder\.yml: the ready step's settings aren't what the schema allows: .*store:odd"
+}
+
+@test "makes: lint fails on a thing taken that no workflow makes, one made twice, a name both a file and a cache, and a step that isn't there" {
+  # Issue: #52
+  made_things
+  workflow again 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fills it again.
+      leaves: []
+      takes: [nothing]
+      hints: {takes: [gone]}
+      makes:
+        files: {php-deps: {}, both: {step: gone}}
+        caches: {both: {}}
+      why: {takes: {nothing: the steps read it.}, hints: {takes: {gone: the steps read it.}}}
+  - name: fill
+    image: bash
+    commands: [make]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "php-deps: made by more than one workflow (again.yml, cache-php.yml): one makes it, the others take it (takes)"
+  assert_line "again.yml: its ready step's makes names both under both files and caches: give each its own name"
+  assert_line "again.yml: its ready step's makes.files.both is written by step gone, which no step after ready is: name one of fill"
+  assert_line "again.yml: its ready step's takes names nothing, which no workflow makes: say it under makes.files or makes.caches in the workflow that makes it, or fix the name"
+  assert_line "again.yml: its ready step's hints.takes names gone, which no workflow makes: say it under makes.files or makes.caches in the workflow that makes it, or fix the name"
+}
+
+@test "makes: lint fails on a program from a cache that doesn't hold it, or that no workflow makes, and warns on no pin for neither" {
+  # Issue: #52
+  made_things
+  workflow test 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      takes: [php-deps]
+      programs: {composer: {from: "cache:php-deps"}, phpunit: {from: "cache:php-deps"}, playwright: {from: "cache:browsers"}}
+      why:
+        takes: {php-deps: the tests restore the packages.}
+        programs: {composer: it installs., phpunit: it tests., playwright: it drives the browser.}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its ready step's program phpunit comes from the cache php-deps, whose holds (makes.caches.php-deps in cache-php.yml) doesn't list phpunit: add it there, or fix the program's from"
+  assert_line "test.yml: its ready step's programs.playwright comes from the cache browsers, which no workflow makes: say it under makes.caches in the workflow that fills it, or fix the program's from"
+  refute_line --partial 'program composer'
+  refute_output --partial 'has no pin'
+}
+
+@test "makes: a cache made needs a cleaner, on a cron or in its workflow, unless it is kept; a file needs none" {
+  # Issue: #52
+  made_things
+  rm "${WS}/.woodpecker/purge-cache.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "cache-php.yml: its steps make the cache php-deps, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
+  workflow purge-cache 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Purges the cache., leaves: [], cleans: [php-deps], why: {cleans: {php-deps: it drops them.}}}
+  - name: purge
+    image: bash
+    commands: [purge]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_output "cache-php.yml: its steps make the cache php-deps, which only purge-cache.yml cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule"
+  rm "${WS}/.woodpecker/purge-cache.yml"
+  workflow keep 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Keeps it., leaves: [], keeps: [php-deps], why: {keeps: {php-deps: it stays.}}}
+  - name: s
+    image: bash
+    commands: [true]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+}
+
+@test "makes: explain shows what each workflow makes and takes, --json carries them, paths counts their files" {
+  # Issue: #52
+  made_things
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  assert_line '  makes cache php-deps, keyed by [composer.lock](https://example.test/r/composer.lock)'
+  assert_line '    holds composer, pinned in [composer.lock](https://example.test/r/composer.lock)'
+  assert_line '    In the S3 bucket.'
+  assert_line '  makes file lemmy-server, at target/lemmy_server in the workspace, written by step cargo_build'
+  assert_line '    taken by: test'
+  assert_line '    takes php-deps: the cache cache-php makes — the tests restore the packages.'
+  assert_line '    takes lemmy-server: the file this workflow makes, written by step cargo_build — check_diesel_schema runs it.'
+  assert_line '    program composer: from the cache php-deps, no pin — the tests install with it.'
+  refute_line --partial 'takes php-deps, '
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '[.workflows[] | .ready | {makes, takes}]' <<<"${output}"
+  assert_output '[{"makes":{"caches":{"php-deps":{"holds":{"composer":"composer.lock"},"key":"composer.lock","note":"In the S3 bucket.","taken_by":["test"]}}},"takes":null},{"makes":null,"takes":null},{"makes":{"files":{"lemmy-server":{"path":"target/lemmy_server","step":"cargo_build","taken_by":["test"]}}},"takes":[{"name":"php-deps","hint":false,"made_by":{"workflow":"cache-php","kind":"cache"}},{"name":"lemmy-server","hint":false,"made_by":{"workflow":"test","kind":"file"}}]}]'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  run jq -c '[.workflows[1].ready | has("makes"), has("takes")]' <<<"${output}"
+  assert_output '[false,false]'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_line 'composer.lock'
+  refute_line --partial 'lemmy_server'
+  rm "${WS}/composer.lock"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "cache-php.yml: its ready step's makes names composer.lock, which isn't in the checkout: fix it, or add the file"
+}
+
+@test "makes: the plugin notes a name taken that a workflow makes, asks the extension a source it declares, and hands takes to no extension" {
+  # Issue: #52
+  plugin '{"takes": ["php-deps", "lemmy-server"], "makes": {"files": {"lemmy-server": {"step": "cargo_build"}}}, "programs": {"composer": {"from": "cache:php-deps"}}}'
+  assert_success
+  assert_line "ready: note: takes php-deps: one a workflow on the map makes (makes.files or makes.caches), which ready can't see from here; not checked"
+  assert_line "ready: note: takes lemmy-server: made by this workflow's steps, after ready; not checked here"
+  refute_output --partial 'program composer'
+  assert_line 'ready: test has all it needs'
+  names_ext
+  plugin '{"extension": "./ext-names", "takes": ["browsers"], "programs": {"chromium": {"from": "cache:browsers"}}, "hints": {"takes": ["cache"]}}'
+  assert_success
+  assert_line 'ready: takes browsers: the bucket has browsers'
+  assert_line 'ready: program chromium: the bucket has browsers'
+  assert_line "ready: note: takes cache: not checked: the extension (./ext-names) couldn't say whether the cache cache is there (exit status 3)"
+  refute_output --partial 'widget'
+  plugin '{"extension": "./ext-names", "takes": ["browsers-gone"]}'
+  assert_failure 1
+  assert_line 'ready: MISSING takes browsers-gone: the bucket has no browsers-gone. To fix it: Make the cache browsers-gone there (./ext-names source cache browsers-gone), or fix where the map says it comes from.'
+}
+
+@test "makes: with an extension, lint takes a source it declares, fails on one it doesn't, and explain says its sentence" {
+  # Issue: #52
+  names_ext
+  names_flow tools '      takes: [browsers]
+      programs: {chromium: {from: "cache:browsers"}}
+      why: {takes: {browsers: the tests drive them.}, programs: {chromium: the tests drive it.}}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '    takes browsers: the browsers, in the bucket — the tests drive them.'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  run jq -c '.workflows[0].ready.names.sources' <<<"${output}"
+  assert_output '{"browsers":"the browsers, in the bucket"}'
+  names_flow tools '      takes: [browserz]
+      programs: {chromium: {from: "cache:browserx"}}
+      why: {takes: {browserz: the tests drive them.}, programs: {chromium: the tests drive it.}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "tools.yml: its ready step's takes names browserz, which no workflow makes and its extension (./ext-names) doesn't declare as a source (it declares browsers, browsers-gone, cache): fix the name, or say it under makes.files or makes.caches in the workflow that makes it"
+  assert_line "tools.yml: its ready step's programs.chromium comes from the cache browserx, which no workflow makes and its extension (./ext-names) doesn't declare as a source (it declares browsers, browsers-gone, cache): fix the name, or say it under makes.caches in the workflow that fills it"
+  # An extension that doesn't say its names keeps any.
+  workflow tools 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Tests., leaves: [], extension: ./ext, takes: [anything], why: {takes: {anything: the steps use it.}}}
+  - name: test
+    image: bash
+    commands: [make test]'
+  run --separate-stderr "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
 }
 
 # containers_flow <name> <services: block> <ready settings YAML lines>: a workflow that starts

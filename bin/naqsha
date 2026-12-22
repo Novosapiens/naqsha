@@ -48,7 +48,8 @@
 # docker), and the builder of each image makes names (the first on its list that works here,
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
 # extension's to say), and reaches on GitHub (the token reaches the repo with its access, asked of
-# GitHub's API). options, uses, leaves, keeps, cleans and alone are said on the map, as is a
+# GitHub's API). options, uses, leaves, keeps, cleans, alone and takes are said on the map (a
+# name taken that the extension declares under sources is asked of it), as is a
 # service by a bare name that is a container the workflow starts (its own services:): Woodpecker
 # starts it with the steps, after ready, so it is noted. Every other kind, a service or image given
 # by a bare name, and a place reached that isn't on GitHub, is the extension's: the command the
@@ -72,8 +73,9 @@
 #                         name, with a note from lint
 #   <extension> source <kind> <name>
 #                         (optional) whether a source only it knows is there (a program from
-#                         image:<name> it declares under images): exits 0 when it is, 1 when it
-#                         isn't, with a line saying why; any other exit is a note; each secret is in
+#                         image:<name> it declares under images; a name taken, or a program from
+#                         cache:<name>, it declares under sources, as cache): exits 0 when it is, 1
+#                         when it isn't, with a line saying why; any other exit is a note; each secret is in
 #                         its environment
 # Exits 2 for settings it can't read, or a tool it can't run (yq to read the files, jsonschema to
 # check them against the schema). It uses bash, jq, git and curl.
@@ -244,7 +246,7 @@ NQ_JQ='
   # nq_source_text: where a check'"'"'s program comes from ({program, source, ...}), in words.
   def nq_source_text: if .source == "programs" then
       (.from | if type != "string" then "on its programs" elif startswith("image:") then "from the image \(ltrimstr("image:"))"
-        elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)
+        elif startswith("cache:") then "from the cache \(ltrimstr("cache:"))" elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)
       + (if .pin then ", pinned in \(.pin)" else "" end) + (if .fallback then ", else from \(.fallback)" else "" end)
       + (if .hint then " (a hint)" else "" end)
     elif .source == "runs" then "a file its step runs, \(.path)"
@@ -305,7 +307,7 @@ NQ_JQ='
   # moves (latest, next, nightly, edge).
   def nq_fixed_ref: test("@") or ((split("/") | last | split(":")) as $t
     | ($t | length) > 1 and ($t[-1] | IN("latest", "next", "nightly", "edge") | not));
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules, .checks, .stage)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules, .checks, .stage)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | if (.reaches | type) == "object" then .reaches |= with_entries(select(.key | nq_reach_kind == "other")) else . end
@@ -337,7 +339,23 @@ NQ_JQ='
   def nq_files: (., .hints // {}) | (.configs // {} | .[] | if type == "array" then .[] else . end),
     (.files // [] | .[]), (.settings // {} | .file, .schema), (.programs // {} | objects | .[] | objects | .pin),
     (.reaches // {} | objects | keys[] | select(nq_reach_kind == "file") | split("#")[0]) | strings;
-  def nq_made_files: .makes.images // {} | objects | .[] | .build, .test, (.holds // {} | .[]) | strings;
+  def nq_made_files: .makes // {} | objects
+    | (.images // {} | objects | .[] | objects | .build, .test, (.holds // {} | objects | .[])),
+      (.files, .caches | objects | .[] | objects | (.holds // {} | objects | .[]), .key) | strings;
+  # nq_things: of every workflow ({file, doc}), each file and cache its ready step makes
+  # (makes.files, makes.caches), as [{file, workflow, kind (file or cache), name, spec}].
+  def nq_things: [.[] | select(.unreadable | not) | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {} | .makes // {} | objects) as $m
+    | ("files", "caches") as $k | $m[$k] // {} | objects | to_entries[]
+    | {file: $f, workflow: ($f | sub("\\.ya?ml$"; "")), kind: ($k | rtrimstr("s")), name: .key,
+       spec: (.value | if type == "object" then . else {} end)}];
+  # nq_takers: of every workflow ({file, doc}), each name its ready step takes, at the top or under
+  # hints, as [{file, workflow, name, hint}].
+  def nq_takers: [.[] | select(.unreadable | not) | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
+    | ({at: $r, hint: false}, {at: ($r.hints // {}), hint: true}) | .hint as $h | .at | objects
+    | .takes // [] | arrays | .[] | strings
+    | {file: $f, workflow: ($f | sub("\\.ya?ml$"; "")), name: ., hint: $h}];
   def nq_hop: capture("^(?<file>[^:]+?)(: (?<name>.+))?$");
   def nq_rule_files: .rules // [] | arrays | .[] | objects | .by | strings | select(. != "none") | nq_hop.file;
   def nq_cmd_words: [(.commands // []) | if type == "array" then .[] else . end | strings
@@ -757,22 +775,41 @@ nq_ext_source() {
 
 # nq_part_sources <root> <settings> <needs>: in one part of the settings, each source only the
 # extension knows, asked of it (nq_ext_source): a program from image:<bare name> that this
-# workflow doesn't make and the extension declares under images. A source it doesn't declare, or
-# an extension that doesn't say its names, is left as before.
+# workflow doesn't make and the extension declares under images; a program from cache:<name>, or a
+# name the steps take (takes), that this workflow doesn't make and the extension declares under
+# sources, as a cache. A source it doesn't declare, or an extension that doesn't say its names, is
+# left as before; a name taken that it doesn't declare is noted, as one a workflow makes, which
+# ready can't see from here.
 nq_part_sources() {
-  local root=$1 settings=$2 needs=$3 ext item name
+  local root=$1 settings=$2 needs=$3 ext kind item name here place
   ext=$(jq -r '.extension // ""' <<<"${settings}")
-  [[ -n ${ext} ]] || return 0
-  while IFS=$'\t' read -r item name; do
-    [[ -n ${item} ]] || continue
-    nq_names_load "${root}" "${ext}"
-    if jq -e --arg e "${ext}" --arg i "${name}" '.[$e].images // {} | has($i)' <<<"${NQ_NAMES}" >/dev/null; then
-      nq_ext_source "${root}" "${ext}" "${settings}" image "${name}" "program ${item}"
+  while IFS=$'\t' read -r kind item name here; do
+    [[ -n ${kind} ]] || continue
+    if [[ ${here} == here ]]; then
+      echo "ready: note: ${item}: made by this workflow's steps, after ready; not checked here"
+      continue
     fi
-  done < <(jq -r --argjson s "${settings}" "${NQ_JQ}"' ($s.makes.images // {} | objects | keys) as $made
-    | .programs // {} | objects | to_entries[] | select(.value | type == "object" and (.from | type == "string" and startswith("image:")))
-    | .key as $p | .value.from | ltrimstr("image:") | select(nq_bare) | . as $i | select(any($made[]; . == $i) | not)
-    | "\($p)\t\($i)"' <<<"${needs}" || true)
+    place=sources
+    [[ ${kind} != image ]] || place=images
+    if [[ -n ${ext} ]]; then
+      nq_names_load "${root}" "${ext}"
+      if jq -e --arg e "${ext}" --arg k "${place}" --arg i "${name}" '.[$e][$k] // {} | has($i)' <<<"${NQ_NAMES}" >/dev/null; then
+        nq_ext_source "${root}" "${ext}" "${settings}" "${kind}" "${name}" "${item}"
+        continue
+      fi
+    fi
+    [[ ${item} != takes* ]] || echo "ready: note: ${item}: one a workflow on the map makes (makes.files or makes.caches), which ready can't see from here; not checked"
+  done < <(jq -r --argjson s "${settings}" "${NQ_JQ}"' ($s.makes // {} | objects) as $m
+    | ($m.images // {} | objects | keys) as $mi | ($m.caches // {} | objects | keys) as $mc
+    | [$m.files, $m.caches | objects | keys[]] as $mt
+    | (.programs // {} | objects | to_entries[] | select(.value | type == "object" and (.from | type == "string"))
+        | .key as $p | .value.from
+        | (select(startswith("image:")) | ltrimstr("image:") | select(nq_bare) | . as $i | select(any($mi[]; . == $i) | not)
+            | "image\tprogram \($p)\t\($i)"),
+          (select(startswith("cache:")) | ltrimstr("cache:") | . as $i | select(any($mc[]; . == $i) | not)
+            | "cache\tprogram \($p)\t\($i)")),
+      (.takes // [] | arrays | .[] | strings | . as $x
+        | "cache\ttakes \($x)\t\($x)\(if any($mt[]; . == $x) then "\there" else "" end)")' <<<"${needs}" || true)
 }
 
 # nq_answers <url>: whether the site answers: any HTTP status but none and 5xx. Its status is in
@@ -1299,7 +1336,8 @@ nq_lint() {
       | {file: $f, cron: ($d | cron), has: ($s[0].settings // {} | has("leaves")),
          leaves: ($s[0].settings // {} | names("leaves")),
          keeps: ($s[0].settings // {} | names("keeps")),
-         cleans: ($s[0].settings // {} | names("cleans"))}] as $w
+         cleans: ($s[0].settings // {} | names("cleans")),
+         made: ($s[0].settings // {} | .makes // {} | objects | .caches // {} | objects | keys)}] as $w
     | def keepers($x): [$w[] | select(any(.keeps[]; . == $x)) | .file];
     ($w[] | select(.has | not)
         | "\(.file): its ready step doesn'"'"'t say what its steps leave behind: add leaves, [] when they leave nothing, else each thing, with a workflow that cleans it"),
@@ -1310,9 +1348,15 @@ nq_lint() {
           elif $by == [] then "\($f): its steps leave \($x), which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
           elif any($by[]; .file == $f or .cron) then empty
           else "\($f): its steps leave \($x), which only \([$by[].file] | join(", ")) cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule" end),
+      ($w[] | .file as $f | (.made - .leaves)[] | . as $x
+        | [$w[] | select(any(.cleans[]; . == $x))] as $by
+        | if keepers($x) != [] then empty
+          elif $by == [] then "\($f): its steps make the cache \($x), which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
+          elif any($by[]; .file == $f or .cron) then empty
+          else "\($f): its steps make the cache \($x), which only \([$by[].file] | join(", ")) cleans, on no cron: give that workflow a cron event, so it is cleared on a schedule" end),
       ($w[] | .file as $f | .cleans[] | . as $x | keepers($x) as $k
         | if $k != [] then "\($f): its ready step cleans \($x), which \($k | join(", ")) keeps on purpose: take it off cleans, or off keeps"
-          elif any($w[]; any(.leaves[]; . == $x)) then empty
+          elif any($w[]; any(.leaves[], .made[]; . == $x)) then empty
           else "\($f): its ready step cleans \($x), which no workflow leaves: take it off cleans, or add it to the leaves of the workflow that makes it" end)' <<<"${flows}" || true)
   # runs: the chain each step goes through holds: each hop's file is there and its name in it, the
   # step's commands name the first, and each hop's file names the next. A step with no commands is a
@@ -1439,6 +1483,34 @@ nq_lint() {
       ($r.makes.images // {} | objects | to_entries[] | .key as $i | .value | objects | .builder // [] | arrays | .[] | strings
         | select(. != "native" and (startswith("step:") | not)) | . as $b | select($n.builders | has($b) | not)
         | "\($f): the image \($i) may be built by \($b), which its extension (\($e)) doesn'"'"'t declare as a builder (\(declared($n; "builders"; "builders"))): fix the name, or take \($b) off its builder list")' <<<"${flows}" || true)
+  # makes files and caches: each is made by one workflow, under a name of its own; a file's step is
+  # a step after ready. A name a ready step takes, and a cache a program comes from, is one a
+  # workflow makes, or a source the extension declares (one that doesn't say its names keeps any).
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' nq_things as $made
+    | [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, after: [$s[1:][].name], r: ($s[0].settings // {})}] as $w
+    | def declared($n): $n.sources | keys | if . == [] then "it declares no sources" else "it declares \(join(", "))" end;
+      ($made | group_by(.name)[] | select(length > 1)
+        | if (map(.file) | unique | length) > 1
+          then "\(.[0].name): made by more than one workflow (\(map(.file) | unique | join(", "))): one makes it, the others take it (takes)"
+          else "\(.[0].file): its ready step'"'"'s makes names \(.[0].name) under both files and caches: give each its own name" end),
+      ($made[] | select(.kind == "file") | . as $t | .spec.step | strings | . as $n
+        | first($w[] | select(.file == $t.file)) | select(any(.after[]; . == $n) | not)
+        | "\($t.file): its ready step'"'"'s makes.files.\($t.name) is written by step \($n), which no step after ready is: name one of \(.after | join(", "))"),
+      ($w[] | .file as $f | .r as $r | ($r.extension // "" | tostring) as $e
+        | ($names[$e] // null) as $n | select($e == "" or ($n | type) == "object")
+        | ([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
+        | ($p.takes // [] | arrays | .[] | strings | . as $x
+            | select(any($made[]; .name == $x) | not) | select($n.sources // {} | has($x) | not)
+            | if $e == "" then "\($f): its ready step'"'"'s \($in)takes names \($x), which no workflow makes: say it under makes.files or makes.caches in the workflow that makes it, or fix the name"
+              else "\($f): its ready step'"'"'s \($in)takes names \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as a source (\(declared($n))): fix the name, or say it under makes.files or makes.caches in the workflow that makes it" end),
+          ($p.programs // {} | objects | to_entries[] | .key as $q | .value | objects | .from | strings | select(startswith("cache:"))
+            | ltrimstr("cache:") | . as $x
+            | select(any($made[]; .kind == "cache" and .name == $x) | not) | select($n.sources // {} | has($x) | not)
+            | if $e == "" then "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the cache \($x), which no workflow makes: say it under makes.caches in the workflow that fills it, or fix the program'"'"'s from"
+              else "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the cache \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as a source (\(declared($n))): fix the name, or say it under makes.caches in the workflow that fills it" end))' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
@@ -1450,7 +1522,7 @@ nq_lint() {
   # but a project starting its map needn't fail on it.
   while IFS= read -r line; do
     [[ -n ${line} ]] && problems+=("${line}")
-  done < <(jq -r "${NQ_JQ}"' [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+  done < <(jq -r "${NQ_JQ}"' nq_things as $things | [.[] | .file as $f | (.doc // {} | nq_steps) as $s
       | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, r: ($s[0].settings // {})}] as $w
     | [$w[] | .file as $f | .r.makes.images // {} | objects | to_entries[]
         | {file: $f, name: .key, holds: (.value | objects | .holds // {} | objects | keys)}] as $made
@@ -1459,6 +1531,9 @@ nq_lint() {
     | if startswith("image:") then ltrimstr("image:") as $i | select($i | nq_bare)
         | first($made[] | select(.name == $i)) // empty | select(any(.holds[]; . == $p) | not)
         | "\($f): its ready step'"'"'s program \($p) comes from the image \($i), whose holds (makes.images.\($i) in \(.file)) doesn'"'"'t list \($p): add it there, or fix the program'"'"'s from"
+      elif startswith("cache:") then ltrimstr("cache:") as $c
+        | first($things[] | select(.kind == "cache" and .name == $c)) // empty | select(.spec.holds // {} | objects | has($p) | not)
+        | "\($f): its ready step'"'"'s program \($p) comes from the cache \($c), whose holds (makes.caches.\($c) in \(.file)) doesn'"'"'t list \($p): add it there, or fix the program'"'"'s from"
       elif . == "checkout" or startswith("https://") then empty
       else . as $x | select(any($names[]; . == $x) | not)
         | "\($f): its ready step'"'"'s program \($p) comes from \($x), which isn'"'"'t a program on its list: add \($x) to programs, or fix the program'"'"'s from" end' <<<"${flows}" || true)
@@ -1472,7 +1547,7 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | (., .hints // {})
     | (.programs // {} | objects | to_entries[] | select(.value | type == "object") | .key as $p | .value
-        | (select(.pin == null and (.from | type == "string" and (. == "checkout" or startswith("image:")) | not))
+        | (select(.pin == null and (.from | type == "string" and (. == "checkout" or startswith("image:") or startswith("cache:")) | not))
             | "\($f): warning: its ready step'"'"'s program \($p) has no pin, so the steps may get another version of it any day: add pin, the file that pins its version"),
           (.from | strings | select(startswith("image:")) | ltrimstr("image:") | select((nq_bare or nq_fixed_ref) | not)
             | "\($f): warning: its ready step'"'"'s program \($p) comes from the image \(.), which has no fixed tag or digest, so what it holds may change any day: give it a version tag or a digest")),
@@ -1692,7 +1767,8 @@ nq_base() {
 # links' base ($base). A secret written into the file as a value is said only to be set there. A
 # ready step's does is said, and each of its needs with its reason (null when it has none).
 NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
-  {base: $base, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
+  nq_things as $things | nq_takers as $takers
+  | {base: $base, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
    workflows: [.[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
     | ($s != [] and ($s[0] | nq_is_ready)) as $ready
     | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: (($d.skip_clone // false) != true),
@@ -1717,7 +1793,15 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
              {names: {services: used("services"; [$r | (., .hints // {}) | .services // [] | arrays | .[] | strings | select(nq_bare)]),
                images: used("images"; [$r | (., .hints // {}) | (.images // [] | arrays | .[] | strings | select(nq_bare)),
                  (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("image:")) | ltrimstr("image:") | select(nq_bare))]),
-               builders: used("builders"; [$r.makes.images // {} | objects | .[] | objects | .builder // [] | arrays | .[] | strings])}}] | .[0] // {})
+               builders: used("builders"; [$r.makes.images // {} | objects | .[] | objects | .builder // [] | arrays | .[] | strings])}
+               + (used("sources"; [$r | (., .hints // {}) | (.takes // [] | arrays | .[] | strings),
+                   (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("cache:")) | ltrimstr("cache:"))])
+                 | if . == {} then {} else {sources: .} end)}] | .[0] // {})
+         + ([$things[] | select(.file == $f)] | if . == [] then {} else
+             {makes: (group_by(.kind) | map({key: "\(.[0].kind)s", value: (map({key: .name, value: (.spec + {taken_by: (.name as $x
+               | [$takers[] | select(.name == $x) | .workflow] | unique)})}) | from_entries)}) | from_entries)} end)
+         + ([$takers[] | select(.file == $f)] | if . == [] then {} else
+             {takes: map(.name as $x | {name: .name, hint: .hint, made_by: (first($things[] | select(.name == $x) | {workflow, kind}) // null)})} end)
          else null end)}
       + (($d | nq_containers) as $c | if $c == [] then {} else
           {containers: [($s != [] and ($s[0] | nq_is_ready)) as $ready | ($s[0].settings // {} | nq_listed) as $l
@@ -1734,7 +1818,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   # of its hints ($h); then a line with its reason for each of the others (the extension'"'"'s kinds,
   # uses, leaves, cleans and alone, a service or image given by a bare name). keeps has its own line,
   # apart from what is left; reaches, a line for each place, with its access and token.
-  def kinds($r; $h; $c):
+  def kinds($r; $h; $c; $f):
     (if $h then " (the steps run without it)" else "" end) as $w
     | (if $h then ["hints"] else [] end) as $at
     | (if $h then ($r.hints // {}) else $r end) as $n
@@ -1750,13 +1834,18 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
       ($n.programs // {} | objects | to_entries[] | .key as $p | .value | objects
         | "program \($p): \(.from | strings | if startswith("image:") then "from the image \(ltrimstr("image:"))"
+            elif startswith("cache:") then "from the cache \(ltrimstr("cache:"))"
             elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)\(
             if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
             if .fallback then ", else from \(.fallback)" else "" end)\($w)\(because($r; $at + ["programs", $p]))"),
       ($n.reaches // {} | objects | to_entries[] | .key as $k | .value | objects
         | "reaches \($k)\($k | nq_reach_kind | if . == "self" then " (this repo)"
             elif . == "file" then " (the repo \($k | split("#")[0])'"'"'s \($k | split("#")[1]) line names)" else "" end): \(.access), with the token \(.token)\($w)\(because($r; $at + ["reaches", $k]))"),
-      (($n | del(.reaches, .keeps, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
+      ($n.takes // [] | arrays | .[] | strings | . as $x | first($things[] | select(.name == $x)) // null
+        | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
+            elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
+            else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))"),
+      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -1796,6 +1885,14 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
          ($m.test // empty | "line\t    checked by \(link(.))"),
          ($m.note // empty | "line\t    \(.)")
      else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $things[] | select(.file == $f) | .spec as $m | .name as $x
+       | "line\t  makes \(.kind) \($x)\(if ($m.path | type) == "string" then ", at \($m.path) in the workspace" else "" end)\(
+           if ($m.step | type) == "string" then ", written by step \($m.step)" else "" end)\(
+           if ($m.key | type) == "string" then ", keyed by \(link($m.key))" else "" end)",
+         ($m.holds // {} | objects | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
+         ($m.note // empty | "line\t    \(.)"),
+         ([$takers[] | select(.name == $x) | .workflow] | unique | if . == [] then "line\t    taken by no workflow on the map" else "line\t    taken by: \(join(", "))" end)
+     else empty end),
     (($d | nq_when_items) as $w | ($d | nq_trigger_of) as $t
      | (if $w == [] then "line\t  runs on every event, on every change (it has no when)"
         else $w[] | "line\t  runs on \(nq_runs_on)" end),
@@ -1816,8 +1913,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
          ($r.secrets // {} | to_entries[]
            | "line\t    secret \(.key)\(if (.value | type) == "object" then ", Woodpecker'"'"'s \(.value.from_secret)" else "" end)\(because($r; ["secrets", .key]))"),
          ($r.settings // empty | "line\t    settings from \(link(.file))\(if .schema then ", defaults from \(link(.schema))" else "" end), as \(.to // ".naqsha/settings.json"): \(.keys | join(", "))\(because($r; ["settings"]))"),
-         (kinds($r; false; $c) | "line\t    \(.)"),
-         (kinds($r; true; $c) | "line\t    \(.)"),
+         (kinds($r; false; $c; $f) | "line\t    \(.)"),
+         (kinds($r; true; $c; $f) | "line\t    \(.)"),
          (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | nq_drop_services([$c[].name]) | tojson)" else empty end)
      else "line\t  lists no needs: it has no ready step" end)'
 
@@ -1892,7 +1989,7 @@ AGENTS
 
 # nq_explain <dir> [--base <url>] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false checks=false root flows unread rc=0 kind text more ext listed cf
+  local dir=.woodpecker base="" based=false json=false checks=false root flows unread rc=0 kind text more ext listed cf made
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
@@ -1926,6 +2023,7 @@ nq_explain() {
     jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
     return "${rc}"
   fi
+  made=$(jq -c "${NQ_JQ}"' {things: nq_things, takers: nq_takers}' <<<"${flows}") || return
   while IFS=$'\t' read -r kind text more; do
     case ${kind} in
       line) printf '%s\n' "${text}" ;;
@@ -1935,7 +2033,9 @@ nq_explain() {
           || echo "    (the extension, ${ext}, couldn't explain its needs)" ;;
       *) ;;
     esac
-  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" ".[] | select(.unreadable | not) | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
+  done < <(jq -r --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" \
+    --argjson things "$(jq -c .things <<<"${made}")" --argjson takers "$(jq -c .takers <<<"${made}")" \
+    ".[] | select(.unreadable | not) | ${NQ_EXPLAIN_JQ}" <<<"${flows}" || true)
   return "${rc}"
 }
 
