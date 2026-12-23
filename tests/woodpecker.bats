@@ -171,6 +171,33 @@ woodpecker() {
   refute_output --partial 'after ran'
 }
 
+# bats test_tags=issue:85
+@test "Woodpecker's step after ready checks only the files its check's list holds, the changed ones still in the checkout" {
+  printf 'echo a\n' >"${WS}/a.sh"
+  printf 'echo b\n' >"${WS}/b.sh"
+  git -C "${WS}" add a.sh b.sh
+  git -C "${WS}" -c user.name=t -c user.email=t@t commit -q -m scripts
+  printf '%s\n' 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      checks:
+        sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}
+  - name: lint
+    image: bash
+    commands:
+      - jq -r ".checks.sh.list // empty | .[] | \"lint gets \(.)\"" .naqsha/settings.json' >"${WS}/.woodpecker/w.yml"
+  printf '{}\n' >"${BATS_TEST_TMPDIR}/secrets.yml"
+  cd "${WS}" || return 1
+  run woodpecker-cli exec --backend-engine local --secrets-file "${BATS_TEST_TMPDIR}/secrets.yml" \
+    --pipeline-changed-files '["a.sh","gone.sh"]' .woodpecker/w.yml
+  assert_success
+  assert_output --partial 'ready: check sh gets 1 of the changed files that are in the checkout (list)'
+  assert_output --partial 'lint gets a.sh'
+  refute_output --partial 'lint gets b.sh'
+  refute_output --partial 'lint gets gone.sh'
+}
+
 @test "Woodpecker hands the plugin does and why, which it takes as the map's, and runs the steps after it" {
   woodpecker 'steps:
   - name: ready
