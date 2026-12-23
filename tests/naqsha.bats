@@ -3523,3 +3523,82 @@ X
   run bash -c '"$1" explain --json "$2" | jq -c "[.workflows[0].ready | .settings.services, (.needs[] | select(.path[0] == \"services\"))]"' _ "${NQ}" "${WS}/.woodpecker"
   assert_output '[[{"secret":"ROCKETCHAT_WEBHOOK"}],{"need":"services[\"secret:ROCKETCHAT_WEBHOOK\"]","path":["services","secret:ROCKETCHAT_WEBHOOK"],"why":"The steps post the result to Rocket.Chat."}]'
 }
+
+# cost_section [<readme>]: the README's section "What a run's work costs", to the next section.
+cost_section() { sed -n "/^## What a run's work costs/,/^## /p" "${1:-${NAQSHA_ROOT}/README.md}" | sed '$d'; }
+
+# cost_settings [<readme>]: each setting the section's table names, a line each, as written.
+cost_settings() {
+  cost_section "$@" | grep '^| ' | grep -v '^| Kind of cost \|^| ---' | awk -F'|' '{print $3}' \
+    | grep -o '`[^`]*`' | tr -d '`'
+}
+
+# not_in_schema: each setting path on stdin (`<name>` for a key the project chooses) that the
+# schema naqsha prints has no place for, a line each.
+not_in_schema() {
+  local schema path
+  schema=$("${NQ}" schema)
+  while IFS= read -r path; do
+    jq -e --arg path "${path}" '. as $root
+      | def deref: if type == "object" and has("$ref") then . as $n | $root | getpath($n["$ref"] | ltrimstr("#/") | split("/")) else null end;
+        def step($k): if type != "object" then null
+          elif $k == "<name>" then .additionalProperties
+          else (.properties[$k]? // (deref | .properties[$k]?)) end;
+        reduce ($path | split(".")[]) as $k ($root; if . == null then null else step($k) end)
+      | type == "object"' <<<"${schema}" >/dev/null || printf '%s\n' "${path}"
+  done
+}
+
+# bats test_tags=issue:79
+@test "costs: the README's table has a row for each of the eight kinds of cost" {
+  run bash -c 'grep "^| " | grep -v "^| Kind of cost \|^| ---" | cut -d"|" -f2 | sed "s/^ *//;s/ *$//"' < <(cost_section)
+  assert_output 'Getting the repo
+Getting programs and images
+Starting things
+How much a check covers
+When a check runs
+Reusing results
+Moving work to another machine
+Skipping work nothing needs'
+}
+
+# bats test_tags=issue:79
+@test "costs: each setting the table names is one the schema has, and one it doesn't have is named" {
+  run cost_settings
+  assert_success
+  assert_line 'programs.<name>.from'
+  assert_line 'checks.<name>.files'
+  run not_in_schema < <(cost_settings)
+  assert_output ''
+  # A README whose table names a setting the schema doesn't have fails, naming it.
+  sed 's/\[`alone`\](#settings)/[`alone`](#settings), [`checks.<name>.reuses`](#settings)/' "${NAQSHA_ROOT}/README.md" >"${BATS_TEST_TMPDIR}/README.md"
+  run not_in_schema < <(cost_settings "${BATS_TEST_TMPDIR}/README.md")
+  assert_output 'checks.<name>.reuses'
+}
+
+# bats test_tags=issue:79
+@test "costs: each row links each setting to its section, and each link is a heading of the README" {
+  local row anchor anchors
+  while IFS= read -r row; do
+    [[ $(grep -o '\[`[^`]*`\](#[^)]*)' <<<"${row}" | wc -l) -eq $(grep -o '`[^`]*`' <<<"$(cut -d'|' -f3 <<<"${row}")" | wc -l) ]] \
+      || fail "a setting in this row has no link to its section: ${row}"
+  done < <(cost_section | grep '^| ' | grep -v '^| Kind of cost \|^| ---')
+  anchors=$(grep '^#\{1,6\} ' "${NAQSHA_ROOT}/README.md" | sed 's/^#* //' | tr '[:upper:]' '[:lower:]' | tr -d '`' | sed 's/[^a-z0-9 _-]//g; s/ /-/g')
+  while IFS= read -r anchor; do
+    grep -qxF "${anchor}" <<<"${anchors}" || fail "the link #${anchor} is no heading of the README"
+  done < <(cost_section | grep -o '](#[^)]*)' | sed 's/^](#//; s/)$//')
+}
+
+# bats test_tags=issue:79
+@test "costs: the same work said two ways passes lint as written, each example on its own" {
+  local n
+  for n in 1 2 3; do
+    rm -rf "${WS}/.woodpecker"
+    mkdir -p "${WS}/.woodpecker"
+    cost_section | awk -v n="${n}" '/^```yaml/ { i++; on = 1; next } /^```/ { on = 0 } on && i == n' >"${WS}/.woodpecker/lint.yml"
+    grep -q '^      does: ' "${WS}/.woodpecker/lint.yml" || fail "no example ${n} in the section"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_success
+    assert_output --partial 'naqsha lint: 1 ready steps, all as the schema says'
+  done
+}
