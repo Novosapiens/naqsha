@@ -360,6 +360,134 @@ steps:
   assert_line '    service https://ci.example.test/api'
 }
 
+# cloned <name> <clone step lines> [<workflow lines>]: a workflow that clones with its own
+# program: <workflow lines> (skip_clone: true when not given), the clone step, then a ready step
+# whose clone setting names step:clone and whose needs read the checkout, then the test step.
+cloned() {
+  workflow "$1" "${3-skip_clone: true}
+steps:
+$2
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      clone: step:clone
+      configs: {bazel: .bazelrc}
+      files: [.bazelrc]
+      history: full
+      extension: ./ext
+      reaches: {\"repos.env#E2E_REPO\": {access: read}}
+      checks: {build: {does: Builds it., step: test, tool: bazel, files: every}}
+      why:
+        configs: {bazel: Bazel builds the tests.}
+        files: {.bazelrc: the tests read it.}
+        history: the tests compare the change with main.
+        reaches: {\"repos.env#E2E_REPO\": the tests read it.}
+  - name: test
+    image: bash
+    commands: [bazel test //...]"
+  printf 'E2E_REPO=o/e2e\n' >"${WS}/repos.env"
+}
+
+# bats test_tags=issue:75
+@test "clone step: a workflow that clones with its own program before ready passes lint, its needs read the checkout, and its checks are on the map" {
+  cloned test '  - name: clone
+    image: neev-clone
+    settings: {depth: 0}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  refute_output --partial 'has no clone'
+  refute_output --partial 'has no ready step first'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .workflow]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_success
+  assert_output '["build","test"]'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  steps: clone, ready, test'
+  assert_line '  clone: step clone, the plugin neev-clone, before ready'
+  refute_line --partial 'has no clone'
+}
+
+# bats test_tags=issue:75
+@test "clone step: the map says each workflow's clone: the clone step's image, Woodpecker's, or none" {
+  cloned own '  - name: clone
+    image: neev-clone'
+  workflow plain 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow gate 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Passes., leaves: []}
+  - {name: passed, image: bash, commands: [echo ok]}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  clone: step clone, the plugin neev-clone, before ready'
+  assert_line "  clone: Woodpecker's"
+  assert_line '  clone: none'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | [.workflow, .clone, .clone_step, .ready.before]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_success
+  assert_output '["gate",false,null,["passed"]]
+["own",true,{"name":"clone","image":"neev-clone"},["test"]]
+["plain",true,null,["a"]]'
+}
+
+# bats test_tags=issue:75
+@test "clone step: lint fails on one that isn't first, has commands, has no image, names no step, or is in a workflow without skip_clone" {
+  workflow late 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: "step:clone"}
+  - {name: clone, image: neev-clone}
+  - {name: a, image: bash, commands: [echo a]}'
+  cloned cmds '  - name: clone
+    image: alpine:3.20
+    commands: [git fetch]'
+  cloned bare '  - name: clone
+    settings: {depth: 0}'
+  cloned twice '  - name: clone
+    image: neev-clone' 'when: {event: push}'
+  workflow none 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: "step:fetch"}
+  - {name: a, image: bash, commands: [echo a]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "late.yml: its ready step's clone names step:clone, which isn't the workflow's first step, right before ready: put clone first and ready second"
+  assert_line "cmds.yml: its clone step clone has commands or an entrypoint: a clone step is a plugin step (an image and settings, no commands): run the clone program as the image itself"
+  assert_line "bare.yml: its clone step clone has no image: a clone step is a plugin step, whose image is the program that clones: give it one"
+  assert_line "twice.yml: its ready step's clone names step:clone, but the workflow doesn't set skip_clone: true, so Woodpecker clones it too: set skip_clone: true, or take clone off"
+  assert_line "none.yml: its ready step's clone names step:fetch, which no step is: name the step that clones, or take clone off"
+  # Each named clone step is skipped first, so ready is still first in those workflows.
+  refute_line --regexp '^(cmds|bare|twice)\.yml: has no ready step first'
+  refute_line --regexp '^(cmds|bare|twice)\.yml: has no clone'
+}
+
+# bats test_tags=issue:75
+@test "clone step: a step before ready that its clone setting doesn't name still fails as no ready step first" {
+  workflow gate 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs it.
+      leaves: []
+      files: [.bazelrc]
+      why: {files: {.bazelrc: it reads it.}}
+  - {name: a, image: bash, commands: [echo a]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp '^gate\.yml: has no ready step first: .*clone: step:<name>\)$'
+}
+
 @test "lint fails on a setting the schema doesn't know, naming its workflow" {
   workflow test 'steps:
   - name: ready
