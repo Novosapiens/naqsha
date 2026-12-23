@@ -164,6 +164,107 @@ Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a li
 So an item with a comma in a top-level list (`files: ["a,b.txt"]`) would reach the plugin as two, and `lint` fails on one; inside a map (`configs`, `hints`) a comma is kept.
 The plugin reads them back by the schema, and refuses a setting it doesn't know.
 
+## What a run's work costs
+
+This table is a reference: for each kind of cost a run's work has, the settings that say it, and one speed-up a project can say with them.
+A project looks up a speed-up it made, to say it on the map, or one it could copy.
+The second column names each setting by its path in the schema, with `<name>` for a key the project chooses.
+
+| Kind of cost | Said with | A speed-up said with them | Not said yet |
+| --- | --- | --- | --- |
+| Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
+| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | Which steps use a program, whether it is built from source, and what keys an image |
+| Starting things | [`services`](#service-containers) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | A slow program started once a run, not once a step |
+| How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}` | Handing each check its list of files |
+| When a check runs | [`stage`](#stages-and-events), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | A stage for one check, apart from its workflow's |
+| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, where a cache is kept, and a check that reuses its last results |
+| Moving work to another machine | [`uses`](#settings), [`alone`](#settings) | The tests are spread over two runners: `uses: {runners: 2}` | What a step sends to another machine |
+| Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
+
+### The same work, said two ways
+
+Two workflows that do the same work in different ways say it in the same words, so the map shows what differs.
+
+The first workflow gets ShellCheck from the step's image, and checks the files a change touched:
+
+```yaml
+# .woodpecker/lint.yml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Finds mistakes in the shell scripts a change touched.
+      stage: pull-request
+      images: [koalaman/shellcheck-alpine:v0.10.0]
+      programs:
+        shellcheck: {from: "image:koalaman/shellcheck-alpine:v0.10.0"}
+      checks:
+        shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, files: changed}
+      leaves: []
+      why:
+        images: {"koalaman/shellcheck-alpine:v0.10.0": The lint step starts from ShellCheck's image.}
+        programs: {shellcheck: The lint step runs ShellCheck.}
+  - name: lint
+    image: koalaman/shellcheck-alpine:v0.10.0
+    commands: [shellcheck ci/*.sh]
+```
+
+The second downloads ShellCheck while the step runs.
+Only `programs` differs, so the map shows the download:
+
+```yaml
+# .woodpecker/lint.yml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Finds mistakes in the shell scripts a change touched.
+      stage: pull-request
+      programs:
+        shellcheck:
+          from: "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz"
+          pin: .woodpecker/lint.yml
+      checks:
+        shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, files: changed}
+      leaves: []
+      why:
+        programs: {shellcheck: The lint step runs ShellCheck.}
+  - name: lint
+    image: alpine:3.20
+    commands:
+      - wget -qO- https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz | tar -xJ
+      - ./shellcheck-v0.10.0/shellcheck ci/*.sh
+```
+
+Its `pin` is the workflow's own file, as the URL in it says the version.
+
+A third checks every file, not the changed ones.
+Against the first workflow, only the check's `files` differs:
+
+```yaml
+# .woodpecker/lint.yml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Finds mistakes in every shell script.
+      stage: pull-request
+      images: [koalaman/shellcheck-alpine:v0.10.0]
+      programs:
+        shellcheck: {from: "image:koalaman/shellcheck-alpine:v0.10.0"}
+      checks:
+        shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, files: every}
+      leaves: []
+      why:
+        images: {"koalaman/shellcheck-alpine:v0.10.0": The lint step starts from ShellCheck's image.}
+        programs: {shellcheck: The lint step runs ShellCheck.}
+  - name: lint
+    image: koalaman/shellcheck-alpine:v0.10.0
+    commands: [shellcheck ci/*.sh]
+```
+
+So `naqsha explain --checks` says, for each, where ShellCheck comes from and which files it gets.
+
 ## Service containers
 
 A workflow's own `services:` block starts containers beside its steps: a database, a cache, a mail server.
