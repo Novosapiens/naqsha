@@ -155,8 +155,8 @@ Every workflow with steps has a `ready` step first, with a clone or without one,
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, and its check; [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
-| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below) |
-| `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing: the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
+| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
+| `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
 | `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only` | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); `lint` fails on a name the extension doesn't declare, and on `only` with no extension |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
@@ -690,7 +690,96 @@ A check's program is accounted for when it is:
 `naqsha lint` warns on each other one, naming the workflow, the check and the program, so the map can't show a step that fetches nothing while its checks fetch many programs.
 It is a warning, so each map that has `checks` doesn't fail at once; `naqsha lint --strict` fails on it.
 
-Nothing checks yet that the steps run what `checks` says, or a `fix`'s command, and the steps aren't handed it.
+### Handing the steps their checks
+
+The ready step hands `checks` and `stage` to the steps after it, in the file it writes the settings to (the settings' `to`, else `.naqsha/settings.json`), beside `limits` and `builders`:
+
+```json
+{
+  "stage": ["pull-request"],
+  "checks": {
+    "shellcheck": {"does": "Finds mistakes in shell scripts.", "step": "lint", "tool": "shellcheck", "via": ["prek", "bazel"], "files": "changed"},
+    "markdown": {"does": "Holds each Markdown file to one sentence per line.", "step": "lint", "tool": "markdownlint", "files": "changed", "again": "Two pull requests may edit the same file."}
+  }
+}
+```
+
+- `checks` is as the map says it, by name.
+- `stage` is always a list, of one word too.
+- A workflow that says neither is handed neither, and no file is written for it.
+- The ready step checks nothing of them.
+
+So a step takes what to run from the map, and doesn't decide it again in a script:
+
+```bash
+jq -r '.checks | to_entries[] | select(.value.step == "lint") | .key' .naqsha/settings.json   # the checks step lint runs
+jq -r '.checks.shellcheck.files' .naqsha/settings.json                                        # the files one of them gets
+```
+
+A step under a build tool with a cache, such as Bazel, reads `checks` outside it: the script that starts the tool reads them, and turns them into the tool's targets and options.
+The settings file must not be an input of a cached action.
+If it were, each edit to the map, a reworded `does` too, would throw the cached results away.
+
+A project whose tool has its own list of checks, such as a pre-commit or prek config, keeps that list: the tool needs it, and Naqsha doesn't read it.
+A check's name is then in both, and [`naqsha ran`](#comparing-the-checks-with-what-ran) fails when the two lists differ.
+
+### Comparing the checks with what ran
+
+`checks` is what someone wrote.
+`naqsha ran` holds it to what the steps ran, so the map can't go out of date.
+
+The steps write a report: a line for each check, its fields separated by tabs.
+
+| Line | What it says |
+| --- | --- |
+| `ran<TAB><check>` | The check ran, whatever it found. A third field may say what it ran on, for whoever reads the log; it isn't compared |
+| `skipped<TAB><check><TAB><why>` | The check didn't run this time, and why. A skip with no reason isn't counted |
+
+```yaml
+  - name: lint
+    image: bash
+    commands:
+      - ci/lint.sh
+      - naqsha ran .naqsha/ran.tsv --step lint
+```
+
+Here `ci/lint.sh` adds a line for each check as it goes:
+
+```bash
+printf 'ran\tshellcheck\t12 scripts\n' >>.naqsha/ran.tsv
+printf 'skipped\tmarkdown\tno Markdown file changed\n' >>.naqsha/ran.tsv
+```
+
+`naqsha ran <file>` prints a line for each check.
+It exits 1, naming each one, on:
+
+- a check that ran and isn't on the map;
+- a check on the map that neither ran nor was said to be skipped.
+
+Had the step above also run `gitleaks`, which its map doesn't list, it would print:
+
+```text
+naqsha ran: markdown was skipped: no Markdown file changed
+naqsha ran: shellcheck ran on 12 scripts
+naqsha ran: gitleaks ran and isn't on the map: add it to the ready step's checks, or stop running it
+naqsha ran: what ran isn't what the map says: 1 to fix (.naqsha/ran.tsv against step lint's checks in .naqsha/settings.json)
+```
+
+It exits 2 for a report line that is neither `ran` nor `skipped` with a check's name, and for a settings file it can't read.
+A report that isn't there says nothing ran.
+A check said to be skipped that isn't on the map is only noted.
+
+The checks it compares the report with:
+
+- With no option, the ones the ready step handed over: `checks` in `.naqsha/settings.json`, in the workspace. They are the running workflow's, so the command needs no workflow's name, and only `jq`.
+- `--settings <file>`: the ones in that settings file, such as the one the settings' `to` names.
+- `--workflow <name> [<dir>]`: the ones that workflow's file says, read from `<dir>` (default `.woodpecker`) with `yq`, for a run that has no settings file.
+- `--step <name>`: only the checks whose `step` is `<name>`. The report is then that step's alone, and a check in it that the map gives another step fails it. Without `--step`, one report holds every step's checks, and the workflow's last step compares it.
+
+When a workflow's [`only`](#running-only-when-a-condition-holds) condition doesn't hold, the ready step hands over `skip` and no checks, and the steps pass without their work.
+`naqsha ran` then compares nothing, and passes.
+
+Nothing checks a `fix`'s command, or which files a check got.
 
 ## Limits
 
@@ -948,6 +1037,8 @@ Woodpecker's steps share the workspace, so each step after ready reads its value
 Naqsha keeps nothing itself: the config file stays the one source of the values, and the file is made anew each run.
 Add `.naqsha/` to `.gitignore`.
 
+The same file holds what else the ready step hands over, each under its own key: [`limits`](#limits), [`builders`](#which-tool-builds-it), [`checks` and `stage`](#handing-the-steps-their-checks), and [`skip`](#running-only-when-a-condition-holds).
+
 ## Running only when a condition holds
 
 A workflow can do its work only when a condition holds, such as a nightly that has nothing new to check.
@@ -988,6 +1079,7 @@ The ready step checks the condition before anything else, by asking the extensio
 
 The settings file is the `settings`' `to`, else `.naqsha/settings.json`, beside `limits` and `builders`.
 A step reads it with `jq -r '.skip // false'`.
+A workflow that skips its work is handed no [`checks`](#handing-the-steps-their-checks).
 
 `naqsha lint` fails on a name the extension doesn't declare under `only`, and on `only` with no extension, as nothing would check it.
 `naqsha explain` shows the condition with the extension's sentence for it, and `--json` has it under the ready step's `names.only`.
@@ -1059,11 +1151,13 @@ The ready step still hands each short name to the extension to check (`check`, `
 | `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
+| `naqsha ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]` | [Compares the checks with what ran](#comparing-the-checks-with-what-ran): `<file>` is the steps' report, a line for each check. Exits 1, naming each, on a check that ran and isn't on the map, and on one on the map that neither ran nor was said to be skipped; 2 for a report or a settings file it can't read |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
 | `naqsha version` | Prints the release's version (`dev` in the repo) |
 | `naqsha agents` | Prints what to tell the coding agents that work on a repo's CI, for its `AGENTS.md` or `CLAUDE.md` |
 
 The plugin needs `bash`, `jq`, `git` and `curl`; `explain` and `lint` read the files with [yq](https://github.com/mikefarah/yq), and `lint` checks them with [jsonschema](https://github.com/sourcemeta/jsonschema).
+`ran` needs only `bash` and `jq`, and `yq` with `--workflow`.
 
 ## Agents read the map first
 

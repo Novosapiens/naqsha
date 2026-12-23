@@ -1820,7 +1820,9 @@ TOOLS_IMAGE='{from: "image:alpine:3.20"}'
   assert_line --partial "pr.yml: the ready step's settings aren't what the schema allows"
   plugin '{"does": "Lints.", "stage": "pull-request", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"}}}'
   assert_success
-  assert_output 'ready: test has all it needs'
+  assert_output 'ready: checks: sh, in .naqsha/settings.json for the steps after ready
+ready: stage: pull-request, in .naqsha/settings.json for the steps after ready
+ready: test has all it needs'
 }
 
 # bats test_tags=issue:38
@@ -1864,7 +1866,11 @@ TOOLS_IMAGE='{from: "image:alpine:3.20"}'
   done
   plugin '{"does": "Lints.", "checks": {"build": {"does": "Finds a stale BUILD file.", "step": "lint", "tool": "gazelle", "files": "every", "fix": {"command": "tools/regen --push", "push": true}}}}'
   assert_success
-  assert_output 'ready: test has all it needs'
+  assert_output 'ready: checks: build, in .naqsha/settings.json for the steps after ready
+ready: test has all it needs'
+  # The steps are handed the fix as the map says it.
+  run jq -c .checks.build.fix "${WS}/.naqsha/settings.json"
+  assert_output '{"command":"tools/regen --push","push":true}'
 }
 
 # bats test_tags=issue:43
@@ -1898,7 +1904,8 @@ TOOLS_IMAGE='{from: "image:alpine:3.20"}'
   done
   plugin '{"does": "Lints.", "stage": ["pull-request", "after-merge"]}'
   assert_success
-  assert_output 'ready: test has all it needs'
+  assert_output 'ready: stage: pull-request, after-merge, in .naqsha/settings.json for the steps after ready
+ready: test has all it needs'
 }
 
 # bats test_tags=issue:43
@@ -2011,7 +2018,8 @@ whenned() {
   done
   plugin '{"does": "Lints.", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed", "when": {"label": "feature", "every-files-when": ["tests/run"]}}}}'
   assert_success
-  assert_output 'ready: test has all it needs'
+  assert_output 'ready: checks: sh, in .naqsha/settings.json for the steps after ready
+ready: test has all it needs'
 }
 
 # bats test_tags=issue:44
@@ -2126,6 +2134,183 @@ whenned() {
   run "${NQ}" explain "${WS}/.woodpecker" --checks
   assert_success
   assert_output 'No ready step says which checks its steps run (checks).'
+}
+
+# RAN_CHECKS: a workflow's checks, as JSON: two that step lint runs, and one that step test runs.
+RAN_CHECKS='{"sh": {"does": "Finds shell mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"},
+  "md": {"does": "Checks Markdown.", "step": "lint", "tool": "markdownlint", "files": "changed"},
+  "unit": {"does": "Runs the unit tests.", "step": "test", "tool": "bats", "files": "every"}}'
+
+# report [<line>...]: the steps' report of the checks they ran, a line each, at REPORT; \t in a
+# line is a tab. With no line, a report that says nothing.
+report() {
+  REPORT="${WS}/.naqsha/ran.tsv"
+  mkdir -p "${WS}/.naqsha"
+  : >"${REPORT}"
+  [[ $# -eq 0 ]] || printf '%b\n' "$@" >"${REPORT}"
+}
+
+# bats test_tags=issue:37
+@test "checks: ready hands the checks and the stage to the steps in the settings file, beside the limits" {
+  plugin '{"does": "Lints.", "stage": ["pull-request", "merge-queue"], "limits": {"time": "1m"},
+    "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "via": ["prek"], "files": "changed", "options": {"mode": "full"}},
+      "md": {"does": "Checks Markdown.", "step": "lint", "tool": "markdownlint", "files": "changed"}}}'
+  assert_success
+  assert_line 'ready: checks: md, sh, in .naqsha/settings.json for the steps after ready'
+  assert_line 'ready: stage: pull-request, merge-queue, in .naqsha/settings.json for the steps after ready'
+  run jq -c '[.limits, .stage, (.checks | keys), .checks.sh]' "${WS}/.naqsha/settings.json"
+  assert_output '[{"time":60},["pull-request","merge-queue"],["md","sh"],{"does":"Finds mistakes.","step":"lint","tool":"shellcheck","via":["prek"],"files":"changed","options":{"mode":"full"}}]'
+}
+
+# bats test_tags=issue:37
+@test "checks: a stage of one word is handed over as a list, in the file the settings' to names; a workflow with neither is handed no file" {
+  printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
+  plugin '{"does": "Lints.", "stage": "nightly", "settings": {"file": "config.json", "keys": ["repo"], "to": "out/run.json"}}'
+  assert_success
+  assert_line 'ready: stage: nightly, in out/run.json for the steps after ready'
+  refute_line --partial 'ready: checks:'
+  run jq -c . "${WS}/out/run.json"
+  assert_output '{"repo":"o/r","stage":["nightly"]}'
+  unset PLUGIN_STAGE PLUGIN_SETTINGS
+  plugin '{"does": "Lints.", "configs": {"bazel": ".bazelrc"}}'
+  assert_success
+  refute_line --partial 'ready: stage:'
+  assert [ ! -e "${WS}/.naqsha/settings.json" ]
+}
+
+# bats test_tags=issue:37
+@test "ran: passes when each check the steps were handed ran, or was said to be skipped with why" {
+  plugin "{\"does\": \"Lints.\", \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  report 'ran\tsh\t12 scripts' 'skipped\tmd\tno Markdown file changed' '' 'ran\tunit'
+  run "${NQ}" ran "${REPORT}"
+  assert_success
+  assert_output "naqsha ran: md was skipped: no Markdown file changed
+naqsha ran: sh ran on 12 scripts
+naqsha ran: unit ran
+naqsha ran: what ran is what the map says: 2 ran, 1 skipped (${REPORT} against the checks in .naqsha/settings.json)"
+}
+
+# bats test_tags=issue:37
+@test "ran: exits 1 on a check that ran and isn't on the map, and on one on the map that neither ran nor was said to be skipped, naming each" {
+  plugin "{\"does\": \"Lints.\", \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  report 'ran\tsh' 'ran\tgitleaks' 'skipped\told\tits tool is gone'
+  run "${NQ}" ran "${REPORT}"
+  assert_failure 1
+  assert_line 'naqsha ran: sh ran'
+  assert_line "naqsha ran: gitleaks ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  assert_line "naqsha ran: md is on the map, but neither ran nor was said to be skipped: run it, say it was skipped and why, or take it off the ready step's checks"
+  assert_line "naqsha ran: unit is on the map, but neither ran nor was said to be skipped: run it, say it was skipped and why, or take it off the ready step's checks"
+  assert_line "naqsha ran: what ran isn't what the map says: 3 to fix (${REPORT} against the checks in .naqsha/settings.json)"
+  # One said to be skipped that isn't on the map is only noted.
+  assert_line "naqsha ran: note: old was said to be skipped, and isn't on the map"
+  # A skip with no reason says nothing.
+  report 'ran\tsh' 'skipped\tmd' 'skipped\tunit\t '
+  run "${NQ}" ran "${REPORT}"
+  assert_failure 1
+  assert_line 'naqsha ran: md is on the map, and was said to be skipped with no reason: say why, after its name and a tab'
+  assert_line 'naqsha ran: unit is on the map, and was said to be skipped with no reason: say why, after its name and a tab'
+  assert_line --partial "naqsha ran: what ran isn't what the map says: 2 to fix"
+  # A report that isn't there says nothing ran.
+  run "${NQ}" ran "${WS}/none.tsv"
+  assert_failure 1
+  assert_line "naqsha ran: note: no report at ${WS}/none.tsv, so nothing says a check ran"
+  assert_line --partial "naqsha ran: sh is on the map, but neither ran nor was said to be skipped"
+  assert_line --partial "naqsha ran: what ran isn't what the map says: 3 to fix"
+}
+
+# bats test_tags=issue:37
+@test "ran: with --step, only that step's checks count, and one the map gives another step differs" {
+  plugin "{\"does\": \"Lints.\", \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  report 'ran\tsh' 'ran\tmd'
+  run "${NQ}" ran "${REPORT}" --step lint
+  assert_success
+  assert_output "naqsha ran: md ran
+naqsha ran: sh ran
+naqsha ran: what ran is what the map says: 2 ran, 0 skipped (${REPORT} against step lint's checks in .naqsha/settings.json)"
+  report 'ran\tsh' 'ran\tmd' 'ran\tunit' 'ran\tspell'
+  run "${NQ}" ran "${REPORT}" --step lint
+  assert_failure 1
+  assert_line 'naqsha ran: unit ran, and the map says step test runs it, not step lint: make lint its step on the map, or stop running it here'
+  assert_line "naqsha ran: spell ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  report
+  run "${NQ}" ran --step test "${REPORT}"
+  assert_failure 1
+  assert_output "naqsha ran: unit is one of step test's checks on the map, but neither ran nor was said to be skipped: run it, say it was skipped and why, or take it off the ready step's checks
+naqsha ran: what ran isn't what the map says: 1 to fix (${REPORT} against step test's checks in .naqsha/settings.json)"
+}
+
+# bats test_tags=issue:37
+@test "ran: the checks are the ones in the settings file ready wrote: the one --settings names, none with no file, and nothing is compared when skip is true" {
+  printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
+  plugin "{\"does\": \"Lints.\", \"settings\": {\"file\": \"config.json\", \"keys\": [\"repo\"], \"to\": \"out/run.json\"}, \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  report 'ran\tsh' 'ran\tmd' 'ran\tunit'
+  run "${NQ}" ran "${REPORT}" --settings "${WS}/out/run.json"
+  assert_success
+  assert_line "naqsha ran: what ran is what the map says: 3 ran, 0 skipped (${REPORT} against the checks in ${WS}/out/run.json)"
+  # With no settings file, ready handed over no checks, so each one that ran isn't on the map.
+  run "${NQ}" ran "${REPORT}"
+  assert_failure 1
+  assert_line 'naqsha ran: note: no settings file at .naqsha/settings.json: the ready step handed over no checks'
+  assert_line "naqsha ran: sh ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  # A workflow whose condition (only) doesn't hold is handed skip and no checks: its steps pass
+  # without their work, and nothing is compared.
+  names_ext
+  export FAKE_ONLY=not
+  unset PLUGIN_SETTINGS
+  plugin "{\"does\": \"Lints.\", \"extension\": \"./ext-names\", \"only\": \"main-changed\", \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"skip":true}'
+  report
+  run "${NQ}" ran "${REPORT}"
+  assert_success
+  assert_output "naqsha ran: skip is true in .naqsha/settings.json: the workflow's steps pass without their work, so nothing is compared"
+  # A settings file that isn't a JSON object can't be read.
+  printf 'no' >"${WS}/.naqsha/settings.json"
+  run "${NQ}" ran "${REPORT}"
+  assert_failure 2
+  assert_output "naqsha: .naqsha/settings.json, the settings file, isn't a JSON object"
+}
+
+# bats test_tags=issue:37
+@test "ran: with --workflow, the checks are the ones that workflow's file says, with no settings file" {
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}, md: {does: Checks Markdown., step: lint, tool: markdownlint, files: changed}}'
+  report 'ran\tsh' 'skipped\tmd\tno Markdown file changed'
+  run "${NQ}" ran "${REPORT}" "${WS}/.woodpecker" --workflow pr
+  assert_success
+  assert_line "naqsha ran: what ran is what the map says: 1 ran, 1 skipped (${REPORT} against the checks in ${WS}/.woodpecker/pr.yml)"
+  report 'ran\tsh' 'ran\tmd' 'ran\tspell'
+  run "${NQ}" ran "${REPORT}" "${WS}/.woodpecker" --workflow pr.yml --step lint
+  assert_failure 1
+  assert_line "naqsha ran: spell ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  assert_line "naqsha ran: what ran isn't what the map says: 1 to fix (${REPORT} against step lint's checks in ${WS}/.woodpecker/pr.yml)"
+  run "${NQ}" ran "${REPORT}" "${WS}/.woodpecker" --workflow nightly
+  assert_failure 2
+  assert_output "naqsha: no workflow nightly in ${WS}/.woodpecker"
+}
+
+# bats test_tags=issue:37
+@test "ran: a report line that isn't ran or skipped with a check's name isn't read, nor is a call with no report or with two places for the checks" {
+  plugin "{\"does\": \"Lints.\", \"checks\": ${RAN_CHECKS}}"
+  assert_success
+  report 'ran\tsh' 'done\tmd' 'ran'
+  run "${NQ}" ran "${REPORT}"
+  assert_failure 2
+  assert_output "naqsha: ${REPORT}: line 2 isn't ran or skipped, then a tab and a check's name: done md
+naqsha: ${REPORT}: line 3 isn't ran or skipped, then a tab and a check's name: ran"
+  run "${NQ}" ran
+  assert_failure 2
+  assert_line '  naqsha ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]'
+  # The usage ends with the last command.
+  assert_line "                    (Markdown, for the repo's AGENTS.md or CLAUDE.md)"
+  run "${NQ}" ran "${REPORT}" --settings "${WS}/.naqsha/settings.json" --workflow pr
+  assert_failure 2
+  run "${NQ}" ran "${REPORT}" "${WS}/.woodpecker"
+  assert_failure 2
 }
 
 # programmed <programs> [<more settings>]: a workflow, tools, whose ready step lists those programs
