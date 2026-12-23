@@ -142,6 +142,35 @@ woodpecker() {
   assert [ ! -e "${WS}/.naqsha/settings.json" ]
 }
 
+# bats test_tags=issue:37
+@test "Woodpecker's steps after ready read the checks and the stage it hands them, and naqsha ran fails the step that ran a check the map doesn't have" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      stage: [pull-request, merge-queue]
+      checks:
+        sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}
+        md: {does: Checks Markdown., step: lint, tool: markdownlint, files: changed}
+  - name: lint
+    image: bash
+    commands:
+      - jq -c "[.stage, (.checks | keys)]" .naqsha/settings.json
+      - printf "ran\tsh\nskipped\tmd\tno Markdown file changed\n" >.naqsha/ran.tsv
+      - naqsha ran .naqsha/ran.tsv --step lint
+      - printf "ran\tspell\n" >>.naqsha/ran.tsv
+      - naqsha ran .naqsha/ran.tsv --step lint
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'ready: checks: md, sh, in .naqsha/settings.json for the steps after ready'
+  assert_output --partial '[["pull-request","merge-queue"],["md","sh"]]'
+  assert_output --partial "naqsha ran: what ran is what the map says: 1 ran, 1 skipped (.naqsha/ran.tsv against step lint's checks in .naqsha/settings.json)"
+  assert_output --partial "naqsha ran: spell ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  refute_output --partial 'after ran'
+}
+
 @test "Woodpecker hands the plugin does and why, which it takes as the map's, and runs the steps after it" {
   woodpecker 'steps:
   - name: ready
