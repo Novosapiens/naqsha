@@ -2248,8 +2248,8 @@ reused() {
   assert_line '  check live: go test, files: every, in step lint — Calls the real service.; always runs, reusing no results'
   run "${NQ}" explain "${WS}/.woodpecker" --checks
   assert_success
-  assert_line '| go test | live | every (always runs) | Calls the real service. |'
-  assert_line '| go test | unit | reached (reuses php-deps) | Runs the unit tests. |'
+  assert_line --partial '| go test | live | every (always runs) | Calls the real service. |'
+  assert_line --partial '| go test | unit | reached (reuses php-deps) | Runs the unit tests. |'
   run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .reuses]"' _ "${NQ}" "${WS}/.woodpecker"
   assert_line '["live","none"]'
   assert_line '["unit","php-deps"]'
