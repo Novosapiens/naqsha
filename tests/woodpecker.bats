@@ -360,3 +360,45 @@ steps:
   refute_output --partial s3cr3t
   refute_output --partial 'after ran'
 }
+
+@test "Woodpecker's step with a condition of its own reads its skips answer and passes without its work" {
+  # Issue: #84
+  cat >"${WS}/ext-steps" <<'X'
+#!/usr/bin/env bash
+case $1 in
+  names) echo '{"only": {"has-conflicts": "the change has a merge conflict", "tests-ran": "a test ran"}}' ;;
+  only) case $2 in has-conflicts) echo "the change has no conflict"; exit 1 ;; *) echo "the tests ran"; exit 0 ;; esac ;;
+  schema) echo '{}' ;;
+  *) exit 0 ;;
+esac
+X
+  chmod +x "${WS}/ext-steps"
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fixes merge conflicts and builds the test report.
+      leaves: []
+      extension: ./ext-steps
+      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.
+  - name: conflicts
+    image: bash
+    commands:
+      - '"'"'if [ "$(jq -r ".skips.conflicts // false" .naqsha/settings.json)" = true ]; then echo "conflicts skipped"; exit 0; fi'"'"'
+      - echo "conflicts fixed"
+  - name: report
+    image: bash
+    commands:
+      - '"'"'if [ "$(jq -r ".skips.report // false" .naqsha/settings.json)" = true ]; then echo "report skipped"; exit 0; fi'"'"'
+      - echo "report built"'
+  assert_success
+  assert_output --partial 'ready: step conflicts skips its work: skips.conflicts is true, so it passes without it'
+  assert_output --partial 'conflicts skipped'
+  refute_output --partial 'conflicts fixed'
+  assert_output --partial 'report built'
+  refute_output --partial 'report skipped'
+}

@@ -1302,7 +1302,9 @@ nq_check() {
   if ${NQ_ONLY}; then
     # shellcheck disable=SC2310 # its status is the test
     if ! nq_skip_write "${root}" "${settings}" false "${NQ_SKIPS}" && [[ -n ${NQ_SKIPS} ]]; then
-      echo "ready: note: only: skips couldn't be written to $(jq -r '.settings.to // ".naqsha/settings.json"' <<<"${settings}"); each step does its work"
+      local to
+      to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"${settings}") || to=.naqsha/settings.json
+      echo "ready: note: only: skips couldn't be written to ${to}; each step does its work"
     fi
   fi
   while IFS= read -r part; do

@@ -3594,6 +3594,188 @@ EOF
   assert_output '[{"main-changed":"a nightly runs only when main changed"},{"need":"only","path":["only"],"why":"It runs only when main changed."},"main-changed"]'
 }
 
+# steps_ext: ./ext-steps, an extension that declares two conditions, each for one step: has-conflicts
+# doesn't hold (the change has none), and tests-ran does. Each only it is asked is logged. Its other
+# words are ./ext's.
+steps_ext() {
+  cat >"${WS}/ext-steps" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  names) echo '{"only": {"has-conflicts": "the change has a merge conflict", "tests-ran": "a test ran"}}' ;;
+  only)
+    echo "only $2" >>"${NAMES_LOG}"
+    case $2 in
+      has-conflicts) echo "the change has no conflict"; exit 1 ;;
+      tests-ran) echo "the tests ran"; exit 0 ;;
+      *) exit 3 ;;
+    esac ;;
+  *) exec ./ext "$@" ;;
+esac
+EOF
+  chmod +x "${WS}/ext-steps"
+  export NAMES_LOG="${BATS_TEST_TMPDIR}/names-log"
+}
+
+# steps_flow <settings YAML lines>: a workflow whose ready step's extension is ./ext-steps, with the
+# steps conflicts and report after it.
+steps_flow() {
+  workflow w 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fixes merge conflicts, runs the tests, and builds their report.
+      leaves: []
+      extension: ./ext-steps
+'"$1"'
+  - name: conflicts
+    image: bash
+    commands: [make fix]
+  - name: report
+    image: bash
+    commands: [make report]'
+}
+
+@test "only by step: ready writes each step's answer under skips, asks each condition once, and checks every need" {
+  # Issue: #84
+  steps_ext
+  plugin '{"extension": "./ext-steps", "only": {"conflicts": "has-conflicts", "merge": "has-conflicts", "report": "tests-ran"},
+    "files": ["gone.txt"], "limits": {"time": "1m"}}'
+  # A step's condition that doesn't hold stops no other need: the missing file still fails ready.
+  assert_failure 1
+  assert_line "ready: only conflicts (has-conflicts): it doesn't hold: the change has no conflict"
+  assert_line 'ready: step conflicts skips its work: skips.conflicts is true, so it passes without it'
+  assert_line --partial 'ready: only report (tests-ran): the tests ran'
+  assert_line --partial 'ready: MISSING file gone.txt'
+  refute_line --partial 'ready: test skips its work'
+  run jq -c '{skip, skips, limits}' "${WS}/.naqsha/settings.json"
+  assert_output '{"skip":false,"skips":{"conflicts":true,"merge":true,"report":false},"limits":{"time":60}}'
+  # Two steps with one condition: it is asked once.
+  run grep -c '^only has-conflicts$' "${NAMES_LOG}"
+  assert_output 1
+  # With every need there, ready passes, and writes the answers to the settings' to.
+  rm -rf "${WS}/.naqsha"
+  unset PLUGIN_FILES PLUGIN_LIMITS
+  plugin '{"extension": "./ext-steps", "only": {"conflicts": "has-conflicts", "report": "tests-ran"}, "settings": {"to": "out/s.json"}}'
+  assert_success
+  assert_line 'ready: test has all it needs'
+  run jq -c '{skip, skips}' "${WS}/out/s.json"
+  assert_output '{"skip":false,"skips":{"conflicts":true,"report":false}}'
+}
+
+@test "only by step: a condition ready can't answer is noted, and that step does its work" {
+  # Issue: #84
+  steps_ext
+  plugin '{"extension": "./ext-steps", "only": {"conflicts": "has-conflicts", "notes": "weekly"}}'
+  assert_success
+  assert_line "ready: note: only notes (weekly): not checked: the extension (./ext-steps) doesn't declare it under only (./ext-steps names); step notes does its work"
+  run grep -c '^only weekly' "${NAMES_LOG}"
+  assert_output 0
+  run jq -c .skips "${WS}/.naqsha/settings.json"
+  assert_output '{"conflicts":true,"notes":false}'
+  # An extension that can't say: the step does its work.
+  cat >"${WS}/ext-odd" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  names) echo '{"only": {"has-conflicts": "the change has a merge conflict"}}' ;;
+  only) exit 3 ;;
+  *) exec ./ext "$@" ;;
+esac
+EOF
+  chmod +x "${WS}/ext-odd"
+  plugin '{"extension": "./ext-odd", "only": {"conflicts": "has-conflicts"}}'
+  assert_success
+  assert_line "ready: note: only conflicts (has-conflicts): not checked: the extension (./ext-odd) couldn't say whether it holds (exit status 3); step conflicts does its work"
+  run jq -c .skips "${WS}/.naqsha/settings.json"
+  assert_output '{"conflicts":false}'
+  # No extension: noted, and the step does its work.
+  unset PLUGIN_EXTENSION
+  plugin '{"only": {"conflicts": "has-conflicts"}}'
+  assert_success
+  assert_line 'ready: note: only conflicts (has-conflicts): not checked: no extension is set to check it; step conflicts does its work'
+  run jq -c .skips "${WS}/.naqsha/settings.json"
+  assert_output '{"conflicts":false}'
+}
+
+@test "only by step: the extension's check isn't handed it, even one that doesn't say its names" {
+  # Issue: #84
+  only_ext_old
+  plugin '{"extension": "./ext-old", "only": {"conflicts": "main-changed"}}'
+  assert_success
+  refute_output --partial '"only"'
+  assert_line "ready: note: only conflicts (main-changed): not checked: the extension (./ext-old) doesn't say its names (./ext-old names); step conflicts does its work"
+}
+
+@test "only by step: lint fails on a step no step after ready is, an undeclared condition, a step with no reason, and no extension" {
+  # Issue: #84
+  steps_ext
+  steps_flow '      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  # A step name no step after ready has.
+  steps_flow '      only: {conflicts: has-conflicts, reprot: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          reprot: With no test run there is nothing to report.'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "w.yml: its ready step's only.reprot names the step reprot, which no step after ready is (conflicts, report): fix the name, or take only.reprot off"
+  # A condition the extension doesn't declare.
+  steps_flow '      only: {conflicts: has-conflict, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "w.yml: its ready step's only.conflicts names has-conflict, which its extension (./ext-steps) doesn't declare as a condition (it declares has-conflicts, tests-ran): fix the name, or take only.conflicts off"
+  # A step with no reason under why.only.<step>.
+  steps_flow '      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "w.yml: the ready step's need only.report has no reason: add why.only.report, a plain sentence on why the steps need it"
+  # No extension to ask.
+  workflow w 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fixes merge conflicts.
+      leaves: []
+      only: {conflicts: has-conflicts}
+      why: {only: {conflicts: A change with no conflict has nothing to fix.}}
+  - name: conflicts
+    image: bash
+    commands: [make fix]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "w.yml: its ready step's only.conflicts names has-conflicts, a condition only an extension checks, and its ready step has no extension: set one that declares has-conflicts under only, or take only.conflicts off"
+}
+
+@test "only by step: explain shows each step's condition with the extension's sentence, and --json carries it" {
+  # Issue: #84
+  steps_ext
+  steps_flow '      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    only conflicts: has-conflicts: the change has a merge conflict — A change with no conflict has nothing to fix.'
+  assert_line '    only report: tests-ran: a test ran — With no test run there is nothing to report.'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '.workflows[0].ready | [.names.only, .settings.only, [.needs[] | select(.path[0] == "only") | [.path, .why]]]' <<<"${output}"
+  assert_output '[{"has-conflicts":"the change has a merge conflict","tests-ran":"a test ran"},{"conflicts":"has-conflicts","report":"tests-ran"},[[["only","conflicts"],"A change with no conflict has nothing to fix."],[["only","report"],"With no test run there is nothing to report."]]]'
+}
+
 @test "only: the README says it, with the step's side, and the extension table has only" {
   # Issue: #53
   run grep -c '^| `only <name>` | ' "${NAQSHA_ROOT}/README.md"
