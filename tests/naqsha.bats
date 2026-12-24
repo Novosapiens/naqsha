@@ -3853,3 +3853,157 @@ Skipping work nothing needs'
     assert_output --partial 'naqsha lint: 1 ready steps, all as the schema says'
   done
 }
+
+# Woodpecker, as Neev's was on 2026-12-14 (1797220000), the day its workflows' labels changed
+# from machine=mac to lanes: its agents offer only lane=<name>, and nine tasks of pipelines 5, 6,
+# 10 and 14 (for pull requests 5252, 5250, 5263 and 5264, all closed) still carry machine=mac.
+# Tasks of pipeline 20 carry lane=ci, which an agent offers. NAQSHA_NOW is <seconds> after that.
+woodpecker() {
+  local d="${BATS_TEST_TMPDIR}/wp" t created=1797220000
+  mkdir -p "${d}"
+  export WOODPECKER_SERVER=https://ci.example.test WOODPECKER_TOKEN=wp-token NAQSHA_NOW=$((created + ${1:-600}))
+  jq -n '[{id: 1, name: "ci-1", platform: "linux/amd64", backend: "docker", custom_labels: {lane: "ci"}},
+    {id: 2, name: "mac-1", platform: "darwin/arm64", backend: "local", custom_labels: {lane: "mac"}},
+    {id: 3, name: "gate-1", platform: "linux/amd64", backend: "docker", custom_labels: {lane: "gate"}},
+    {id: 4, name: "old-mac", platform: "darwin/arm64", custom_labels: {machine: "mac"}, no_schedule: true}]' >"${d}/agents"
+  t() { jq -nc --arg id "$1" --arg name "$2" --argjson p "$3" --argjson l "$4" '{id: $id, name: $name, labels: $l, pipeline_id: $p, repo_id: 1}'; }
+  local mac='{"machine": "mac", "repo": "o/neev"}' ci='{"lane": "ci", "repo": "o/neev"}'
+  {
+    t 1 lint 105 "${mac}"; t 2 test 105 "${mac}"; t 3 lint 106 "${mac}"; t 4 test 106 "${mac}"
+    t 5 lint 110 "${mac}"; t 6 test 110 "${mac}"; t 7 lint 114 "${mac}"; t 8 test 114 "${mac}"
+    t 9 ci-passed 114 "${mac}"; t 10 build 120 "${ci}"
+  } | jq -sc '{pending: .[:8], waiting_on_deps: .[8:], running: [], stats: {pending_count: 9, running_count: 0, worker_count: 48}}' >"${d}/queue"
+  jq -n --argjson c "${created}" '[{id: 120, number: 20, event: "push", ref: "refs/heads/main", status: "pending", created: $c},
+    {id: 114, number: 14, event: "pull_request", ref: "refs/pull/5264/head", status: "failure", created: $c},
+    {id: 110, number: 10, event: "pull_request", ref: "refs/pull/5263/head", status: "running", created: $c},
+    {id: 106, number: 6, event: "pull_request", ref: "refs/pull/5250/head", status: "running", created: $c},
+    {id: 105, number: 5, event: "pull_request", ref: "refs/pull/5252/head", status: "running", created: $c}]' >"${d}/pipelines"
+  echo '[]' >"${d}/none"
+  echo '{"id": 1, "full_name": "o/neev", "forge_url": "https://github.com/o/neev"}' >"${d}/repo"
+  echo '{"state": "closed"}' >"${d}/closed"
+  printf '%s\t%s\t%s\n' \
+    'POST https://ci.example.test/api/repos/1/pipelines/*/cancel' 200 "${d}/none" \
+    'https://ci.example.test/api/agents*' 200 "${d}/agents" \
+    'https://ci.example.test/api/queue/info' 200 "${d}/queue" \
+    'https://ci.example.test/api/repos/1' 200 "${d}/repo" \
+    'https://ci.example.test/api/repos/1/pipelines?page=1&*' 200 "${d}/pipelines" \
+    'https://ci.example.test/api/repos/1/pipelines?page=*' 200 "${d}/none" \
+    'https://api.github.com/repos/o/neev/pulls/*' 200 "${d}/closed" >>"${FAKE_CURL_RULES}"
+}
+
+# ready_workflow <labels>: a workflow test with those labels (YAML), and a ready step lint passes.
+ready_workflow() {
+  workflow test "labels: $1
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+  - name: test
+    image: bash
+    commands: [make test]"
+}
+
+@test "lint --agents fails on a workflow whose labels no agent offers, naming the label and the agents closest" {
+  woodpecker
+  ready_workflow '{machine: mac}'
+  run "${NQ}" lint --agents "${WS}/.woodpecker"
+  assert_failure
+  assert_output --partial "test.yml: no agent Woodpecker has can take its tasks, so they would wait in the queue for ever: no agent offers machine=mac (closest: ci-1, which lacks machine=mac (its own labels: lane=ci); mac-1, which lacks machine=mac (its own labels: lane=mac)"
+  # An agent that takes no tasks (no_schedule) can't take them either.
+  refute_output --partial old-mac
+  run grep -c 'GET https://ci.example.test/api/agents.* auth=Bearer wp-token' "${FAKE_CURL_LOG}"
+  assert_output 1
+}
+
+@test "lint --agents passes a workflow an agent can take, its platform too" {
+  woodpecker
+  ready_workflow '{lane: mac, platform: darwin/arm64}'
+  run "${NQ}" lint --agents "${WS}/.woodpecker"
+  assert_success
+  assert_output --partial 'naqsha lint: 1 ready steps, all as the schema says'
+}
+
+@test "lint --agents fails on labels no one agent offers all of" {
+  woodpecker
+  ready_workflow '{lane: mac, platform: linux/amd64}'
+  run "${NQ}" lint --agents "${WS}/.woodpecker"
+  assert_failure
+  assert_output --partial 'no one agent offers all of lane=mac, platform=linux/amd64'
+}
+
+@test "lint without --agents doesn't ask Woodpecker" {
+  woodpecker
+  ready_workflow '{machine: mac}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  refute [ -s "${FAKE_CURL_LOG}" ]
+}
+
+@test "queue reports Neev's leftover pipelines 5, 6, 10 and 14 on the day the labels changed, and exits 1" {
+  woodpecker 600
+  run "${NQ}" queue
+  assert_failure 1
+  assert_line --partial 'o/neev pipeline 5 (pull request #5252), task lint (labels: machine=mac, repo=o/neev): no agent can take it (closest: ci-1, which lacks machine=mac'
+  assert_line --partial 'o/neev pipeline 6 (pull request #5250), task test (labels: machine=mac, repo=o/neev): no agent can take it'
+  assert_line --partial 'o/neev pipeline 10 (pull request #5263), task lint'
+  # A task waiting for another (waiting_on_deps) is one too.
+  assert_line --partial 'o/neev pipeline 14 (pull request #5264), task ci-passed'
+  # Ten minutes is not past the hour, and an agent can take pipeline 20's task.
+  refute_output --partial 'has waited'
+  refute_output --partial 'pipeline 20'
+  for n in 5 6 10 14; do
+    assert_line --partial "o/neev pipeline ${n}: pull request #"
+    assert_line --partial "is closed, so cancel it: woodpecker-cli pipeline stop o/neev ${n}"
+  done
+  assert_line 'naqsha queue: 9 tasks stuck in the queue'
+}
+
+@test "queue reports a task an agent can take once it has waited past --older" {
+  woodpecker 7200
+  run "${NQ}" queue --older 3600
+  assert_failure 1
+  assert_line 'o/neev pipeline 20, task build (labels: lane=ci, repo=o/neev): it has waited 2h 0m, longer than 1h 0m'
+  assert_line 'naqsha queue: 10 tasks stuck in the queue'
+  run "${NQ}" queue --older 10000
+  assert_failure 1
+  refute_output --partial 'pipeline 20'
+}
+
+@test "queue passes when each waiting task is one an agent can take, none past the time" {
+  woodpecker 600
+  jq '.pending |= map(select(.pipeline_id == 120)) | .waiting_on_deps = [] | .pending += [{id: "10", name: "build", labels: {lane: "ci", repo: "o/neev"}, pipeline_id: 120, repo_id: 1}]' \
+    "${BATS_TEST_TMPDIR}/wp/queue" >"${BATS_TEST_TMPDIR}/wp/q" && mv "${BATS_TEST_TMPDIR}/wp/q" "${BATS_TEST_TMPDIR}/wp/queue"
+  run "${NQ}" queue
+  assert_success
+  assert_output 'naqsha queue: 1 tasks waiting, each one an agent can take, none past 1h 0m'
+}
+
+@test "queue --fix cancels each pipeline of a closed pull request no agent can take, and exits 0 when that was all" {
+  woodpecker 600
+  run "${NQ}" queue --fix
+  assert_success
+  for n in 5 6 10 14; do
+    assert_line "o/neev pipeline ${n}: cancelled, as pull request #$(jq -r --argjson n "${n}" '.[] | select(.number == $n) | .ref | split("/")[2]' "${BATS_TEST_TMPDIR}/wp/pipelines") is closed"
+  done
+  run grep -c '^POST https://ci.example.test/api/repos/1/pipelines/[0-9]*/cancel auth=Bearer wp-token' "${FAKE_CURL_LOG}"
+  assert_output 4
+}
+
+@test "queue leaves a pipeline of an open pull request, and exits 1" {
+  woodpecker 600
+  echo '{"state": "open"}' >"${BATS_TEST_TMPDIR}/wp/closed"
+  run "${NQ}" queue --fix
+  assert_failure 1
+  refute_output --partial 'cancel'
+  run grep -c '^POST' "${FAKE_CURL_LOG}"
+  assert_output 0
+}
+
+@test "queue without Woodpecker's address and token fails, saying which it needs" {
+  unset WOODPECKER_SERVER WOODPECKER_TOKEN
+  run "${NQ}" queue
+  assert_failure
+  assert_output --partial 'set WOODPECKER_SERVER and WOODPECKER_TOKEN'
+}
