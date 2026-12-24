@@ -1725,7 +1725,7 @@ nq_since() {
 # pipeline with a task no agent can take, whose pull request is closed: how to cancel it, or with
 # --fix, it is cancelled. Exits 1 when a task it reports is left.
 nq_queue() {
-  local older=${NQ_QUEUE_SECONDS} fix=false tmp now repo page want found rid num pr full state left=0 cancelled
+  local older=${NQ_QUEUE_SECONDS} fix=false tmp now repo page want found rid num pr full state left=0 cancelled waiting past
   while [[ $# -gt 0 ]]; do
     case $1 in
       --older) [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || nq_usage; older=$2; shift ;;
@@ -1761,7 +1761,7 @@ nq_queue() {
       [[ ${found} != true ]] || break
       page=$((page + 1))
     done
-  done < <(jq -r '[.[].repo_id // empty] | unique[]' "${tmp}/tasks")
+  done < <(jq -r '[.[].repo_id // empty] | unique[]' "${tmp}/tasks" || true)
   # One line a task to report: <repo id> TAB <pipeline number> TAB <pr> TAB <repo name> TAB <whether no agent can take it> TAB <what to say>.
   jq -r --argjson now "${now}" --argjson older "${older}" --slurpfile agents "${tmp}/agents" \
     --slurpfile repos "${tmp}/repos" --slurpfile pipes "${tmp}/pipelines" "${NQ_AGENT_JQ}"'
@@ -1796,12 +1796,14 @@ nq_queue() {
     else
       echo "${full} pipeline ${num}: pull request #${pr} is closed, so cancel it: woodpecker-cli pipeline stop ${full} ${num} (or naqsha queue --fix)"
     fi
-  done < <(awk -F'\t' '$5 == "true" { print $1 "\t" $2 "\t" $3 "\t" $4 }' "${tmp}/report" | sort -u)
+  done < <(awk -F'\t' '$5 == "true" { print $1 "\t" $2 "\t" $3 "\t" $4 }' "${tmp}/report" | sort -u || true)
   if [[ ${left} -gt 0 ]]; then
     echo "naqsha queue: ${left} tasks stuck in the queue"
     return 1
   fi
-  echo "naqsha queue: $(jq length "${tmp}/tasks") tasks waiting, each one an agent can take, none past $(nq_since "${older}")"
+  waiting=$(jq length "${tmp}/tasks") || waiting=0
+  past=$(nq_since "${older}")
+  echo "naqsha queue: ${waiting} tasks waiting, each one an agent can take, none past ${past}"
 }
 
 # nq_lint <dir>: each workflow starts with the ready step, followed by another step; in one with no
