@@ -13,12 +13,14 @@
 #                     config file as a link to it (under <url>, else the origin remote's GitHub page,
 #                     else a path); with --json, as one JSON object, for a program or an agent
 #                     with --checks, only the table of every check, by tool, and where each runs
-#   naqsha lint [<dir>] [--strict]
+#   naqsha lint [<dir>] [--strict] [--agents]
 #                     checks every workflow in <dir> starts with a ready step (one with no clone
 #                     too, whose needs mustn't read the checkout), that its settings
 #                     are what the schema allows, that it says what the workflow does and why each
 #                     need is there, and that each secret a later step gets is in its secrets;
-#                     exits 1 when one isn't; with --strict, on a warning too
+#                     exits 1 when one isn't; with --strict, on a warning too; with --agents, also
+#                     that an agent Woodpecker has (WOODPECKER_SERVER, WOODPECKER_TOKEN) can take
+#                     each workflow's labels
 #   naqsha paths [<dir>] [<workflow>] [--write]
 #                     the paths the CI process depends on, as globs, one a line: <dir> itself,
 #                     each file a ready step's needs name, the extension's command and the paths it
@@ -37,6 +39,12 @@
 #                     to be skipped. The map's checks are the ones ready handed the steps (the
 #                     settings file: --settings, else .naqsha/settings.json); with --workflow, the
 #                     ones <name>'s file in <dir> says; with --step, only that step's
+#   naqsha queue [--older <seconds>] [--fix]
+#                     each task in Woodpecker's queue (WOODPECKER_SERVER, with an admin's
+#                     WOODPECKER_TOKEN) that no agent can take (its labels against each agent's),
+#                     and each that has waited longer than <seconds> (default 3600), with its
+#                     pipeline, pull request and labels; for one whose pull request is closed, how to
+#                     cancel its pipeline, or with --fix, cancels it. Exits 1 when one is left
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
 #   naqsha version    the release's version (dev, run from the repo)
@@ -111,13 +119,24 @@ NQ_SCHEMA="${NQ_HOME}/schema/settings.schema.json"
 NQ_MARK=__NAQSHA_SCHEMA__
 # Seconds a service or a registry gets to answer.
 NQ_ANSWER_SECONDS=${NAQSHA_ANSWER_SECONDS:-15}
+# Woodpecker's API, for lint --agents and queue: its address and a token, the variables
+# woodpecker-cli reads. queue needs an admin's token, as the queue and the agents are an admin's.
+NQ_WP_SERVER=${WOODPECKER_SERVER:-}
+NQ_WP_TOKEN=${WOODPECKER_TOKEN:-}
+# A token for GitHub's API, to ask whether a pull request is closed (optional: a public repo's
+# pull requests answer without one).
+NQ_GH_TOKEN=${GITHUB_TOKEN:-}
+# Seconds a task may wait in Woodpecker's queue before queue reports it (--older sets it).
+NQ_QUEUE_SECONDS=${NAQSHA_QUEUE_SECONDS:-3600}
+# The time now, in seconds since 1970: NAQSHA_NOW (for a test), else the clock's.
+NQ_NOW=${NAQSHA_NOW:-}
 
 # What is missing, one "<need>: <why>" each, and whether the need being checked is a hint.
 NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,45p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,53p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -2448,7 +2467,8 @@ nq_explain() {
 case ${1:-} in
   "") nq_plugin ;;
   explain) shift; nq_explain "$@" ;;
-  lint) shift; [[ $# -le 2 ]] || nq_usage; nq_lint "$@" ;;
+  lint) shift; [[ $# -le 3 ]] || nq_usage; nq_lint "$@" ;;
+  queue) shift; nq_queue "$@" ;;
   paths) shift; nq_paths "$@" ;;
   touches) shift; nq_touches "$@" ;;
   ran) shift; nq_ran "$@" ;;
