@@ -5114,3 +5114,320 @@ steps:
   run jq -r '.workflows[0].ready.does' <<<"${output}"
   assert_output 'Builds the project and runs its unit tests.'
 }
+
+# shellchecked <name> <from>: a workflow whose lint step runs ShellCheck from <from>.
+shellchecked() {
+  workflow "$1" "steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the shell scripts.
+      leaves: []
+      programs: {shellcheck: {from: \"$2\", pin: .bazelrc, steps: [lint]}}
+      why: {programs: {shellcheck: the lint step runs it.}}
+  - {name: lint, image: bash, commands: [make lint]}"
+}
+
+# every_file <exceptions>: a workflow on pull requests whose check gets every file, with those
+# exceptions (none when empty).
+every_file() {
+  workflow full "steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints every shell script.
+      stage: pull-request
+      leaves: []
+      programs: {shellcheck: ${TOOLS_IMAGE}}
+      checks: {sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}
+${1:+      exceptions: $1$'\n'}      why: {programs: {shellcheck: a check runs it.}}
+  - {name: lint, image: bash, commands: [make lint]}"
+}
+
+# bats test_tags=issue:108
+@test "practices: a program downloaded where another workflow's image holds it is a break, naming both sides and the setting to change" {
+  shellchecked a 'https://example.test/shellcheck.tgz'
+  shellchecked b 'image:koalaman/shellcheck-alpine:v0.10.0'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'practice programs-from-an-image (Getting programs and images; from naqsha): A program that an image on the maps holds comes from that image, not from a download while the steps run.'
+  assert_line '  keeps: b'
+  assert_line '  breaks: a, step lint: program shellcheck is downloaded from https://example.test/shellcheck.tgz while the steps run; where b, step lint: gets shellcheck from the image koalaman/shellcheck-alpine:v0.10.0. To change: programs.shellcheck.from: image:koalaman/shellcheck-alpine:v0.10.0, with the step started from that image'
+  assert_line --regexp "^naqsha practices: 7 practices; 1 to change, 0 excused, [0-9]+ can't be judged$"
+  # --json carries the same.
+  run bash -c '"$1" practices "$2" --json | jq -c ".practices[] | select(.name == \"programs-from-an-image\")
+    | [.cost, .from, [.keeps[].workflow], (.breaks[] | [.workflow, .step, .file, .what, .like.workflow, .like.step, .like.what, .change]), .excused]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '["Getting programs and images","naqsha",["b"],["a","lint",".woodpecker/a.yml","program shellcheck is downloaded from https://example.test/shellcheck.tgz while the steps run","b","lint","gets shellcheck from the image koalaman/shellcheck-alpine:v0.10.0","programs.shellcheck.from: image:koalaman/shellcheck-alpine:v0.10.0, with the step started from that image"],[]]'
+  # With no image that holds it, the download keeps it; an image a workflow makes, which holds it,
+  # counts too.
+  rm "${WS}/.woodpecker/b.yml"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_line '  keeps: a'
+  workflow img 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes: {images: {steps: {build: ci/steps/Dockerfile, holds: {shellcheck: .bazelrc}}}}
+  - {name: build, image: bash, commands: [make image]}'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line '  breaks: a, step lint: program shellcheck is downloaded from https://example.test/shellcheck.tgz while the steps run; where img: gets shellcheck from the image steps. To change: programs.shellcheck.from: image:steps, with the step started from that image'
+}
+
+# bats test_tags=issue:108
+@test "practices: every file on a pull request where a check of the same tool gets the changed ones is a break; an exception with its reason excuses it, in practices and lint" {
+  checked lint pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, again: The full check runs too.}}' "{shellcheck: ${TOOLS_IMAGE}}"
+  every_file
+  local said='  breaks: full, step lint: check sh gets every file on a pull request; where lint, step lint: check sh of the same tool, shellcheck, gets the changed files. To change: checks.sh.files: changed, with when.every-files-when for the files that change what it finds'
+  local warned="full.yml: warning: it breaks the practice changed-files-on-a-pull-request: check sh gets every file on a pull request; where lint, step lint: check sh of the same tool, shellcheck, gets the changed files: change checks.sh.files: changed, with when.every-files-when for the files that change what it finds, or say under exceptions why it breaks it"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'practice changed-files-on-a-pull-request (How much a check covers; from naqsha): A check on a pull request gets the changed files, where a check of the same tool does.'
+  assert_line '  keeps: lint'
+  assert_line "${said}"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line "${warned}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "${warned}"
+  # Its exception, with its reason: excused, and no warning.
+  every_file '{changed-files-on-a-pull-request: "One file can break another, so it checks them all."}'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_success
+  assert_line '  excused: full, step lint: check sh gets every file on a pull request — One file can break another, so it checks them all.'
+  refute_line "${said}"
+  assert_line --regexp "^naqsha practices: 7 practices; 0 to change, 1 excused, [0-9]+ can't be judged$"
+  run bash -c '"$1" practices "$2" --json | jq -c ".practices[] | select(.name == \"changed-files-on-a-pull-request\") | [.breaks, [.excused[] | [.workflow, .reason]]]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[[],[["full","One file can break another, so it checks them all."]]]'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  assert_output 'naqsha lint: 2 ready steps, all as the schema says'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_line '  breaks the practice changed-files-on-a-pull-request on purpose — One file can break another, so it checks them all.'
+}
+
+# bats test_tags=issue:108
+@test "practices: lint fails on an exception with no reason and on one that names no practice; the plugin takes exceptions and checks nothing of them" {
+  checked lint pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, again: The full check runs too.}}' "{shellcheck: ${TOOLS_IMAGE}}"
+  every_file '{changed-files-on-a-pull-request: ""}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "full.yml: its ready step's exception for the practice changed-files-on-a-pull-request has no reason: say why the workflow breaks it, in a plain sentence"
+  # With no reason, it excuses nothing.
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial '  breaks: full, step lint: check sh gets every file'
+  every_file '{changed-files-on-a-pull-request: ~}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "full.yml: its ready step's exception for the practice changed-files-on-a-pull-request has no reason: say why the workflow breaks it, in a plain sentence"
+  every_file '{no-such-practice: It is a choice.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "full.yml: its ready step's exceptions name no-such-practice, which is no practice naqsha practices knows: fix the name, or take it off"
+  plugin '{"does": "Lints.", "exceptions": {"started-once": "Each step runs on its own machine."}}'
+  assert_success
+  assert_line 'ready: test has all it needs'
+}
+
+# bats test_tags=issue:108
+@test "practices: a check after the merge that runs a tool again on files a pull request passed is a break, unless its again says why" {
+  local p="{shellcheck: ${TOOLS_IMAGE}}"
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}}' "${p}"
+  checked main after-merge '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line '  breaks: main, step lint: check sh runs shellcheck again after the merge, on files a pull request already passed; where pr, step lint: check sh passed the changed files on the pull request. To change: take check sh off after-merge (its stage), or say under checks.sh.again why it runs again'
+  checked main after-merge '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every, again: Two merges can each pass alone and break together.}}' "${p}"
+  run bash -c '"$1" practices "$2" --json | jq -c ".practices[] | select(.name == \"passed-files-not-checked-again\") | [[.keeps[].workflow], .breaks]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[["main"],[]]'
+}
+
+# bats test_tags=issue:108
+@test "practices: a clone that says Git LFS in a repo with no LFS files is a break; with LFS files it keeps it; by the git plugin's default alone it can't be judged" {
+  local flow
+  for flow in big:true small:false; do
+    workflow "${flow%%:*}" "clone:
+  - name: git
+    image: woodpeckerci/plugin-git:2.6
+    settings: {lfs: ${flow#*:}}
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}"
+  done
+  workflow plain 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'practice git-lfs-only-with-lfs-files (Getting the repo; from naqsha): A clone runs Git LFS only in a repo that keeps files in it.'
+  assert_line '  keeps: small'
+  assert_line '  breaks: big: its clone runs Git LFS, and the repo keeps no file in it; where small: clones with no Git LFS. To change: lfs: false in its clone: block'
+  assert_line "  can't judge: plain: its clone runs Git LFS: only by the default of the git plugin, as its clone: block does not set lfs"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line 'big.yml: warning: it breaks the practice git-lfs-only-with-lfs-files: its clone runs Git LFS, and the repo keeps no file in it; where small: clones with no Git LFS: change lfs: false in its clone: block, or say under exceptions why it breaks it'
+  refute_line --partial 'plain.yml: warning'
+  run bash -c '"$1" explain --json "$2" | jq -c "[.repo, .lfs_files, [.workflows[] | [.workflow, .clone_defaults]]]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output '[null,false,[["big",["history","submodules","merged"]],["plain",["history","lfs","submodules","merged"]],["small",["history","submodules","merged"]]]]'
+  # A repo that keeps files in LFS.
+  printf '*.psd filter=lfs diff=lfs merge=lfs -text\n' >"${WS}/.gitattributes"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_line '  keeps: big; plain; small'
+  run bash -c '"$1" explain --json "$2" | jq -c .lfs_files' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output 'true'
+}
+
+# bats test_tags=issue:108
+@test "practices: a program several steps start, which another workflow starts once a run, is a break" {
+  workflow build 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds and tests.
+      leaves: []
+      programs: {bazel: {from: checkout, steps: [build, test]}}
+      why: {programs: {bazel: the steps run it.}}
+  - {name: build, image: bash, commands: [make build]}
+  - {name: test, image: bash, commands: [make test]}'
+  workflow lint 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints.
+      leaves: []
+      programs: {bazel: {from: checkout, steps: [lint]}}
+      once: [bazel]
+      why: {programs: {bazel: the lint step runs it.}, once: {bazel: Bazel takes a minute to start.}}
+  - {name: lint, image: bash, commands: [make lint]}'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'practice started-once (Starting things; from naqsha): A program that another workflow starts once a run is not started by each of several steps.'
+  assert_line '  keeps: lint'
+  assert_line '  breaks: build, step build: program bazel is started by each of the steps build, test; where lint: starts bazel once a run. To change: once: [bazel], with one step running the checks that need it'
+}
+
+# bats test_tags=issue:108
+@test "practices: across two maps, one a file explain --json wrote, a break names each side's repo" {
+  git -C "${WS}" remote add origin git@github.com:owner/repo-a.git
+  shellchecked lint 'image:koalaman/shellcheck-alpine:v0.10.0'
+  "${NQ}" explain --json "${WS}/.woodpecker" >"${BATS_TEST_TMPDIR}/a.json"
+  local b="${BATS_TEST_TMPDIR}/b"
+  mkdir -p "${b}/.woodpecker"
+  git -C "${b}" init -q
+  git -C "${b}" remote add origin https://github.com/owner/repo-b.git
+  rm -r "${WS}/.woodpecker"
+  shellchecked lint 'https://example.test/shellcheck.tgz'
+  mv "${WS}/.woodpecker/lint.yml" "${b}/.woodpecker/lint.yml"
+  run "${NQ}" practices "${BATS_TEST_TMPDIR}/a.json" "${b}/.woodpecker"
+  assert_failure 1
+  assert_line '  keeps: owner/repo-a lint'
+  assert_line '  breaks: owner/repo-b lint, step lint: program shellcheck is downloaded from https://example.test/shellcheck.tgz while the steps run; where owner/repo-a lint, step lint: gets shellcheck from the image koalaman/shellcheck-alpine:v0.10.0. To change: programs.shellcheck.from: image:koalaman/shellcheck-alpine:v0.10.0, with the step started from that image'
+  run bash -c '"$1" practices "$2" "$3" --json | jq -c ".repos, (.practices[] | select(.name == \"programs-from-an-image\") | .breaks[] | [.repo, .like.repo])"' _ "${NQ}" "${BATS_TEST_TMPDIR}/a.json" "${b}/.woodpecker"
+  assert_output '["owner/repo-a","owner/repo-b"]
+["owner/repo-b","owner/repo-a"]'
+  # Something that is no map is refused.
+  printf '{"not": "a map"}' >"${BATS_TEST_TMPDIR}/odd.json"
+  run "${NQ}" practices "${BATS_TEST_TMPDIR}/odd.json"
+  assert_failure 2
+  assert_output --partial "isn't a map"
+}
+
+# bats test_tags=issue:108
+@test "ran: a ran line can say its time, cache result and result, and the old form reads as before" {
+  mkdir -p "${WS}/.naqsha"
+  printf '%s' '{"checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"},
+    "md": {"does": "Lints Markdown.", "step": "lint", "tool": "markdownlint", "files": "changed"},
+    "unit": {"does": "Runs the tests.", "step": "lint", "tool": "go test", "files": "reached"}}}' >"${WS}/.naqsha/settings.json"
+  printf 'ran\tsh\t12 scripts\tseconds=40\tcache=miss\tresult=pass\nran\tmd\t3 files\nran\tunit\tresult=fail\tseconds=7.5\n' >"${BATS_TEST_TMPDIR}/ran.tsv"
+  run "${NQ}" ran "${BATS_TEST_TMPDIR}/ran.tsv"
+  assert_success
+  assert_line 'naqsha ran: sh ran on 12 scripts (40 s, cache miss, result pass)'
+  assert_line 'naqsha ran: md ran on 3 files'
+  assert_line 'naqsha ran: unit ran (7.5 s, result fail)'
+  assert_line --partial 'naqsha ran: what ran is what the map says: 3 ran, 0 skipped'
+}
+
+# bats test_tags=issue:108
+@test "practices --ran: a slow check that seldom fails on each pull request, and a cache that misses on most runs, are breaks; with no report they can't be judged" {
+  checked pr pull-request '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}, unit: {does: Runs the tests., step: lint, tool: go test, files: reached, reuses: test-results}}'
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_line "  can't judge: pr, step lint: check sh runs on each pull request: 0 runs say its time and result, and judging it takes 5"
+  assert_line "  can't judge: pr, step lint: check unit reuses the cache test-results: 0 runs say whether it used a cached result, and judging it takes 5"
+  # Reports in the old form say neither.
+  local i args=()
+  printf 'ran\tsh\nran\tunit\n' >"${BATS_TEST_TMPDIR}/old.tsv"
+  run "${NQ}" practices "${WS}/.woodpecker" --ran "${BATS_TEST_TMPDIR}/old.tsv"
+  assert_line "  can't judge: pr, step lint: check sh runs on each pull request: 0 runs say its time and result, and judging it takes 5"
+  for i in 1 2 3 4 5; do
+    printf 'ran\tsh\tseconds=40%s\tresult=pass\nran\tunit\tseconds=10\tcache=miss\tresult=fail\n' "${i}" >"${BATS_TEST_TMPDIR}/run-${i}.tsv"
+    args+=(--ran "${BATS_TEST_TMPDIR}/run-${i}.tsv")
+  done
+  run "${NQ}" practices "${WS}/.woodpecker" "${args[@]}"
+  assert_failure 1
+  assert_line 'practice slow-checks-off-pull-requests (When a check runs; from naqsha): A slow check that seldom fails runs in the merge queue, not on each pull request.'
+  assert_line '  breaks: pr, step lint: check sh takes 403 s (the median of 5 runs), failed in 0 of them, and runs on each pull request. To change: checks.sh.stage: merge-queue (with merge-queue in its workflow stage), so it runs once, before the merge'
+  assert_line 'practice caches-that-hit (Reusing results; from naqsha): A check that reuses a cache finds a result in it on most runs.'
+  assert_line '  breaks: pr, step lint: check unit found no result in the cache test-results in 5 of 5 runs. To change: makes.caches.test-results.key: fewer parts, ones that change less often than each run'
+  # A fast check, or one that hits: kept. What counts as slow is a setting.
+  NAQSHA_SLOW_SECONDS=500 run "${NQ}" practices "${WS}/.woodpecker" "${args[@]}"
+  refute_line --partial 'breaks: pr, step lint: check sh'
+  for i in 1 2 3 4 5; do
+    printf 'ran\tunit\tcache=hit\n' >"${BATS_TEST_TMPDIR}/run-${i}.tsv"
+  done
+  run bash -c '"$1" practices "$2" "${@:3}" --json | jq -c ".practices[] | select(.name == \"caches-that-hit\") | [.keeps, .breaks]"' _ "${NQ}" "${WS}/.woodpecker" "${args[@]}"
+  assert_output '[[{"repo":"'"${WS}"'/.woodpecker","workflow":"pr"}],[]]'
+}
+
+# bats test_tags=issue:108
+@test "practices: an extension's practices word adds practices, held against the map like the rest; one without the word adds none" {
+  cat >"${WS}/ext-practices" <<'EOF'
+#!/usr/bin/env bash
+case $1 in
+  schema) echo '{"properties": {}}' ;;
+  practices) cat <<'JSON'
+[{"name": "bazel-config", "says": "A workflow that runs Bazel names its .bazelrc, where its cache flags are.", "cost": "Reusing results",
+  "reads": ["programs.bazel", "configs.bazel"],
+  "rule": ".maps[] | .repo as $r | .workflows[] | select(.ready.settings.programs.bazel != null) | {repo: $r, workflow, step: null, what: \"its steps run Bazel\", verdict: (if .ready.settings.configs.bazel then \"keeps\" else \"breaks\" end), like: null, change: \"configs.bazel: .bazelrc\"}"},
+ {"name": "started-once", "says": "Taken by naqsha's own.", "cost": "Starting things", "rule": "empty"},
+ {"name": "no rule"}]
+JSON
+    ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${WS}/ext-practices"
+  local flow='steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds it.
+      leaves: []
+      extension: EXT
+      programs: {bazel: {from: checkout}}
+      why: {programs: {bazel: the build step runs it.}}
+  - {name: build, image: bash, commands: [make build]}'
+  workflow tools "${flow/EXT/./ext-practices}"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line 'practice bazel-config (Reusing results; from ./ext-practices): A workflow that runs Bazel names its .bazelrc, where its cache flags are.'
+  assert_line '  breaks: tools: its steps run Bazel. To change: configs.bazel: .bazelrc'
+  assert_line 'practice started-once (Starting things; from naqsha): A program that another workflow starts once a run is not started by each of several steps.'
+  refute_line --partial 'Taken by'
+  assert_line --regexp "^naqsha practices: 8 practices; 1 to change, 0 excused, [0-9]+ can't be judged$"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_line 'tools.yml: warning: it breaks the practice bazel-config: its steps run Bazel: change configs.bazel: .bazelrc, or say under exceptions why it breaks it'
+  # An extension that doesn't know the word adds none, and the rest are as before.
+  workflow tools "${flow/EXT/./ext}"
+  run "${NQ}" practices "${WS}/.woodpecker"
+  assert_success
+  refute_line --partial 'bazel-config'
+  assert_line --regexp "^naqsha practices: 7 practices; 0 to change, 0 excused, [0-9]+ can't be judged$"
+}

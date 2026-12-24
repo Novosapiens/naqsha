@@ -289,6 +289,7 @@ So the map is of the cases in the folder, and of no others.
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
 | `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only`, or a map of them by step name, a condition for each step | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); as a map, each step's answer is written under `skips`, and every need is checked ([a condition for one step](#a-condition-for-one-step)); `lint` fails on a name the extension doesn't declare, on `only` with no extension, and on a step name no step after ready has |
 | `clone` | `step:<name>`: the workflow [clones with its own program](#a-workflow-that-clones-with-its-own-program), the plugin step `<name>` before `ready` | Nothing; `lint` fails when that step isn't first, is no plugin step, or the workflow doesn't set `skip_clone: true` |
+| `exceptions` | The [practices](#practices-the-same-work-for-less) the workflow breaks on purpose, each by its name, with the reason | Nothing; `naqsha practices` names each break it excuses with the reason, and `lint` doesn't warn of it; `lint` fails on one with no reason, and on a name that is no practice |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
 Woodpecker hands each setting to the plugin as a variable, `PLUGIN_<NAME>`: a list of plain values joined with commas, a map as JSON.
@@ -434,6 +435,99 @@ How much a check covers:
 
 With `--json`, `explain --costs` prints one object: `kinds`, a list of `{kind, notes, rows}` in the same order, and `unreadable`.
 `notes` is the table's every `{setting, value, note}` for that kind, and each row is `{workflow, costs}`, or `{workflow, check, costs}`, with `costs` the row's notes (`[]` when the map says nothing).
+
+## Practices: the same work for less
+
+A practice is a way to do a run's work for less, held against the map: two like things on it that do the same work two ways, where one way costs more.
+`naqsha practices` says, for each practice, which workflows keep it, which break it, and where the map says too little to judge.
+A break names both sides: the step that breaks the practice, and the step on the maps that does the same work for less, when one does.
+It says the setting to change, too.
+
+| Practice | Kind of cost | It is broken by | Reads |
+| --- | --- | --- | --- |
+| `programs-from-an-image` | Getting programs and images | A program downloaded from an `https://` URL while the steps run, which an image on the maps holds: one a program comes `from` (`image:<name>`), or one whose `makes.images.<name>.holds` lists it | `programs.<name>.from`, `makes.images.<name>.holds` |
+| `changed-files-on-a-pull-request` | How much a check covers | A check that gets `every` file on a pull request, where a check of the same tool gets the `changed` (or `reached`) files there | `checks.<name>.files`, `checks.<name>.tool`, `checks.<name>.stage`, `stage` |
+| `passed-files-not-checked-again` | When a check runs | A check after the merge (`after-merge`, not `pull-request`) that runs a tool again on files that overlap those a pull request's check of the same tool passed, in the same repo, with no [`again`](#what-a-workflow-checks) | `checks.<name>.again`, `checks.<name>.files`, `checks.<name>.stage`, `stage` |
+| `git-lfs-only-with-lfs-files` | Getting the repo | A [clone](#how-a-workflow-gets-the-repo) that runs Git LFS as its `clone:` block or its clone step's `clone.lfs` says, in a repo whose `.gitattributes` files send no path to LFS | `clone.lfs`, the `clone:` block's `lfs`, `.gitattributes` |
+| `started-once` | Starting things | A program each of several `steps` starts, which another workflow starts [`once`](#programs-started-once-a-run) a run | `programs.<name>.steps`, `once` |
+| `slow-checks-off-pull-requests` | When a check runs | A check on each pull request that is slow (the median of its times is 300 seconds or more) and seldom fails (in at most one run of 20) | `checks.<name>.stage`, `stage`, the `ran` lines' `seconds` and `result` |
+| `caches-that-hit` | Reusing results | A check that `reuses` a cache and found no result in it on most runs | `checks.<name>.reuses`, `makes.caches.<name>.key`, the `ran` lines' `cache` |
+
+Two practices are judged where the map can't say enough:
+
+- `git-lfs-only-with-lfs-files` can't judge a clone that runs Git LFS only by the git plugin's default, as its `clone:` block doesn't set `lfs`: the workflow never chose it.
+- The last two need what ran: each `ran` line can say a check's [`seconds`, `cache` and `result`](#comparing-the-checks-with-what-ran). With no report, or fewer than 5 runs that say what a practice reads, a check can't be judged.
+
+`NAQSHA_SLOW_SECONDS` (default 300) sets what counts as slow, and `NAQSHA_LEAST_RUNS` (default 5) how many runs a check needs.
+
+A workflow that breaks a practice on purpose says so in its `ready` step's settings, with the reason, as `again` does for a check:
+
+```yaml
+exceptions:
+  changed-files-on-a-pull-request: The schema check must see every file, as one file can break another.
+```
+
+Its break is then excused: `naqsha practices` names it with the reason, and `lint` doesn't warn of it.
+An exception needs no reason under `why`, as it is its own reason.
+`naqsha explain` prints each one as `breaks the practice <name> on purpose — <reason>`.
+
+### Practices across many repos
+
+`naqsha practices` takes several maps at once, so a finding can name a step in another repo that does the same work for less.
+Each map is a folder of workflows, or a file that `naqsha explain --json` wrote, such as the maps Neev keeps of the repos it sets up:
+
+```bash
+naqsha explain --json repo-a/.woodpecker >maps/repo-a.json
+naqsha practices maps/repo-a.json maps/repo-b.json --ran runs/b-1.tsv --ran runs/b-2.tsv
+```
+
+A `--ran` report belongs to the map named before it (here, `repo-b`'s), or the first map when none is before it.
+Each `ran` line counts for the one workflow of that map whose `ready` step has its check; a line whose check is in no workflow there, or in several, isn't counted.
+A map's repo is its `repo`, the `origin` remote's GitHub name that `explain --json` says, else the folder or file it came from.
+With several maps, each side of a finding is named with its repo:
+
+```text
+practice programs-from-an-image (Getting programs and images; from naqsha): A program that an image on the maps holds comes from that image, not from a download while the steps run.
+  keeps: owner/repo-a lint
+  breaks: owner/repo-b lint, step lint: program shellcheck is downloaded from https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz while the steps run; where owner/repo-a lint: gets shellcheck from the image koalaman/shellcheck-alpine:v0.10.0. To change: programs.shellcheck.from: image:koalaman/shellcheck-alpine:v0.10.0, with the step started from that image
+naqsha practices: 7 practices; 1 to change, 0 excused, 0 can't be judged
+```
+
+A practice with nothing on the maps to judge says so.
+`naqsha practices` exits 1 when a break isn't excused, and 2 for a map or report it can't read.
+
+With `--json`, it prints one object: `repos`, each map's repo, and `practices`, each `{name, says, cost, reads, from, keeps, breaks, excused, unjudged}`.
+`keeps` is each `{repo, workflow}` that keeps it; each of `breaks` and `excused` is `{repo, workflow, step, file, what, like, change}`, `like` the other side (`{repo, workflow, step, what}`, or `null`), and an excused one has its `reason`; each of `unjudged` is `{repo, workflow, step, what, why}`.
+
+`explain --json` says what the practices read that the settings don't: `repo`, the repo's name on GitHub (`null` when it has none); `lfs_files`, whether its `.gitattributes` files send a path to Git LFS (`null` when it can't tell); and for each workflow, `clone_defaults`, the keys of its clone that are the git plugin's defaults, as its `clone:` block doesn't set them.
+
+### Practices in lint
+
+`naqsha lint` holds each practice against the folder's own map, with no report.
+It warns on each break the map doesn't excuse, naming the workflow, the other side and the setting to change, so `lint --strict` fails on it:
+
+```text
+full.yml: warning: it breaks the practice changed-files-on-a-pull-request: check sh gets every file on a pull request; where lint, step lint: check sh of the same tool, shellcheck, gets the changed files: change checks.sh.files: changed, with when.every-files-when for the files that change what it finds, or say under exceptions why it breaks it
+```
+
+It fails on an exception with no reason, and on one that names no practice it knows.
+
+### A practice of an extension's
+
+An extension can add practices that only its project's tools know, such as a build tool's flags.
+It prints them for the word `practices`, as a JSON list in the same form as Naqsha's own, which [docs/adr/108-practices-and-their-exceptions.md](docs/adr/108-practices-and-their-exceptions.md) decides:
+
+```json
+[{"name": "bazel-config", "says": "A workflow that runs Bazel names its .bazelrc, where its cache flags are.", "cost": "Reusing results",
+  "reads": ["programs.bazel", "configs.bazel"],
+  "rule": ".maps[] | .repo as $r | .workflows[] | select(.ready.settings.programs.bazel != null) | {repo: $r, workflow, step: null, what: \"its steps run Bazel\", verdict: (if .ready.settings.configs.bazel then \"keeps\" else \"breaks\" end), like: null, change: \"configs.bazel: .bazelrc\"}"}]
+```
+
+`rule` is a jq program.
+Its input is `{maps, runs, limits}`: `maps`, each repo's map as `explain --json` prints it, with `repo`; `runs`, each `ran` line placed on its workflow, `{repo, workflow, check, seconds, cache, result}`; and `limits`, `{slow_seconds, least_runs}`.
+It prints a result for each thing it judges: `{verdict, repo, workflow, step, what}`, with `verdict` `keeps`, `breaks` or `unjudged`; a break has `like` and `change`, and an unjudged one `why`.
+`naqsha practices` and `lint` hold an extension's practices against the map with the rest, and a practice of the same name as one of Naqsha's is left out.
+An extension that doesn't know the word adds none.
 
 ## Service containers
 
@@ -1180,6 +1274,18 @@ The steps write a report: a line for each check, its fields separated by tabs.
 | `ran<TAB><check>` | The check ran, whatever it found. A third field may say what it ran on, for whoever reads the log; it isn't compared |
 | `skipped<TAB><check><TAB><why>` | The check didn't run this time, and why. A skip with no reason isn't counted |
 
+A `ran` line can say more, each as a field of its own after the check's name, in any order:
+
+| Field | What it says |
+| --- | --- |
+| `seconds=<n>` | How long the check took, in seconds |
+| `cache=hit` or `cache=miss` | Whether it used a cached result |
+| `result=pass` or `result=fail` | Whether it found nothing, or something |
+
+Each is optional, and a line without them reads as before.
+`naqsha ran` prints them after the check: `shellcheck ran on 12 scripts (40 s, cache miss, result pass)`.
+[`naqsha practices`](#practices-the-same-work-for-less) reads them, to judge the practices that need what ran.
+
 ```yaml
   - name: lint
     image: bash
@@ -1587,6 +1693,7 @@ It is a command, named in the `extension` setting and run from the checkout's ro
 | `builder <name>` | Optional: whether the tool `<name>`, on an image's `builder` list, can build images here, with each secret in its environment; exits 0 when it can, 1 when it can't, with a line saying why. Any other exit counts as can't |
 | `names` | Optional: prints one JSON object of the short names it knows, by where they are used, each with one sentence (see below). An extension that doesn't know the word takes any short name, as before, and `lint` notes it once |
 | `only <name>` | Optional: whether the condition `<name>`, which a ready step's [`only`](#running-only-when-a-condition-holds) names and `names` declares under `only`, holds, with each secret in its environment. Exits 0 when it does, 1 when it doesn't, with a line saying why; any other exit is only noted, and the steps do their work |
+| `practices` | Optional: prints a JSON list of its own [practices](#practices-the-same-work-for-less), each in the same form as Naqsha's: `{name, says, cost, reads, rule}`. `naqsha practices` and `lint` hold them against the map with the rest. An extension that doesn't know the word adds none |
 | `source <kind> <name>` | Optional: whether a source only it knows is there, with each secret in its environment: a program from `image:<name>` that the workflow doesn't make and `names` declares under `images` (`source image <name>`); a name taken, or a program from `cache:<name>`, that the workflow doesn't make and `names` declares under `sources` (`source cache <name>`). Exits 0 when it is there, 1 when it isn't, with a line saying why; any other exit is only noted |
 
 ### The names it knows
@@ -1662,10 +1769,11 @@ It asks GitHub with `GITHUB_TOKEN` when it is set (a private repo needs one).
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks \| --costs] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path, and under each line that says a cost, [its note](#what-explain-says-of-each-cost); with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs. With `--costs`, only [the map by kind of cost](#what-explain-says-of-each-cost), a part per kind |
-| `naqsha lint [<dir>] [--strict] [--agents]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too; with `--agents`, it fails on a workflow [no agent can take](#tasks-no-agent-can-take) too |
+| `naqsha lint [<dir>] [--strict] [--agents]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from), and on a [practice](#practices-the-same-work-for-less) a workflow breaks with no exception; it fails on an exception with no reason, or one that names no practice; with `--strict`, a warning fails it too; with `--agents`, it fails on a workflow [no agent can take](#tasks-no-agent-can-take) too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]` | [Compares the checks with what ran](#comparing-the-checks-with-what-ran): `<file>` is the steps' report, a line for each check. Exits 1, naming each, on a check that ran and isn't on the map, and on one on the map that neither ran nor was said to be skipped; 2 for a report or a settings file it can't read |
+| `naqsha practices [<dir> \| <map.json>]... [--ran <report>]... [--json]` | Holds each [practice](#practices-the-same-work-for-less) against the maps (each folder's, default `.woodpecker`, or a file `explain --json` wrote) and the `ran` reports given: the workflows that keep it, each break with both sides and the setting to change, each one an exception excuses, and what can't be judged; with `--json`, as data. Exits 1 on a break no exception excuses, 2 for a map or report it can't read |
 | `naqsha queue [--older <seconds>] [--fix]` | Prints each task in Woodpecker's queue [no agent can take](#tasks-no-agent-can-take), and each that has waited longer than `<seconds>` (default 3600), with its pipeline, pull request and labels, and how to cancel a pipeline of a closed pull request (`--fix` cancels it); exits 1 when one is left, 2 when Woodpecker doesn't answer |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
 | `naqsha version` | Prints the release's version (`dev` in the repo) |
