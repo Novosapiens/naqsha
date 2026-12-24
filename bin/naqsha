@@ -1921,12 +1921,34 @@ nq_queue() {
   echo "naqsha queue: ${waiting} tasks waiting, each one an agent can take, none past ${past}"
 }
 
+# nq_lint_agents <flows>: for lint --agents, a problem line for each workflow ({file, doc}) whose
+# tasks no agent Woodpecker has can take: the labels they carry (its labels, and its platform) are
+# ones no one agent offers, so they would wait in the queue for ever. Fails (2) when it can't tell.
+nq_lint_agents() {
+  local agents
+  nq_wp_need
+  agents=$(mktemp) || nq_fail "couldn't make a temporary file"
+  nq_wp_agents "${agents}"
+  jq -r --slurpfile a "${agents}" "${NQ_JQ}${NQ_AGENT_JQ}"' $a[0] as $agents | .[] | .file as $f | (.doc // {}) as $d
+    | select(($d | nq_steps) != [])
+    | (if ($d.labels | type) == "object" then $d.labels else {} end) + (if ($d.platform | type) == "string" then {platform: $d.platform} else {} end)
+    | with_entries(select(.value | tostring | contains("$" + "{") | not)) as $l
+    | select($agents | nq_agents_for($l) == [])
+    | "\($f): no agent Woodpecker has can take its tasks, so they would wait in the queue for ever: \(
+        if $agents == [] then "no agent is registered" else
+        [$l | to_entries[] | select(.value != null and (.value | tostring) != "") | {(.key): .value} as $one
+         | select($agents | nq_agents_for($one) == []) | "\(.key)=\(.value)"] as $no
+        | "\(if $no == [] then "no one agent offers all of \($l | nq_label_text)" else "no agent offers \($no | join(", "))" end) (\($agents | nq_closest($l)))" end); give the workflow labels an agent offers (or an agent these labels)"' <<<"$1" \
+    || { rm -f "${agents}"; nq_fail "couldn't match the workflows' labels against Woodpecker's agents"; }
+  rm -f "${agents}"
+}
+
 # nq_lint <dir>: each workflow starts with the ready step (after the clone step its clone setting
 # names, if any), followed by another step; in one with no clone (skip_clone, and no clone step),
 # its needs read nothing from the checkout; and the ready step's settings are what the schema (and its extension's) allows, say what the
 # workflow does, and give each need a reason under why, and no reason a need it doesn't have.
 nq_lint() {
-  local dir=.woodpecker strict=false agents=false root flows problems=() warnings=() line file settings ext schema instance said paths words n=0 cache kpart kfile kname
+  local dir=.woodpecker strict=false agents=false root flows problems=() warnings=() line file settings ext schema instance said paths words n=0 cache kpart kfile kname nobody
   while [[ $# -gt 0 ]]; do
     case $1 in
       --strict) strict=true ;;
@@ -2553,26 +2575,11 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | "\($f)\t\($s[0].settings // {} | tojson)"' <<<"${flows}" || true)
   rm -f "${schema}" "${instance}"
-  # With --agents: the labels each workflow's tasks carry (its labels, and its platform) are ones
-  # an agent Woodpecker has offers, else its tasks would wait in the queue for ever.
   if ${agents}; then
-    nq_wp_need
-    nq_wp_agents "${schema}"
-    jq -r --slurpfile a "${schema}" "${NQ_JQ}${NQ_AGENT_JQ}"' $a[0] as $agents | .[] | .file as $f | (.doc // {}) as $d
-      | select(($d | nq_steps) != [])
-      | (if ($d.labels | type) == "object" then $d.labels else {} end) + (if ($d.platform | type) == "string" then {platform: $d.platform} else {} end)
-      | with_entries(select(.value | tostring | contains("$" + "{") | not)) as $l
-      | select($agents | nq_agents_for($l) == [])
-      | "\($f): no agent Woodpecker has can take its tasks, so they would wait in the queue for ever: \(
-          if $agents == [] then "no agent is registered" else
-          [$l | to_entries[] | select(.value != null and (.value | tostring) != "") | {(.key): .value} as $one
-           | select($agents | nq_agents_for($one) == []) | "\(.key)=\(.value)"] as $no
-          | "\(if $no == [] then "no one agent offers all of \($l | nq_label_text)" else "no agent offers \($no | join(", "))" end) (\($agents | nq_closest($l)))" end); give the workflow labels an agent offers (or an agent these labels)"' <<<"${flows}" >"${schema}.said" \
-      || { rm -f "${schema}" "${schema}.said"; nq_fail "couldn't match the workflows' labels against Woodpecker's agents"; }
+    nobody=$(nq_lint_agents "${flows}") || exit 2
     while IFS= read -r line; do
       [[ -n ${line} ]] && problems+=("${line}")
-    done <"${schema}.said"
-    rm -f "${schema}" "${schema}.said"
+    done <<<"${nobody}"
   fi
   [[ ${#warnings[@]} -eq 0 ]] || printf '%s\n' "${warnings[@]}"
   if [[ ${#problems[@]} -gt 0 ]]; then

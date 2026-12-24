@@ -113,6 +113,7 @@ Woodpecker gives a task to an agent whose labels match the task's, and a task no
 `NQ_AGENT_JQ` holds that match, so `lint --agents` and `queue` decide it the same way:
 `nq_offers` is what an agent offers, `nq_lacks` what it lacks of a task's labels, `nq_agents_for` the agents that lack nothing, and `nq_closest` the ones that lack the least.
 `nq_wp` is the one caller of Woodpecker's API, with `WOODPECKER_SERVER` and `WOODPECKER_TOKEN`, and `nq_wp_agents` reads the agents that take tasks.
+`nq_lint_agents` matches each workflow's labels for `lint --agents`.
 `nq_queue` reads the queue, each task's pipeline and repo, and prints each task no agent can take or that has waited past `--older`.
 `nq_pr_state` asks GitHub whether a pipeline's pull request is closed; such a pipeline is one to cancel, and `--fix` cancels it.
 These are the only commands that talk to Woodpecker: the rest read the files alone.
