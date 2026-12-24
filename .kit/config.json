@@ -14,5 +14,8 @@
     "build_file": "BUILD.bazel"
   },
   "pr_title": "conventional",
-  "test_reports": false
+  "test_reports": false,
+  "github_workflow": {
+    "enabled": false
+  }
 }
