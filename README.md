@@ -218,7 +218,7 @@ So the map is of the cases in the folder, and of no others.
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
-| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, and its check; [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
+| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, its check, and the files that give it its name (`key`); [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives, a cache with what keys it (`key`) and where it lives (`at`) | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `moves` | What each step sends to another machine, by step name: each `{what, to, sends}` | Nothing; `lint` checks each name is on the map (see [below](#what-a-step-sends-to-another-machine)) |
@@ -241,11 +241,11 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | Kind of cost | Said with | A speed-up said with them | Not said yet |
 | --- | --- | --- | --- |
 | Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
-| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`programs.<name>.steps`](#programs-the-steps-run), [`programs.<name>.compiled`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | What keys an image |
+| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`programs.<name>.steps`](#programs-the-steps-run), [`programs.<name>.compiled`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes), [`makes.images.<name>.key`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}`; the image is built again only when a file its `key` names changes | |
 | Starting things | [`services`](#service-containers), [`once`](#programs-started-once-a-run) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | How long a program takes to start |
 | How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.stage`](#a-checks-own-stage), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | |
-| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, and where a cache is kept |
+| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.at`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.cleaned-by`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file and the program's version, kept on the agent's disk, and the others restore from it: `makes: {caches: {deps: {key: [composer.lock, "program:php"], at: agent}}}`, `takes: [deps]` | |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings), [`moves.<name>`](#what-a-step-sends-to-another-machine) | The engine gets only the parts of the checkout and the image it lacks: `moves: {test: [{what: repo, to: engine, sends: missing}]}` | How long a move takes |
 | Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed`; one step passes without its work when it has none, `only: {conflicts: has-conflicts}` | Stopping Woodpecker from starting a step that has nothing to do |
 
@@ -443,6 +443,7 @@ images: [steps]
 - `holds`: each tool it holds, by the file that pins the tool's version, so the pin is written once, where it is kept.
 - `lacks`: what it must not hold, kept out on purpose.
 - `test`: a check of its contents that holds it to `holds` and `lacks`, such as a [container-structure-test](https://github.com/GoogleContainerTools/container-structure-test) file (`fileExistenceTests` with `shouldExist: false` for what it lacks, `commandTests` for a tool's version). Naqsha doesn't run it.
+- `key`: the files whose content gives the image its name, such as `[ci/steps/Dockerfile, .bazelversion]`. While none of them changes, it is the same image, and it isn't built again. `lint` fails on one that isn't in the checkout, and `paths` counts each.
 - `note`: plain sentences, for anything else.
 - `builder`: the tools that may build it, in order, such as `[native, dagger]` or `[step:publish]`. See below.
 
@@ -550,8 +551,48 @@ A file's spec:
 
 A cache's spec:
 - `holds`: each tool it holds, by the file that pins its version. A program from the cache (`from: cache:<name>`) is one it holds. Optional.
-- `key`: the file whose content keys it, such as a lock file. Optional.
+- `key`: what keys it: one file, such as a lock file, or a list of parts. Optional.
+- `at`: where it lives: one of the ready step's `services`, or `agent`, the disk of the machine the steps run on. Optional.
+- `cleaned-by`: `place` when the place it lives at clears it itself, such as a container engine's own garbage collection. Then no workflow needs to clean it. It needs `at`. Optional.
 - `note`: plain sentences. Optional.
+
+A cache saves time only while its key stays the same.
+So the key names each thing whose change must empty the cache, and nothing else.
+Each part of a list is one of these:
+
+| Part | What it adds to the key |
+| --- | --- |
+| `go.sum` | The content of a file in the checkout |
+| `web/` or `web/**/*.ts` | The content of every file in a folder (ending in `/`), or every file a glob matches (`**` crosses folders, `*` doesn't) |
+| `.woodpecker.env#WEB_COMMITID` | The value of one `NAME=` line of a file that holds other values too |
+| `commit` | The commit the run is for |
+| `image:<name>` | The digest of an image a workflow makes, or one the extension [declares](#the-names-it-knows) |
+| `program:<name>` | The pinned version of a program on the workflow's `programs` |
+
+[OpenCloud](https://github.com/opencloud-eu/opencloud/blob/main/.woodpecker.star) keys one cache by every file in a folder, one by two lock files and a program's version, and one by the commit a line of an env file pins:
+
+```yaml
+makes:
+  caches:
+    web-build: {key: [services/web/], at: s3}
+    php-deps: {key: [composer.lock, vendor-bin/behat/composer.lock, "program:php"], at: s3}
+    web-tests: {key: [".woodpecker.env#WEB_COMMITID"], at: s3}
+```
+
+Here `s3` is one of the ready step's `services`.
+A cache on the agent's disk that the container engine clears itself needs no cleaner:
+
+```yaml
+makes:
+  caches:
+    test-results:
+      key: [go.sum, "image:steps", "program:go"]
+      at: agent
+      cleaned-by: place
+```
+
+A key part that changes on its own, such as the digest of an image that is built again each run, empties the cache each time.
+The map shows it: the cache's key names the image, and the image's own `key` says what gives it its name.
 
 Files and caches share one set of names, so `takes` names either.
 Each name taken has its reason under `why.takes.<name>`, and a name may be a hint too.
@@ -564,10 +605,15 @@ A file lives in the workspace and goes with the run, so it needs none.
 - a file or cache made by more than one workflow, or a name under both `files` and `caches`
 - a program from a cache a workflow makes that the cache's `holds` doesn't list
 - a file's `step` that no step after ready is
-- a cache made that no workflow cleans, on a cron or itself, unless a workflow `keeps` it
-- a `holds` pin or a `key` that isn't in the checkout
+- a cache made that no workflow cleans, on a cron or itself, unless a workflow `keeps` it, or it has `cleaned-by: place` and an `at`
+- a `holds` pin or a `key` file that isn't in the checkout
+- a `key` folder or glob that matches no file in the checkout
+- a `key` part `<file>#<NAME>` whose file has no `NAME=` line
+- a `key` part `image:<name>` that no workflow makes and the extension doesn't declare, or `program:<name>` that isn't on the workflow's `programs`
+- an `at` that is neither one of the ready step's `services` nor `agent`
+- `cleaned-by: place` with no `at`
 
-`naqsha paths` counts each `holds` pin and `key`.
+`naqsha paths` counts each `holds` pin, and each file, folder and glob a `key` names.
 
 `ready` asks the extension `source cache <name>` for a name taken, or a program's cache, that the workflow doesn't make and the extension declares under `sources`.
 It can't see another workflow's cache, so it notes a name taken that a workflow makes: `ready: note: takes php-deps: one a workflow on the map makes (makes.files or makes.caches), which ready can't see from here; not checked`.
@@ -582,6 +628,15 @@ One its own workflow makes is noted as made after ready.
     taken by: test
 ```
 
+A key of many parts, and where a cache lives, read so:
+
+```
+  makes cache test-results, keyed by [go.sum](go.sum), the digest of image steps and the version of program go
+    lives at agent, the disk of the machine the steps run on, which clears it itself
+```
+
+An image's `key` reads `named by the content of [ci/steps/Dockerfile](ci/steps/Dockerfile): the same image while none of them changes`.
+
 and each name taken, with who makes it:
 
 ```
@@ -589,7 +644,8 @@ and each name taken, with who makes it:
     takes lemmy-server: the file this workflow makes, written by step cargo_build — check_diesel_schema runs the server cargo_build built.
 ```
 
-With `--json`, a ready step that makes files or caches has `makes`, by kind and name, each spec with `taken_by`, the workflows that take it.
+With `--json`, a ready step that makes files or caches has `makes`, by kind and name, each spec as it is written (its `key`, `at` and `cleaned-by` too) with `taken_by`, the workflows that take it.
+An image's spec, with its `key`, is under the ready step's `settings.makes.images`.
 One that takes any has `takes`, each with its `name`, whether it is a `hint`, and `made_by` (its `workflow` and `kind`, or `null`).
 
 ## Programs the steps run
@@ -1115,6 +1171,8 @@ when:
 - a thing left that no workflow cleans
 - a thing left that only other workflows clean, none of them on a `cron` event, so nothing clears it on a schedule
 - a thing cleaned that no workflow leaves, so a cleaner doesn't outlive what it was for
+
+A cache a workflow `makes` that the place it lives at clears itself (`at` with `cleaned-by: place`) needs no workflow that cleans it (see [files and caches](#files-and-caches-a-workflow-makes)).
 
 A cache a workflow [makes](#files-and-caches-a-workflow-makes) (`makes.caches`) is left by it, whether `leaves` lists it or not.
 

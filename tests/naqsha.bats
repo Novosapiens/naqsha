@@ -3853,7 +3853,7 @@ steps:
   run "${NQ}" schema
   run jq -c '[(.properties.makes.properties | keys), (.properties.makes.properties.caches.additionalProperties.properties | keys),
     (.properties.makes.properties.files.additionalProperties.properties | keys), (."$defs".needs.properties.takes.type)]' <<<"${output}"
-  assert_output '[["caches","files","images"],["holds","key","note"],["holds","note","path","step"],"array"]'
+  assert_output '[["caches","files","images"],["at","cleaned-by","holds","key","note"],["holds","note","path","step"],"array"]'
   # A spec has no other keys, and a program's from takes cache:<name>, not another word.
   workflow odd 'steps:
   - name: ready
@@ -3993,6 +3993,163 @@ steps:
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_failure 1
   assert_line "cache-php.yml: its ready step's makes names composer.lock, which isn't in the checkout: fix it, or add the file"
+}
+
+# keyed_caches: steps-image makes the image steps, named by two files; test keys one cache by a
+# file, that image and a program, on the agent's disk, and one by a folder, a glob, a line of an
+# env file and the commit, at its service s3; each place clears its cache itself.
+keyed_caches() {
+  mkdir -p "${WS}/ci" "${WS}/web/src"
+  printf 'FROM scratch\n' >"${WS}/ci/Dockerfile"
+  printf 'module x\n' >"${WS}/go.sum"
+  printf 'go 1.23\n' >"${WS}/go.mod"
+  printf 'a\n' >"${WS}/web/src/app.ts"
+  printf 'OTHER=1\nWEB_COMMITID=abc123\n' >"${WS}/.woodpecker.env"
+  workflow steps-image 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes:
+        images:
+          steps: {build: ci/Dockerfile, key: [ci/Dockerfile, go.mod]}
+  - name: build
+    image: bash
+    commands: [make image]'
+  workflow test 'services:
+  - name: s3
+    image: minio/minio:RELEASE.2025-01-01T00-00-00Z
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs the tests.
+      leaves: []
+      services: [s3]
+      programs: {go: {from: "https://go.dev/dl/", pin: go.mod}}
+      makes:
+        caches:
+          test-results: {key: [go.sum, "image:steps", "program:go"], at: agent, cleaned-by: place}
+          web-build: {key: [web/, "web/**/*.ts", ".woodpecker.env#WEB_COMMITID", commit], at: s3, cleaned-by: place}
+      why:
+        services: {s3: the caches live there.}
+        programs: {go: the tests run with it.}
+  - name: test
+    image: bash
+    commands: [go test]'
+}
+
+@test "keys: the schema takes a cache's key as a list of parts, its at and cleaned-by, and an image's key; a cache its place clears needs no cleaner" {
+  # Issue: #82
+  run "${NQ}" schema
+  run jq -c '[(.properties.makes.properties.caches.additionalProperties.properties | keys),
+    .properties.makes.properties.images.additionalProperties.properties.key.type,
+    .properties.makes.properties.caches.additionalProperties.properties["cleaned-by"].enum]' <<<"${output}"
+  assert_output '[["at","cleaned-by","holds","key","note"],"array",["place"]]'
+  keyed_caches
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line 'naqsha lint: 2 ready steps, all as the schema says'
+  refute_output --partial 'no workflow cleans'
+  # Without cleaned-by: place, the cache needs a cleaner again.
+  sed -i.bak 's/, at: agent, cleaned-by: place}/, at: agent}/' "${WS}/.woodpecker/test.yml"
+  rm "${WS}/.woodpecker/test.yml.bak"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its steps make the cache test-results, which no workflow cleans: list it under cleans in a workflow that runs on a cron, or in this one, or under keeps when it stays on purpose"
+  workflow odd 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Odd.
+      leaves: []
+      makes: {caches: {odd: {key: [], at: agent, cleaned-by: engine}}}
+  - name: s
+    image: bash
+    commands: [x]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^odd\.yml: the ready step's settings aren't what the schema allows: "
+}
+
+@test "keys: lint fails on a key part the checkout or the map doesn't have, an at that is no service nor agent, and cleaned-by: place with no at" {
+  # Issue: #82
+  keyed_caches
+  workflow steps-image 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the steps image.
+      leaves: []
+      makes:
+        images:
+          steps: {build: ci/Dockerfile, key: [ci/Dockerfile, ci/gone]}
+  - name: build
+    image: bash
+    commands: [make image]'
+  workflow broken 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Breaks it.
+      leaves: []
+      makes:
+        caches:
+          a: {key: [gone.sum, src/, "*.nothing", "go.mod#GOVERSION", "image:gone", "program:rust"], at: nowhere, cleaned-by: place}
+          b: {key: go.sum, cleaned-by: place}
+  - name: s
+    image: bash
+    commands: [x]'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "steps-image.yml: its ready step's makes names ci/gone, which isn't in the checkout: fix it, or add the file"
+  assert_line "broken.yml: its ready step's makes names gone.sum, which isn't in the checkout: fix it, or add the file"
+  assert_line "broken.yml: its ready step's makes.caches.a.key names src/, a folder that holds no file in the checkout: fix it, or add the files"
+  assert_line "broken.yml: its ready step's makes.caches.a.key names *.nothing, which matches no file in the checkout: fix it, or add the files"
+  assert_line "broken.yml: its ready step's makes.caches.a.key names go.mod#GOVERSION, but go.mod has no GOVERSION= line: write GOVERSION=<value> there, or fix the key"
+  assert_line "broken.yml: its ready step's makes.caches.a.key names image:gone, which no workflow makes: fix the name, or say it under makes.images in the workflow that builds it"
+  assert_line "broken.yml: its ready step's makes.caches.a.key names program:rust, which isn't a program on its list: add rust to programs, with its pin, or fix the key"
+  assert_line "broken.yml: its ready step's makes.caches.a.at is nowhere, which is neither one of its services nor agent: add nowhere to services, or say agent, the disk of the machine the steps run on"
+  assert_line "broken.yml: its ready step's makes.caches.b says cleaned-by: place, but not where it lives: add at, the service it lives at or agent"
+  refute_line --partial 'test.yml'
+  refute_line --partial 'image:steps'
+  # An empty folder, a glob that matches nothing and a missing line fail in a key that passed.
+  rm "${WS}/web/src/app.ts"
+  printf 'OTHER=1\n' >"${WS}/.woodpecker.env"
+  rm "${WS}/.woodpecker/broken.yml"
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "test.yml: its ready step's makes.caches.web-build.key names web/, a folder that holds no file in the checkout: fix it, or add the files"
+  assert_line "test.yml: its ready step's makes.caches.web-build.key names web/**/*.ts, which matches no file in the checkout: fix it, or add the files"
+  assert_line "test.yml: its ready step's makes.caches.web-build.key names .woodpecker.env#WEB_COMMITID, but .woodpecker.env has no WEB_COMMITID= line: write WEB_COMMITID=<value> there, or fix the key"
+}
+
+@test "keys: explain shows a cache's key parts and where it lives, and an image's key; --json carries them; paths counts each key file" {
+  # Issue: #82
+  keyed_caches
+  run "${NQ}" explain "${WS}/.woodpecker" --base https://example.test/r/
+  assert_success
+  assert_line '  makes cache test-results, keyed by [go.sum](https://example.test/r/go.sum), the digest of image steps and the version of program go'
+  assert_line '    lives at agent, the disk of the machine the steps run on, which clears it itself'
+  assert_line '  makes cache web-build, keyed by every file in [web/](https://example.test/r/web/), every file web/**/*.ts matches, the WEB_COMMITID= line of [.woodpecker.env](https://example.test/r/.woodpecker.env) and the commit'
+  assert_line '    lives at s3, which clears it itself'
+  assert_line '    named by the content of [ci/Dockerfile](https://example.test/r/ci/Dockerfile), [go.mod](https://example.test/r/go.mod): the same image while none of them changes'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '[(.workflows[] | select(.workflow == "test") | .ready.makes.caches["test-results"] | {key, at, cleaned: .["cleaned-by"]}),
+    (.workflows[] | select(.workflow == "steps-image") | .ready.settings.makes.images.steps.key)]' <<<"${output}"
+  assert_output '[{"key":["go.sum","image:steps","program:go"],"at":"agent","cleaned":"place"},["ci/Dockerfile","go.mod"]]'
+  run "${NQ}" paths "${WS}/.woodpecker"
+  assert_success
+  assert_line 'go.sum'
+  assert_line 'web/**'
+  assert_line 'web/**/*.ts'
+  assert_line '.woodpecker.env'
+  assert_line 'ci/Dockerfile'
+  refute_line 'commit'
+  refute_line --partial 'image:'
+  refute_line --partial 'program:'
 }
 
 @test "makes: the plugin notes a name taken that a workflow makes, asks the extension a source it declares, and hands takes to no extension" {

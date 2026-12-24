@@ -18,7 +18,7 @@
       "$ref": "#/$defs/why"
     },
     "makes": {
-      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, on a builder only an extension checks where there's no extension, and on a plugin step builder (step:<name>) that isn't one or builds another file, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders. files and caches: each file or cache the steps make for other steps, by a name that takes gives; naqsha lint fails on one made by more than one workflow, on a program from a cache that its holds don't list, and on a cache that no workflow cleans.",
+      "description": "What this workflow's steps make for other workflows' steps to use. images: each image it builds, by the bare name a step's images need gives it: the file it is built from (build), the tools it holds by the file that pins each (holds), what it must not hold (lacks), a check of the image (test, such as a container-structure-test file), the files whose content gives it its name (key), a note, and the tools that may build it, in order (builder). naqsha lint fails on a bare image name no workflow makes (where there's no extension to know it), on one made twice, on a builder only an extension checks where there's no extension, and on a plugin step builder (step:<name>) that isn't one or builds another file, and checks each file is in the checkout; naqsha paths counts them. Said on the map; the plugin checks only builder: the first tool on it that works here, handed to the steps in the settings file under builders. files and caches: each file or cache the steps make for other steps, by a name that takes gives; a cache says what keys it (key) and where it lives (at); naqsha lint fails on one made by more than one workflow, on a program from a cache that its holds don't list, and on a cache that no workflow cleans, unless the place it lives at clears it (cleaned-by: place).",
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
@@ -54,6 +54,13 @@
                 "items": { "type": "string", "pattern": "\\S" }
               },
               "test": { "description": "A check of the image's contents, such as a container-structure-test file, that holds it to holds and lacks.", "$ref": "#/$defs/path" },
+              "key": {
+                "description": "The files whose content gives the image its name, each a path from the checkout's root: while none of them changes, it is the same image and isn't built again. naqsha lint fails on one that isn't in the checkout; naqsha paths counts each.",
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/path" }
+              },
               "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
             }
           }
@@ -81,7 +88,7 @@
           }
         },
         "caches": {
-          "description": "Each cache the steps fill that other workflows' steps restore, by a name: downloaded packages, a browser, built tools. A cache outlives the run, so it is a thing left: naqsha lint fails on one that no workflow cleans, on a cron or in this one, unless a workflow keeps it.",
+          "description": "Each cache the steps fill that other workflows' steps restore, by a name: downloaded packages, a browser, built tools. A cache outlives the run, so it is a thing left: naqsha lint fails on one that no workflow cleans, on a cron or in this one, unless a workflow keeps it or the place it lives at clears it (cleaned-by: place).",
           "type": "object",
           "minProperties": 1,
           "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
@@ -96,7 +103,15 @@
                 "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
                 "additionalProperties": { "$ref": "#/$defs/path" }
               },
-              "key": { "description": "The file whose content keys it, such as a lock file, a path from the checkout's root.", "$ref": "#/$defs/path" },
+              "key": {
+                "description": "What keys it: one file, or a list of parts. A part is a file in the checkout (its content, such as a lock file); a folder, ending in /, or a glob (the content of every file it matches); <file>#<NAME> (the value of the NAME= line of a file that holds other values too); commit (the commit the run is for); image:<name> (the digest of an image a workflow makes, or one the extension declares); or program:<name> (the pinned version of a program on the workflow's programs). Each path is from the checkout's root. naqsha lint fails on a file that isn't in the checkout, a folder or glob that matches no file, a <file>#<NAME> whose file has no NAME= line, and an image or program the map doesn't have; naqsha paths counts each file, folder and glob.",
+                "oneOf": [
+                  { "$ref": "#/$defs/path" },
+                  { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/path" } }
+                ]
+              },
+              "at": { "description": "Where it lives: one of the ready step's services, or agent, the disk of the machine the steps run on. naqsha lint fails on one that is neither.", "type": "string", "pattern": "^\\S+$" },
+              "cleaned-by": { "description": "place: the place it lives at clears it itself, such as a container engine's own garbage collection, so naqsha lint asks for no workflow that cleans it. It needs at.", "enum": ["place"] },
               "note": { "description": "Anything else a reader needs: plain sentences.", "type": "string", "pattern": "\\S" }
             }
           }
