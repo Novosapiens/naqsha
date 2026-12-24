@@ -3212,6 +3212,14 @@ What each setting means: `naqsha schema`.
 AGENTS
 }
 
+# nq_explain_costs <folder's name> <json: true or false> <flows>: the map by kind of cost, as JSON
+# or for people.
+nq_explain_costs() {
+  local view
+  view=$(jq --arg dir "$1" "${NQ_COSTS_JSON_JQ}" <<<"$3") || return
+  if [[ $2 == true ]]; then printf '%s\n' "${view}"; else jq -r "${NQ_COSTS_JQ}" <<<"${view}"; fi
+}
+
 # nq_explain <dir> [--base <url>] [--checks | --costs] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
   local dir=.woodpecker base="" based=false json=false checks=false costs=false root flows unread rc=0 kind text more ext listed cf made
@@ -3245,8 +3253,7 @@ nq_explain() {
     return "${rc}"
   fi
   if ${costs}; then
-    flows=$(jq --arg dir "${dir##*/}" "${NQ_COSTS_JSON_JQ}" <<<"${flows}") || return
-    if ${json}; then printf '%s\n' "${flows}"; else jq -r "${NQ_COSTS_JQ}" <<<"${flows}" || return; fi
+    nq_explain_costs "${dir##*/}" "${json}" "${flows}" || return
     return "${rc}"
   fi
   nq_names_all "${root}" "${flows}"
