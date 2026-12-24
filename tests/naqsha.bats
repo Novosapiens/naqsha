@@ -473,6 +473,28 @@ steps:
 }
 
 # bats test_tags=issue:75
+@test "clone step: lint fails when a workflow uses depends_on and its ready step doesn't wait for the clone step" {
+  workflow loose 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: "step:clone"}
+  - {name: a, image: bash, commands: [echo a], depends_on: [ready]}'
+  workflow tight 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    depends_on: [clone]
+    settings: {does: Runs it., leaves: [], clone: "step:clone"}
+  - {name: a, image: bash, commands: [echo a], depends_on: [ready]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_line "loose.yml: its ready step doesn't wait for its clone step clone, so it runs before the checkout is there (once a step has depends_on, each step waits only for those it names): add clone to ready's depends_on"
+  refute_line --regexp '^tight\.yml: its ready step doesn.t wait'
+}
+
+# bats test_tags=issue:75
 @test "clone step: a step before ready that its clone setting doesn't name still fails as no ready step first" {
   workflow gate 'skip_clone: true
 steps:

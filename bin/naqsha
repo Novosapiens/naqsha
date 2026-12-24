@@ -1687,7 +1687,9 @@ nq_lint() {
       else
         (if ($c | has("commands") or has("entrypoint")) then "\($f): its clone step \($n) has commands or an entrypoint: a clone step is a plugin step (an image and settings, no commands): run the clone program as the image itself" else empty end),
         (if ($c.image // null | type) != "string" then "\($f): its clone step \($n) has no image: a clone step is a plugin step, whose image is the program that clones: give it one" else empty end),
-        (if ($d.skip_clone // false) != true then "\($f): its ready step'"'"'s clone names step:\($n), but the workflow doesn'"'"'t set skip_clone: true, so Woodpecker clones it too: set skip_clone: true, or take clone off" else empty end)
+        (if ($d.skip_clone // false) != true then "\($f): its ready step'"'"'s clone names step:\($n), but the workflow doesn'"'"'t set skip_clone: true, so Woodpecker clones it too: set skip_clone: true, or take clone off" else empty end),
+        (if any($a[]; .depends_on != null) and ($a[1].depends_on // [] | [.] | flatten | any(.[]; . == $n) | not)
+         then "\($f): its ready step doesn'"'"'t wait for its clone step \($n), so it runs before the checkout is there (once a step has depends_on, each step waits only for those it names): add \($n) to ready'"'"'s depends_on" else empty end)
       end' <<<"${flows}" || true)
   # A failed ready step stops only the steps that wait for it: with a depends_on anywhere in the
   # workflow, each step after ready waits for it, itself or through the steps it names.

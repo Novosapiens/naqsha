@@ -158,6 +158,7 @@ In `explain --json`, `clone` is whether the workflow has a checkout, and `clone_
 `naqsha lint` fails on a `clone` that names no step, or a step that isn't the first one, right before `ready`.
 It fails on a clone step with commands or an entrypoint, or with no image: a clone step is a plugin step, whose image is the program that clones.
 It fails on a clone step in a workflow without `skip_clone: true`, which Woodpecker would clone too.
+In a workflow where a step has `depends_on`, it fails when `ready` doesn't list the clone step in its `depends_on`, as `ready` would run before the checkout is there.
 
 ## Settings
 
