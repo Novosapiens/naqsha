@@ -4731,6 +4731,8 @@ steps:
   for n in 5 6 10 14; do
     assert_line "o/neev pipeline ${n}: cancelled, as pull request #$(jq -r --argjson n "${n}" '.[] | select(.number == $n) | .ref | split("/")[2]' "${BATS_TEST_TMPDIR}/wp/pipelines") is closed"
   done
+  # The cancelled pipelines' tasks no longer count; pipeline 20's task is left.
+  assert_line 'naqsha queue: 1 tasks waiting, each one an agent can take, none past 1h 0m'
   run grep -c '^POST https://ci.example.test/api/repos/1/pipelines/[0-9]*/cancel auth=Bearer wp-token' "${FAKE_CURL_LOG}"
   assert_output 4
 }

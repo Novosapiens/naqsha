@@ -1769,7 +1769,8 @@ nq_check_files() {
 # and its platform, backend and hostname (its name); repo and org-id are "*" unless its custom
 # labels say. nq_offers is an agent's labels; nq_lacks($labels) the task's labels it doesn't
 # offer, as "<name>=<value>"; nq_closest($labels) the agents (at most 3) that lack the fewest,
-# as "<agent>, which lacks …"; nq_label_text the labels as "<name>=<value>, …".
+# as "<agent>, which lacks …"; nq_agents_for($labels) the agents that lack none; nq_label_text
+# the labels as "<name>=<value>, …".
 NQ_AGENT_JQ='
 def nq_offers: {platform: (.platform // ""), backend: (.backend // ""), hostname: (.name // ""), repo: "*", "org-id": "*"}
   + ((.custom_labels // {}) | with_entries(.value |= tostring));
@@ -1783,7 +1784,7 @@ def nq_closest($labels): [.[] | {name: (.name // "agent \(.id)"), lacks: nq_lack
   | sort_by(.lacks | length) | .[:3]
   | map("\(.name), which lacks \(.lacks | join(", ")) (its own labels: \(.offers))") | join("; ")
   | if . == "" then "no agent is registered" else "closest: \(.)" end;
-def nq_takers($labels): [.[] | select(nq_lacks($labels) == [])];
+def nq_agents_for($labels): [.[] | select(nq_lacks($labels) == [])];
 '
 
 # nq_wp <method> <path> <file>: Woodpecker's API (WOODPECKER_SERVER/api/<path>) with
@@ -1837,7 +1838,7 @@ nq_since() {
 # pipeline with a task no agent can take, whose pull request is closed: how to cancel it, or with
 # --fix, it is cancelled. Exits 1 when a task it reports is left.
 nq_queue() {
-  local older=${NQ_QUEUE_SECONDS} fix=false tmp now repo page want found rid num pr full state left=0 cancelled waiting past
+  local older=${NQ_QUEUE_SECONDS} fix=false tmp now repo page want found rid num pr full state left=0 cancelled gone=0 waiting past
   while [[ $# -gt 0 ]]; do
     case $1 in
       --older) [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || nq_usage; older=$2; shift ;;
@@ -1884,7 +1885,7 @@ nq_queue() {
     | (first($pipes[0][] | select(.id == $t.pipeline_id and .repo_id == $t.repo_id)) // {}) as $p
     | ($r.full_name // $l.repo // "repo \($t.repo_id // "?")") as $name
     | ([($p.ref // "") | capture("^refs/(pull|merge-requests)/(?<n>[0-9]+)/")] | .[0].n // null) as $pr
-    | ($a | nq_takers($l) == []) as $none
+    | ($a | nq_agents_for($l) == []) as $none
     | (if ($p.created // null) == null then null else $now - $p.created end) as $waited
     | select($none or ($waited != null and $waited > $older))
     | [($t.repo_id // "" | tostring), ($p.number // "" | tostring), ($pr // ""), $name, ($none | tostring),
@@ -1904,6 +1905,7 @@ nq_queue() {
         echo "${full} pipeline ${num}: cancelled, as pull request #${pr} is closed"
         cancelled=$(awk -F'\t' -v r="${rid}" -v n="${num}" '$1 == r && $2 == n' "${tmp}/report" | grep -c . || true)
         left=$((left - cancelled))
+        gone=$((gone + cancelled))
       fi
     else
       echo "${full} pipeline ${num}: pull request #${pr} is closed, so cancel it: woodpecker-cli pipeline stop ${full} ${num} (or naqsha queue --fix)"
@@ -1914,6 +1916,7 @@ nq_queue() {
     return 1
   fi
   waiting=$(jq length "${tmp}/tasks") || waiting=0
+  waiting=$((waiting - gone))
   past=$(nq_since "${older}")
   echo "naqsha queue: ${waiting} tasks waiting, each one an agent can take, none past ${past}"
 }
@@ -2555,19 +2558,21 @@ nq_lint() {
   if ${agents}; then
     nq_wp_need
     nq_wp_agents "${schema}"
-    while IFS= read -r line; do
-      [[ -n ${line} ]] && problems+=("${line}")
-    done < <(jq -r --slurpfile a "${schema}" "${NQ_AGENT_JQ}"' $a[0] as $agents | .[] | .file as $f | (.doc // {}) as $d
+    jq -r --slurpfile a "${schema}" "${NQ_JQ}${NQ_AGENT_JQ}"' $a[0] as $agents | .[] | .file as $f | (.doc // {}) as $d
       | select(($d | nq_steps) != [])
-      | (($d.labels // {}) | objects) + (if ($d.platform | type) == "string" then {platform: $d.platform} else {} end)
+      | (if ($d.labels | type) == "object" then $d.labels else {} end) + (if ($d.platform | type) == "string" then {platform: $d.platform} else {} end)
       | with_entries(select(.value | tostring | contains("$" + "{") | not)) as $l
-      | select($agents | nq_takers($l) == [])
+      | select($agents | nq_agents_for($l) == [])
       | "\($f): no agent Woodpecker has can take its tasks, so they would wait in the queue for ever: \(
           if $agents == [] then "no agent is registered" else
           [$l | to_entries[] | select(.value != null and (.value | tostring) != "") | {(.key): .value} as $one
-           | select($agents | nq_takers($one) == []) | "\(.key)=\(.value)"] as $no
-          | "\(if $no == [] then "no one agent offers all of \($l | nq_label_text)" else "no agent offers \($no | join(", "))" end) (\($agents | nq_closest($l)))" end); give the workflow labels an agent offers (or an agent these labels)"' <<<"${flows}" || true)
-    rm -f "${schema}"
+           | select($agents | nq_agents_for($one) == []) | "\(.key)=\(.value)"] as $no
+          | "\(if $no == [] then "no one agent offers all of \($l | nq_label_text)" else "no agent offers \($no | join(", "))" end) (\($agents | nq_closest($l)))" end); give the workflow labels an agent offers (or an agent these labels)"' <<<"${flows}" >"${schema}.said" \
+      || { rm -f "${schema}" "${schema}.said"; nq_fail "couldn't match the workflows' labels against Woodpecker's agents"; }
+    while IFS= read -r line; do
+      [[ -n ${line} ]] && problems+=("${line}")
+    done <"${schema}.said"
+    rm -f "${schema}" "${schema}.said"
   fi
   [[ ${#warnings[@]} -eq 0 ]] || printf '%s\n' "${warnings[@]}"
   if [[ ${#problems[@]} -gt 0 ]]; then
