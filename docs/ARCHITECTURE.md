@@ -11,7 +11,7 @@ The decisions behind the parts are in `docs/adr/`.
 Naqsha is one bash file, `bin/naqsha`.
 It is the plugin that Woodpecker runs as a workflow's `ready` step, and it is the command line too.
 The last lines of the file pick what to run from the first word:
-no word runs the plugin (`nq_plugin`), and `explain`, `lint`, `paths`, `touches`, `ran`, `queue`, `schema`, `version` and `agents` each run their own function.
+no word runs the plugin (`nq_plugin`), and `explain`, `lint`, `paths`, `touches`, `ran`, `practices`, `queue`, `schema`, `version` and `agents` each run their own function.
 The comment at the top of the file is the usage text; `nq_usage` prints it.
 
 The format of the `ready` step's settings has one statement: `schema/settings.schema.json`.
@@ -33,7 +33,7 @@ Among them are `nq_steps` (a workflow's steps, as a list), `nq_is_ready` (whethe
 The plugin and the map read the settings through the same definitions, so they can't disagree about them.
 
 Other commands add their own jq to it:
-`NQ_EXPLAIN_JQ` and `NQ_EXPLAIN_JSON_JQ` for `explain`, `NQ_CHECKS_JSON_JQ` and `NQ_CHECKS_JQ` for `explain --checks`, `NQ_RAN_JQ` for `ran`, and `NQ_SETTINGS_JQ` for the `settings` need.
+`NQ_EXPLAIN_JQ` and `NQ_EXPLAIN_JSON_JQ` for `explain`, `NQ_CHECKS_JSON_JQ` and `NQ_CHECKS_JQ` for `explain --checks`, `NQ_RAN_JQ` for `ran`, `NQ_PRACTICE_JQ` and the rules for `practices`, and `NQ_SETTINGS_JQ` for the `settings` need.
 
 The commands that read the workflow files do it through `nq_read`.
 It turns each file in `.woodpecker/` into JSON with `yq`, as one list of `{file, doc}`.
@@ -88,6 +88,35 @@ By default those are the ones `ready` handed over, in the settings file (`nq_ran
 With `--workflow`, they are the ones a workflow's file says (`nq_ran_workflow`).
 `NQ_RAN_JQ` does the comparing, and `nq_ran_say` prints it.
 A check that ran and isn't on the map, and one on the map that neither ran nor was said to be skipped, fail it.
+
+A `ran` line can say more after the check's name: `seconds=<n>`, `cache=hit` or `cache=miss`, and `result=pass` or `result=fail`.
+`NQ_RAN_LINE_JQ` reads those fields (`nq_ran_extra`), and the rest of the line is what the check ran on.
+`ran` prints them beside the check; `practices` judges with them.
+
+## `practices`: the same work for less
+
+A practice is a way to do a run's work for less, such as a lint that gets the changed files on a pull request.
+Its form is in `docs/adr/108-practices-and-their-exceptions.md`: a name, one sentence, a kind of cost, what it reads, and a rule.
+The rule is a jq program, so Naqsha's own practices and an extension's are run the same way.
+
+`nq_practices` reads its maps first.
+`nq_practices_map` gives one repo's map: a folder's, from `nq_explain --json`, or a file that holds one.
+Each `--ran` report is read with `nq_ran_extra`, and belongs to the map named before it.
+
+`nq_practices_run` does the rest:
+
+1. `NQ_PRACTICE_INPUT_JQ` makes the rules' input, `{maps, runs, limits}`, and places each run on the one workflow whose `ready` step has its check.
+2. `nq_practices_list` gives every practice: `nq_practices_own`, this program's, then each extension's (`nq_practices_ext`, the word `practices`).
+   A name already on the list keeps its first.
+3. `nq_practices_judge` runs each rule, with `NQ_JQ` and `NQ_PRACTICE_JQ` in front of it, and keeps the results in their form.
+   A rule that can't run is named, and its practice has no results.
+4. `NQ_PRACTICES_JQ` groups the results by practice and workflow, and holds each break to the workflow's `exceptions`: one with a reason is excused.
+
+`NQ_PRACTICES_TEXT_JQ` prints the findings in words; `--json` prints them as they are.
+`nq_lint_practices` runs the same on one folder's map, with no report: it warns on each break that isn't excused, and fails on an exception with no reason or a name that is no practice.
+
+The rules read only the map.
+So `explain --json` says what they need that the settings don't: the repo's name (`nq_repo`), whether it keeps files in Git LFS (`nq_lfs_files`), and which keys of a workflow's clone are the git plugin's defaults (`nq_clone_defaults`).
 
 ## `explain` and `lint`: the map
 

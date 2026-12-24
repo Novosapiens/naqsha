@@ -3180,7 +3180,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
        | "line\t  rule: \(.rule) — \(if .by == "none" then "kept by nothing: only said" else "kept by \(link(.by | nq_hop.file))\(.by | nq_hop.name // "" | if . != "" then ": \(.)" else "" end)" end)"
      else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.exceptions // {} | objects | to_entries[]
-       | "line\t  breaks the practice \(.key) on purpose\(.value | strings | select(test("\\S")) | " — \(.)")"
+       | "line\t  breaks the practice \(.key) on purpose\(.value | if type == "string" and test("\\S") then " — \(.)" else ", with no reason" end)"
      else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
        | .value as $m | .key as $k
@@ -3538,25 +3538,25 @@ nq_practices_own() {
   jq -nc --arg programs "${NQ_PRACTICE_PROGRAMS_JQ}" --arg files "${NQ_PRACTICE_FILES_JQ}" --arg again "${NQ_PRACTICE_AGAIN_JQ}" \
     --arg lfs "${NQ_PRACTICE_LFS_JQ}" --arg once "${NQ_PRACTICE_ONCE_JQ}" --arg slow "${NQ_PRACTICE_SLOW_JQ}" \
     --arg cache "${NQ_PRACTICE_CACHE_JQ}" '[
-    {name: "programs-from-an-image", cost: "getting programs and images", rule: $programs,
+    {name: "programs-from-an-image", cost: "Getting programs and images", rule: $programs,
      says: "A program that an image on the maps holds comes from that image, not from a download while the steps run.",
      reads: ["programs.<name>.from", "makes.images.<name>.holds"]},
-    {name: "changed-files-on-a-pull-request", cost: "how much a check covers", rule: $files,
+    {name: "changed-files-on-a-pull-request", cost: "How much a check covers", rule: $files,
      says: "A check on a pull request gets the changed files, where a check of the same tool does.",
      reads: ["checks.<name>.files", "checks.<name>.tool", "checks.<name>.stage", "stage"]},
-    {name: "passed-files-not-checked-again", cost: "when a check runs", rule: $again,
+    {name: "passed-files-not-checked-again", cost: "When a check runs", rule: $again,
      says: "After the merge, a check does not run a tool again on files a pull request already passed, unless its again says why.",
      reads: ["checks.<name>.again", "checks.<name>.files", "checks.<name>.tool", "checks.<name>.stage", "stage"]},
-    {name: "git-lfs-only-with-lfs-files", cost: "getting the repo", rule: $lfs,
+    {name: "git-lfs-only-with-lfs-files", cost: "Getting the repo", rule: $lfs,
      says: "A clone runs Git LFS only in a repo that keeps files in it.",
      reads: ["clone.lfs", "the lfs of the clone: block", ".gitattributes"]},
-    {name: "started-once", cost: "starting things", rule: $once,
+    {name: "started-once", cost: "Starting things", rule: $once,
      says: "A program that another workflow starts once a run is not started by each of several steps.",
      reads: ["programs.<name>.steps", "once"]},
-    {name: "slow-checks-off-pull-requests", cost: "when a check runs", rule: $slow,
+    {name: "slow-checks-off-pull-requests", cost: "When a check runs", rule: $slow,
      says: "A slow check that seldom fails runs in the merge queue, not on each pull request.",
      reads: ["checks.<name>.stage", "stage", "ran: seconds", "ran: result"]},
-    {name: "caches-that-hit", cost: "reusing results", rule: $cache,
+    {name: "caches-that-hit", cost: "Reusing results", rule: $cache,
      says: "A check that reuses a cache finds a result in it on most runs.",
      reads: ["checks.<name>.reuses", "makes.caches.<name>.key", "ran: cache"]}
   ] | map(. + {from: "naqsha"})'

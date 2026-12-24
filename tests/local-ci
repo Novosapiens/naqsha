@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # local-ci: this repo's own Woodpecker pipeline, .woodpecker/test.yml, run here by woodpecker-cli
 # exec on the local backend, with this checkout's bin/ first on PATH so its ready step (image:
-# naqsha) is bin/naqsha. Before it, naqsha lint and woodpecker-cli lint check .woodpecker/.
+# naqsha) is bin/naqsha. Before it, naqsha lint --strict, naqsha practices and woodpecker-cli lint
+# check .woodpecker/.
 # The pipeline runs ShellCheck, then the tests under the bash on PATH and, where there is one, under
 # macOS's own /bin/bash (3.2); tests/woodpecker.bats runs naqsha in Woodpecker itself.
 # bats, its libraries, jsonschema and woodpecker-cli are fetched or built once, pinned, into
@@ -54,8 +55,10 @@ fi
 export PATH="${root}/bin:${cache}/bats-core/bin:${cache}/npm/node_modules/.bin:${cache}/bin:${PATH}" BATS_LIB_PATH="${cache}"
 
 failed=()
-echo "== naqsha lint"
-naqsha lint .woodpecker || failed+=("naqsha lint")
+echo "== naqsha lint --strict"
+naqsha lint --strict .woodpecker || failed+=("naqsha lint --strict")
+echo "== naqsha practices"
+naqsha practices .woodpecker || failed+=("naqsha practices")
 echo "== naqsha explain --costs"
 naqsha explain --costs .woodpecker || failed+=("naqsha explain --costs")
 if command -v woodpecker-cli >/dev/null 2>&1; then
