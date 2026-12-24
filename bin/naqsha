@@ -330,7 +330,7 @@ NQ_JQ='
   # moves (latest, next, nightly, edge).
   def nq_fixed_ref: test("@") or ((split("/") | last | split(":")) as $t
     | ($t | length) > 1 and ($t[-1] | IN("latest", "next", "nightly", "edge") | not));
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .makes, .rules, .checks, .stage)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .runs, .moves, .makes, .rules, .checks, .stage)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | if (.reaches | type) == "object" then .reaches |= with_entries(select(.key | nq_reach_kind == "other")) else . end
@@ -355,7 +355,7 @@ NQ_JQ='
       elif type == "object" then keys[] | [$k, .]
       elif type == "array" then .[] | [$k, (if $k == "services" then nq_service_key else tostring end)]
       else [$k] end;
-  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage, .hints) | nq_kind_paths),
+  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .runs, .moves, .makes, .rules, .checks, .stage, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
@@ -1901,6 +1901,35 @@ nq_lint() {
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings // {} | nq_made_files | "\($f)\t\(.)"' <<<"${flows}" || true)
+  # moves: each step it names is a step after ready; each to is one of the ready step's services
+  # (at the top or under hints, a secret one as secret:NAME) or a place under its reaches; an
+  # image:<name> is one a workflow makes, one its images list, or one its extension declares; a
+  # cache:<name> is one a workflow makes, or a source its extension declares. An extension that
+  # doesn't say its names takes any image or cache.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' nq_things as $things
+    | [.[] | .file as $f | (.doc // {} | nq_steps) as $s
+      | select($s != [] and ($s[0] | nq_is_ready)) | {file: $f, after: [$s[1:][].name], r: ($s[0].settings // {})}] as $w
+    | [$w[] | .r.makes.images // {} | objects | keys[]] as $made
+    | $w[] | .file as $f | .after as $after | .r as $r | ($r.extension // "" | tostring) as $e
+    | ($names[$e] // null) as $n | ($e != "" and ($n | type) != "object") as $any
+    | [$r | nq_listed[], ((., .hints // {}) | objects | .services // [] | arrays | .[] | objects | nq_service_key),
+       ($r.reaches // {} | objects | keys[])] as $to
+    | [$r | (., .hints // {}) | objects | .images // [] | arrays | .[] | strings] as $images
+    | $r.moves // {} | objects | to_entries[] | .key as $step | .value
+    | if any($after[]; . == $step) | not then
+        "\($f): its ready step'"'"'s moves names \($step), which no step after ready is: name one of \($after | join(", "))"
+      else .[]? | objects | (.what | tostring) as $what
+        | ((.to | strings) as $x | select(any($to[]; . == $x) | not)
+            | "\($f): step \($step) moves \($what) to \($x), which neither its ready step'"'"'s services nor its reaches lists: add it to one of them, or fix the name"),
+          ($what | select(startswith("image:")) | ltrimstr("image:") as $x
+            | select(($any or any($made[], $images[]; . == $x) or ($n.images // {} | has($x))) | not)
+            | "\($f): step \($step) moves the image \($x), which no workflow makes, its ready step'"'"'s images don'"'"'t list\(if $e == "" then "" else ", and its extension (\($e)) doesn'"'"'t declare" end): fix the name, or say it under makes.images in the workflow that builds it"),
+          ($what | select(startswith("cache:")) | ltrimstr("cache:") as $x
+            | select(($any or any($things[]; .kind == "cache" and .name == $x) or ($n.sources // {} | has($x))) | not)
+            | "\($f): step \($step) moves the cache \($x), which no workflow makes\(if $e == "" then "" else " and its extension (\($e)) doesn'"'"'t declare as a source" end): fix the name, or say it under makes.caches in the workflow that fills it")
+      end' <<<"${flows}" || true)
   # programs: a program another comes from is on the list (at the top or under hints); one from an
   # image a workflow makes is one the image holds; each pin is in the checkout. A program with no pin
   # (but one from the checkout, or from an image, which pins it: its holds, or its tag), and an image
@@ -2187,6 +2216,7 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
           needs: [$r | nq_need_paths | . as $p | {need: nq_path_name, path: $p, why: ($r | nq_why($p))}],
           settings: (($s[0].settings // {}) | if .secrets then .secrets |= map_values(
             if type == "object" then {from_secret: .from_secret} else "set in the file" end) else . end)}
+         + ($r.moves | if type == "object" then {moves: .} else {} end)
          + ([$names[$r.extension // "" | tostring] // null | objects
            | . as $n | def used($k; $l): [$l[] | select(. as $x | $n[$k] | has($x))] | unique | map({key: ., value: $n[$k][.]}) | from_entries;
              {names: {services: used("services"; [$r | (., .hints // {}) | .services // [] | arrays | .[] | strings | select(nq_bare)]),
@@ -2247,7 +2277,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
             elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
             else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))"),
-      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .makes, .rules, .checks, .stage)
+      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .runs, .moves, .makes, .rules, .checks, .stage)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -2273,6 +2303,10 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if ($d.skip_clone // false) == true and $s != [] and ($s[0] | nq_is_ready) then "line\t  has no clone: ready checks only what needs none" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.runs // {} | objects | to_entries[]
        | "line\t  step \(.key) runs: \(.value | join(" → "))" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.moves // {} | objects | to_entries[] | .key as $n | .value | arrays | .[] | objects
+       | "line\t  step \($n) moves \(.what | tostring | if . == "repo" then "the repo" elif . == "files" then "the files its work reads"
+           elif startswith("image:") then "the image \(ltrimstr("image:"))" elif startswith("cache:") then "the cache \(ltrimstr("cache:"))" else . end) to \(.to): \(
+           if .sends == "missing" then "only what it lacks" else "all of it, each run" end)" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.rules // [] | arrays | .[] | objects
        | "line\t  rule: \(.rule) — \(if .by == "none" then "kept by nothing: only said" else "kept by \(link(.by | nq_hop.file))\(.by | nq_hop.name // "" | if . != "" then ": \(.)" else "" end)" end)"
      else empty end),
