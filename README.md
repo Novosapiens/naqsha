@@ -173,11 +173,11 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | Kind of cost | Said with | A speed-up said with them | Not said yet |
 | --- | --- | --- | --- |
 | Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
-| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | Which steps use a program, whether it is built from source, and what keys an image |
+| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes), [`makes.images.<name>.key`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}`; the image is built again only when a file its `key` names changes | Which steps use a program, and whether it is built from source |
 | Starting things | [`services`](#service-containers) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | A slow program started once a run, not once a step |
 | How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | A stage for one check, apart from its workflow's |
-| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, where a cache is kept, and a check that reuses its last results |
+| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.at`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.cleaned-by`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file and the program's version, kept on the agent's disk, and the others restore from it: `makes: {caches: {deps: {key: [composer.lock, "program:php"], at: agent}}}`, `takes: [deps]` | A check that reuses its last results |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings) | The tests are spread over two runners: `uses: {runners: 2}` | What a step sends to another machine |
 | Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
 
@@ -959,22 +959,6 @@ When a workflow's [`only`](#running-only-when-a-condition-holds) condition doesn
 `naqsha ran` then compares nothing, and passes.
 
 Nothing checks a `fix`'s command, or which files a check got.
-
-## What a run costs, and the settings that say it
-
-This table is a reference: for each kind of cost in a run, the settings that say what a workflow does about it.
-Two steps that save time the same way say it in the same words, so the map can compare them.
-
-| What costs time | Said with |
-| --- | --- |
-| Getting the repo | `history` |
-| Getting programs and images | `programs` (`from`, `pin`, `fallback`), `images`, `makes.images` (`holds`, `lacks`, and `key`, the files that give an image its name) |
-| Starting things | `services` |
-| How much a check covers | `checks.<name>.files`, `checks.<name>.when` |
-| When a check runs | `stage`, `checks.<name>.again` |
-| Reusing results | `makes.caches` (`holds`; `key`, one file or a list of parts; `at`, where it lives; `cleaned-by`), `takes` |
-| Moving work to another machine | `uses`, `alone` |
-| Skipping work nothing needs | `trigger`, `only` |
 
 ## Limits
 
