@@ -1144,7 +1144,8 @@ nq_only_steps() {
         0) nq_ok "${need}" "${out:-the extension (${ext}) says it holds}" ;;
         1)
           skip=true
-          echo "ready: ${need}: it doesn't hold: ${out:-the extension (${ext}) says it doesn't hold}"
+          [[ -n ${out} ]] || out="the extension (${ext}) says it doesn't hold"
+          echo "ready: ${need}: it doesn't hold: ${out}"
           echo "ready: step ${step} skips its work: skips.${step} is true, so it passes without it" ;;
         *) echo "ready: note: ${need}: not checked: the extension (${ext}) couldn't say whether it holds (exit status ${rc}); step ${step} does its work" ;;
       esac
