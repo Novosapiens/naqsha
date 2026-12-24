@@ -11,7 +11,7 @@ The decisions behind the parts are in `docs/adr/`.
 Naqsha is one bash file, `bin/naqsha`.
 It is the plugin that Woodpecker runs as a workflow's `ready` step, and it is the command line too.
 The last lines of the file pick what to run from the first word:
-no word runs the plugin (`nq_plugin`), and `explain`, `lint`, `paths`, `touches`, `ran`, `schema`, `version` and `agents` each run their own function.
+no word runs the plugin (`nq_plugin`), and `explain`, `lint`, `paths`, `touches`, `ran`, `queue`, `schema`, `version` and `agents` each run their own function.
 The comment at the top of the file is the usage text; `nq_usage` prints it.
 
 The format of the `ready` step's settings has one statement: `schema/settings.schema.json`.
@@ -103,8 +103,20 @@ It checks the settings against the schema, with `jsonschema`.
 It checks that each need has a reason under `why`, and each reason a need.
 It also checks that each secret a later step gets is in `ready`'s secrets, and that a short name an extension uses is one it declares.
 A problem exits 1; with `--strict`, a warning does too.
+With `--agents`, it also checks that an agent Woodpecker has can take each workflow's labels (below).
 
 `nq_agents` prints what to tell the coding agents that change a repo's CI: read the map first.
+
+## `queue` and `lint --agents`: tasks no agent can take
+
+Woodpecker gives a task to an agent whose labels match the task's, and a task no agent matches waits for ever.
+`NQ_AGENT_JQ` holds that match, so `lint --agents` and `queue` decide it the same way:
+`nq_offers` is what an agent offers, `nq_lacks` what it lacks of a task's labels, `nq_agents_for` the agents that lack nothing, and `nq_closest` the ones that lack the least.
+`nq_wp` is the one caller of Woodpecker's API, with `WOODPECKER_SERVER` and `WOODPECKER_TOKEN`, and `nq_wp_agents` reads the agents that take tasks.
+`nq_lint_agents` matches each workflow's labels for `lint --agents`.
+`nq_queue` reads the queue, each task's pipeline and repo, and prints each task no agent can take or that has waited past `--older`.
+`nq_pr_state` asks GitHub whether a pipeline's pull request is closed; such a pipeline is one to cancel, and `--fix` cancels it.
+These are the only commands that talk to Woodpecker: the rest read the files alone.
 
 ## `paths` and `touches`: what the CI depends on
 

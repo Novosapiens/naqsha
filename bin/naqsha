@@ -13,13 +13,15 @@
 #                     config file as a link to it (under <url>, else the origin remote's GitHub page,
 #                     else a path); with --json, as one JSON object, for a program or an agent
 #                     with --checks, only the table of every check, by tool, and where each runs
-#   naqsha lint [<dir>] [--strict]
+#   naqsha lint [<dir>] [--strict] [--agents]
 #                     checks every workflow in <dir> starts with a ready step (one with no clone
 #                     too, whose needs mustn't read the checkout; or a clone step, then ready, when
 #                     ready's clone setting names it), that its settings
 #                     are what the schema allows, that it says what the workflow does and why each
 #                     need is there, and that each secret a later step gets is in its secrets;
-#                     exits 1 when one isn't; with --strict, on a warning too
+#                     exits 1 when one isn't; with --strict, on a warning too; with --agents, also
+#                     that an agent Woodpecker has (WOODPECKER_SERVER, WOODPECKER_TOKEN) can take
+#                     each workflow's labels
 #   naqsha paths [<dir>] [<workflow>] [--write]
 #                     the paths the CI process depends on, as globs, one a line: <dir> itself,
 #                     each file a ready step's needs name, the extension's command and the paths it
@@ -38,6 +40,12 @@
 #                     to be skipped. The map's checks are the ones ready handed the steps (the
 #                     settings file: --settings, else .naqsha/settings.json); with --workflow, the
 #                     ones <name>'s file in <dir> says; with --step, only that step's
+#   naqsha queue [--older <seconds>] [--fix]
+#                     each task in Woodpecker's queue (WOODPECKER_SERVER, with an admin's
+#                     WOODPECKER_TOKEN) that no agent can take (its labels against each agent's),
+#                     and each that has waited longer than <seconds> (default 3600), with its
+#                     pipeline, pull request and labels; for one whose pull request is closed, how to
+#                     cancel its pipeline, or with --fix, cancels it. Exits 1 when one is left
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
 #   naqsha version    the release's version (dev, run from the repo)
@@ -112,13 +120,24 @@ NQ_SCHEMA="${NQ_HOME}/schema/settings.schema.json"
 NQ_MARK=__NAQSHA_SCHEMA__
 # Seconds a service or a registry gets to answer.
 NQ_ANSWER_SECONDS=${NAQSHA_ANSWER_SECONDS:-15}
+# Woodpecker's API, for lint --agents and queue: its address and a token, the variables
+# woodpecker-cli reads. queue needs an admin's token, as the queue and the agents are an admin's.
+NQ_WP_SERVER=${WOODPECKER_SERVER:-}
+NQ_WP_TOKEN=${WOODPECKER_TOKEN:-}
+# A token for GitHub's API, to ask whether a pull request is closed (optional: a public repo's
+# pull requests answer without one).
+NQ_GH_TOKEN=${GITHUB_TOKEN:-}
+# Seconds a task may wait in Woodpecker's queue before queue reports it (--older sets it).
+NQ_QUEUE_SECONDS=${NAQSHA_QUEUE_SECONDS:-3600}
+# The time now, in seconds since 1970: NAQSHA_NOW (for a test), else the clock's.
+NQ_NOW=${NAQSHA_NOW:-}
 
 # What is missing, one "<need>: <why>" each, and whether the need being checked is a hint.
 NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,45p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,53p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -1745,6 +1764,185 @@ nq_check_files() {
         | if $f == null then . else .[$p] = $f end)'
 }
 
+# Which agent can take a task, as Woodpecker's queue decides: each of the task's labels with a
+# value must be one the agent offers, with that value or "*". An agent offers its custom labels,
+# and its platform, backend and hostname (its name); repo and org-id are "*" unless its custom
+# labels say. nq_offers is an agent's labels; nq_lacks($labels) the task's labels it doesn't
+# offer, as "<name>=<value>"; nq_closest($labels) the agents (at most 3) that lack the fewest,
+# as "<agent>, which lacks …"; nq_agents_for($labels) the agents that lack none; nq_label_text
+# the labels as "<name>=<value>, …".
+NQ_AGENT_JQ='
+def nq_offers: {platform: (.platform // ""), backend: (.backend // ""), hostname: (.name // ""), repo: "*", "org-id": "*"}
+  + ((.custom_labels // {}) | with_entries(.value |= tostring));
+def nq_lacks($labels): nq_offers as $o
+  | [$labels | to_entries[] | select(.value != null and (.value | tostring) != "")
+     | select(($o[.key] // null) as $v | ($v == "*" or $v == (.value | tostring)) | not)
+     | "\(.key)=\(.value)"];
+def nq_label_text: [to_entries[] | select(.value != null and (.value | tostring) != "") | "\(.key)=\(.value)"] | join(", ") | if . == "" then "none" else . end;
+def nq_closest($labels): [.[] | {name: (.name // "agent \(.id)"), lacks: nq_lacks($labels),
+    offers: ((.custom_labels // {}) | nq_label_text)}]
+  | sort_by(.lacks | length) | .[:3]
+  | map("\(.name), which lacks \(.lacks | join(", ")) (its own labels: \(.offers))") | join("; ")
+  | if . == "" then "no agent is registered" else "closest: \(.)" end;
+def nq_agents_for($labels): [.[] | select(nq_lacks($labels) == [])];
+'
+
+# nq_wp <method> <path> <file>: Woodpecker's API (WOODPECKER_SERVER/api/<path>) with
+# WOODPECKER_TOKEN, its answer into <file>. The only caller of Woodpecker. Fails, saying why,
+# on an answer other than 200 or 204.
+nq_wp() {
+  local code
+  code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -X "$1" -o "$3" -w '%{http_code}' \
+    -H "Authorization: Bearer ${NQ_WP_TOKEN}" "${NQ_WP_SERVER%/}/api/$2" 2>/dev/null) || code=${code:-000}
+  case ${code} in
+    200 | 204) return 0 ;;
+    000) echo "naqsha: Woodpecker (${NQ_WP_SERVER}) doesn't answer" >&2 ;;
+    401 | 403) echo "naqsha: Woodpecker refuses ${2%%\?*} (${code}): it needs an admin's WOODPECKER_TOKEN" >&2 ;;
+    *) echo "naqsha: Woodpecker answers ${code} for ${2%%\?*}" >&2 ;;
+  esac
+  return 1
+}
+
+# nq_wp_need: WOODPECKER_SERVER and WOODPECKER_TOKEN are set, else it fails.
+nq_wp_need() {
+  [[ -n ${NQ_WP_SERVER} && -n ${NQ_WP_TOKEN} ]] \
+    || nq_fail "Woodpecker's address and an admin's token are needed: set WOODPECKER_SERVER and WOODPECKER_TOKEN"
+}
+
+# nq_wp_agents <file>: the agents that take tasks (not no_schedule), as one JSON array.
+nq_wp_agents() {
+  nq_wp GET "agents?perPage=100" "$1" || exit 2
+  jq -c '[(. // [])[] | select((.no_schedule // false) | not)]' "$1" >"$1.t" && mv "$1.t" "$1"
+}
+
+# nq_pr_state <owner/name> <number>: a pull request's state on GitHub (open, closed), else nothing.
+# The only caller of GitHub's pull requests; GITHUB_TOKEN, when set, goes with it.
+nq_pr_state() {
+  local body auth=()
+  [[ -z ${NQ_GH_TOKEN} ]] || auth=(-H "Authorization: Bearer ${NQ_GH_TOKEN}")
+  body=$(curl -sS -m "${NQ_ANSWER_SECONDS}" ${auth[@]+"${auth[@]}"} \
+    "https://api.github.com/repos/$1/pulls/$2" 2>/dev/null) || return 0
+  jq -r '.state // empty' <<<"${body}" 2>/dev/null || true
+}
+
+# nq_since <seconds>: a time as days and hours, hours and minutes, or minutes.
+nq_since() {
+  local s=$1
+  if [[ ${s} -ge 86400 ]]; then echo "$((s / 86400))d $((s % 86400 / 3600))h"
+  elif [[ ${s} -ge 3600 ]]; then echo "$((s / 3600))h $((s % 3600 / 60))m"
+  else echo "$((s / 60))m"; fi
+}
+
+# nq_queue [--older <seconds>] [--fix]: each task in Woodpecker's queue that no agent can take, and
+# each that has waited longer than <seconds>, with its pipeline, pull request and labels. For a
+# pipeline with a task no agent can take, whose pull request is closed: how to cancel it, or with
+# --fix, it is cancelled. Exits 1 when a task it reports is left.
+nq_queue() {
+  local older=${NQ_QUEUE_SECONDS} fix=false tmp now repo page want found rid num pr full state left=0 cancelled gone=0 waiting past
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --older) [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || nq_usage; older=$2; shift ;;
+      --fix) fix=true ;;
+      *) nq_usage ;;
+    esac
+    shift
+  done
+  nq_wp_need
+  now=${NQ_NOW:-$(date +%s)}
+  tmp=$(mktemp -d) || nq_fail "couldn't make a temporary folder"
+  # shellcheck disable=SC2064  # the folder is known now
+  trap "rm -rf '${tmp}'" EXIT
+  nq_wp GET "queue/info" "${tmp}/queue" || exit 2
+  nq_wp_agents "${tmp}/agents"
+  jq -c '[(.pending // []), (.waiting_on_deps // [])] | add // []' "${tmp}/queue" >"${tmp}/tasks"
+  # Each repo's name and its pipelines the tasks are of; Woodpecker lists a repo's pipelines
+  # newest first, a page at a time, so the pages are read until each is found.
+  echo '{}' >"${tmp}/repos"
+  echo '[]' >"${tmp}/pipelines"
+  while IFS= read -r repo; do
+    [[ -n ${repo} ]] || continue
+    if nq_wp GET "repos/${repo}" "${tmp}/repo" 2>/dev/null; then
+      jq -c --arg id "${repo}" --slurpfile r "${tmp}/repo" '.[$id] = $r[0]' "${tmp}/repos" >"${tmp}/t" && mv "${tmp}/t" "${tmp}/repos"
+    fi
+    want=$(jq -c --argjson r "${repo}" '[.[] | select(.repo_id == $r) | .pipeline_id] | unique' "${tmp}/tasks")
+    page=1
+    while [[ ${page} -le 20 ]]; do
+      nq_wp GET "repos/${repo}/pipelines?page=${page}&perPage=50" "${tmp}/page" 2>/dev/null || break
+      jq -e 'type == "array" and length > 0' "${tmp}/page" >/dev/null 2>&1 || break
+      jq -c --argjson r "${repo}" --slurpfile p "${tmp}/page" '. + [$p[0][] | . + {repo_id: $r}]' "${tmp}/pipelines" >"${tmp}/t" && mv "${tmp}/t" "${tmp}/pipelines"
+      found=$(jq --argjson w "${want}" '[.[] | .id] as $have | all($w[]; . as $i | $have | index($i) != null)' "${tmp}/pipelines")
+      [[ ${found} != true ]] || break
+      page=$((page + 1))
+    done
+  done < <(jq -r '[.[].repo_id // empty] | unique[]' "${tmp}/tasks" || true)
+  # One line a task to report: <repo id> TAB <pipeline number> TAB <pr> TAB <repo name> TAB <whether no agent can take it> TAB <what to say>.
+  jq -r --argjson now "${now}" --argjson older "${older}" --slurpfile agents "${tmp}/agents" \
+    --slurpfile repos "${tmp}/repos" --slurpfile pipes "${tmp}/pipelines" "${NQ_AGENT_JQ}"'
+    def ago: if . >= 86400 then "\(. / 86400 | floor)d \(. % 86400 / 3600 | floor)h"
+      elif . >= 3600 then "\(. / 3600 | floor)h \(. % 3600 / 60 | floor)m" else "\(. / 60 | floor)m" end;
+    $agents[0] as $a | .[] | . as $t | ($t.labels // {}) as $l
+    | ($repos[0][($t.repo_id // "" | tostring)] // {}) as $r
+    | (first($pipes[0][] | select(.id == $t.pipeline_id and .repo_id == $t.repo_id)) // {}) as $p
+    | ($r.full_name // $l.repo // "repo \($t.repo_id // "?")") as $name
+    | ([($p.ref // "") | capture("^refs/(pull|merge-requests)/(?<n>[0-9]+)/")] | .[0].n // null) as $pr
+    | ($a | nq_agents_for($l) == []) as $none
+    | (if ($p.created // null) == null then null else $now - $p.created end) as $waited
+    | select($none or ($waited != null and $waited > $older))
+    | [($t.repo_id // "" | tostring), ($p.number // "" | tostring), ($pr // ""), $name, ($none | tostring),
+       "\($name) pipeline \($p.number // "id \($t.pipeline_id // "?")")\(if $pr then " (pull request #\($pr))" else "" end), task \($t.name // $t.id) (labels: \($l | nq_label_text)): \(
+         [if $none then "no agent can take it (\($a | nq_closest($l)))" else empty end,
+          if $waited != null and $waited > $older then "it has waited \($waited | ago), longer than \($older | ago)" else empty end]
+         | join("; "))"] | join("\t")' "${tmp}/tasks" >"${tmp}/report"
+  cut -f6 "${tmp}/report"
+  left=$(grep -c . "${tmp}/report" || true)
+  # Each pipeline of a pull request that is closed, with a task no agent can take.
+  while IFS=$'\t' read -r rid num pr full; do
+    [[ -n ${rid} && -n ${num} && -n ${pr} ]] || continue
+    state=$(nq_pr_state "${full}" "${pr}")
+    [[ ${state} == closed ]] || continue
+    if ${fix}; then
+      if nq_wp POST "repos/${rid}/pipelines/${num}/cancel" "${tmp}/t"; then
+        echo "${full} pipeline ${num}: cancelled, as pull request #${pr} is closed"
+        cancelled=$(awk -F'\t' -v r="${rid}" -v n="${num}" '$1 == r && $2 == n' "${tmp}/report" | grep -c . || true)
+        left=$((left - cancelled))
+        gone=$((gone + cancelled))
+      fi
+    else
+      echo "${full} pipeline ${num}: pull request #${pr} is closed, so cancel it: woodpecker-cli pipeline stop ${full} ${num} (or naqsha queue --fix)"
+    fi
+  done < <(awk -F'\t' '$5 == "true" { print $1 "\t" $2 "\t" $3 "\t" $4 }' "${tmp}/report" | sort -u || true)
+  if [[ ${left} -gt 0 ]]; then
+    echo "naqsha queue: ${left} tasks stuck in the queue"
+    return 1
+  fi
+  waiting=$(jq length "${tmp}/tasks") || waiting=0
+  waiting=$((waiting - gone))
+  past=$(nq_since "${older}")
+  echo "naqsha queue: ${waiting} tasks waiting, each one an agent can take, none past ${past}"
+}
+
+# nq_lint_agents <flows>: for lint --agents, a problem line for each workflow ({file, doc}) whose
+# tasks no agent Woodpecker has can take: the labels they carry (its labels, and its platform) are
+# ones no one agent offers, so they would wait in the queue for ever. Fails (2) when it can't tell.
+nq_lint_agents() {
+  local agents
+  nq_wp_need
+  agents=$(mktemp) || nq_fail "couldn't make a temporary file"
+  nq_wp_agents "${agents}"
+  jq -r --slurpfile a "${agents}" "${NQ_JQ}${NQ_AGENT_JQ}"' $a[0] as $agents | .[] | .file as $f | (.doc // {}) as $d
+    | select(($d | nq_steps) != [])
+    | (if ($d.labels | type) == "object" then $d.labels else {} end) + (if ($d.platform | type) == "string" then {platform: $d.platform} else {} end)
+    | with_entries(select(.value | tostring | contains("$" + "{") | not)) as $l
+    | select($agents | nq_agents_for($l) == [])
+    | "\($f): no agent Woodpecker has can take its tasks, so they would wait in the queue for ever: \(
+        if $agents == [] then "no agent is registered" else
+        [$l | to_entries[] | select(.value != null and (.value | tostring) != "") | {(.key): .value} as $one
+         | select($agents | nq_agents_for($one) == []) | "\(.key)=\(.value)"] as $no
+        | "\(if $no == [] then "no one agent offers all of \($l | nq_label_text)" else "no agent offers \($no | join(", "))" end) (\($agents | nq_closest($l)))" end); give the workflow labels an agent offers (or an agent these labels)"' <<<"$1" \
+    || { rm -f "${agents}"; nq_fail "couldn't match the workflows' labels against Woodpecker's agents"; }
+  rm -f "${agents}"
+}
+
 # nq_lint_problems, nq_lint_warnings: each line on stdin but a blank one is one more of the problems,
 # or of the warnings, of the nq_lint that calls them. Each nq_lint_* function after them is one
 # group of nq_lint's checks, and adds to those two lists (problems and warnings) the same way.
@@ -2431,10 +2629,11 @@ nq_lint_schema() {
 # reason a need it doesn't have. Each group of checks is a function of its own (nq_lint_*), called
 # in the order lint prints its lines.
 nq_lint() {
-  local dir=.woodpecker strict=false root flows problems=() warnings=() n=0
+  local dir=.woodpecker strict=false agents=false root flows problems=() warnings=() n=0 nobody
   while [[ $# -gt 0 ]]; do
     case $1 in
       --strict) strict=true ;;
+      --agents) agents=true ;;
       -*) nq_usage ;;
       *) dir=${1%/} ;;
     esac
@@ -2466,6 +2665,10 @@ nq_lint() {
   nq_lint_program_steps "${flows}"
   nq_lint_check_warnings "${root}" "${flows}"
   nq_lint_schema "${root}" "${flows}"
+  if ${agents}; then
+    nobody=$(nq_lint_agents "${flows}") || exit 2
+    nq_lint_problems <<<"${nobody}"
+  fi
   [[ ${#warnings[@]} -eq 0 ]] || printf '%s\n' "${warnings[@]}"
   if [[ ${#problems[@]} -gt 0 ]]; then
     printf '%s\n' "${problems[@]}"
@@ -2809,7 +3012,8 @@ nq_explain() {
 case ${1:-} in
   "") nq_plugin ;;
   explain) shift; nq_explain "$@" ;;
-  lint) shift; [[ $# -le 2 ]] || nq_usage; nq_lint "$@" ;;
+  lint) shift; [[ $# -le 3 ]] || nq_usage; nq_lint "$@" ;;
+  queue) shift; nq_queue "$@" ;;
   paths) shift; nq_paths "$@" ;;
   touches) shift; nq_touches "$@" ;;
   ran) shift; nq_ran "$@" ;;
