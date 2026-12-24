@@ -618,6 +618,33 @@ A folder or a glob is only checked to match something, and the chain isn't follo
 
 `naqsha paths` counts each file `runs` names as the CI process's, and, with no `runs`, each word of a step's commands that is a file in the checkout.
 
+## What a step sends to another machine
+
+A step often only starts the work, and the work runs on another machine.
+The step sends the checkout to a container engine, an image to a registry, or input files to remote runners.
+What it sends, and how much of it, is a large part of what the step costs.
+`moves` says it, for each step by its name:
+
+```yaml
+moves:
+  test:
+    - {what: repo, to: engine, sends: missing}
+    - {what: "image:steps", to: engine, sends: missing}
+    - {what: files, to: runners, sends: all}
+```
+
+- `what` is `repo`, `files` (the files the step's work reads), `image:<name>`, `cache:<name>`, or the project's own word.
+- `to` is one of the ready step's `services`, at the top or under `hints` (a secret one as `secret:NAME`), or a place under its `reaches`, such as the registry a step pushes an image to.
+- `sends` is `all`, the whole of it each run, or `missing`, only what the other side doesn't have yet.
+
+It is a fact, like `runs`, so it has no reason under `why`, and the plugin checks nothing of it.
+`naqsha explain` prints each move on its step's lines, and `explain --json` has `moves`.
+`naqsha lint` fails on:
+- a step name that no step after ready has
+- a `to` that neither `services` nor `reaches` lists
+- an `image:<name>` that no workflow makes, the ready step's `images` don't list, and its extension doesn't declare
+- a `cache:<name>` that no workflow makes and its extension doesn't declare as a source
+
 ## What a workflow checks
 
 `checks` says which checks the steps run, and on which files, so the map shows where each one runs and whether one runs twice:

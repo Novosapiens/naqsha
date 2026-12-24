@@ -1356,6 +1356,73 @@ plugin_step() {
   assert_line "test.yml: step trace runs tools/ci then ci/step.sh: lint, but tools/ci names neither step.sh nor lint: fix runs to the chain the code has now"
 }
 
+# moving <moves YAML lines>: tools.yml, its extension ./ext-names (which declares the service
+# engine, the image tools and the cache source cache), with the service engine, a registry under
+# reaches, and the moves given, for its one step after ready, build.
+moving() {
+  names_ext
+  names_flow tools '      services: [engine]
+      secrets: {DOCKER_PASSWORD: {from_secret: docker}}
+      reaches: {docker.io/o/app: {access: write, token: DOCKER_PASSWORD}}
+      why: {services: {engine: the steps use it}, secrets: {DOCKER_PASSWORD: it pushes the image.}, reaches: {docker.io/o/app: it pushes the image.}}
+      moves:
+'"$1"
+}
+
+# bats test_tags=issue:81
+@test "moves: the schema takes each move's what, to and sends, and refuses a sends other than all or missing" {
+  moving '        build:
+          - {what: repo, to: engine, sends: missing}
+          - {what: "image:tools", to: docker.io/o/app, sends: all}
+          - {what: files, to: engine, sends: all}
+          - {what: "cache:cache", to: engine, sends: missing}
+          - {what: sources, to: engine, sends: missing}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  local bad
+  for bad in '{what: repo, to: engine, sends: some}' '{what: repo, to: engine}' '{what: repo, to: engine, sends: all, size: 3}'; do
+    moving "        build: [${bad}]"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "tools.yml: the ready step's settings aren't what the schema allows"
+  done
+}
+
+# bats test_tags=issue:81
+@test "moves: explain prints each step's moves on its lines, and --json has them" {
+  moving '        build:
+          - {what: repo, to: engine, sends: missing}
+          - {what: "image:tools", to: docker.io/o/app, sends: all}
+          - {what: files, to: engine, sends: all}
+          - {what: "cache:cache", to: engine, sends: missing}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  step build moves the repo to engine: only what it lacks'
+  assert_line '  step build moves the image tools to docker.io/o/app: all of it, each run'
+  assert_line '  step build moves the files its work reads to engine: all of it, each run'
+  assert_line '  step build moves the cache cache to engine: only what it lacks'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  run jq -c '[.workflows[] | .ready.moves // empty]' <<<"${output}"
+  assert_output '[{"build":[{"what":"repo","to":"engine","sends":"missing"},{"what":"image:tools","to":"docker.io/o/app","sends":"all"},{"what":"files","to":"engine","sends":"all"},{"what":"cache:cache","to":"engine","sends":"missing"}]}]'
+}
+
+# bats test_tags=issue:81
+@test "moves: lint fails on a step not there, a to neither services nor reaches lists, and an image or cache the map doesn't have" {
+  moving '        test: [{what: repo, to: engine, sends: all}]
+        build:
+          - {what: repo, to: runners, sends: missing}
+          - {what: "image:toolz", to: engine, sends: missing}
+          - {what: "cache:cash", to: engine, sends: missing}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "tools.yml: its ready step's moves names test, which no step after ready is: name one of build"
+  assert_line "tools.yml: step build moves repo to runners, which neither its ready step's services nor its reaches lists: add it to one of them, or fix the name"
+  assert_line "tools.yml: step build moves the image toolz, which no workflow makes, its ready step's images don't list, and its extension (./ext-names) doesn't declare: fix the name, or say it under makes.images in the workflow that builds it"
+  assert_line "tools.yml: step build moves the cache cash, which no workflow makes and its extension (./ext-names) doesn't declare as a source: fix the name, or say it under makes.caches in the workflow that fills it"
+  refute_output --partial 'moves repo to engine'
+}
+
 # image: the steps image's files, and the workflow that builds it.
 image() {
   mkdir -p "${WS}/ci/steps"
