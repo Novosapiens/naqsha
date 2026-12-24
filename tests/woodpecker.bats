@@ -397,8 +397,9 @@ X
       - echo "report built"'
   assert_success
   assert_output --partial 'ready: step conflicts skips its work: skips.conflicts is true, so it passes without it'
-  assert_output --partial 'conflicts skipped'
-  refute_output --partial 'conflicts fixed'
-  assert_output --partial 'report built'
-  refute_output --partial 'report skipped'
+  # The step's own lines, not the command Woodpecker echoes before it.
+  assert_line --regexp '^\[conflicts:L[0-9]+:[0-9]+s\] conflicts skipped$'
+  refute_line --regexp '^\[conflicts:L[0-9]+:[0-9]+s\] conflicts fixed$'
+  assert_line --regexp '^\[report:L[0-9]+:[0-9]+s\] report built$'
+  refute_line --regexp '^\[report:L[0-9]+:[0-9]+s\] report skipped$'
 }

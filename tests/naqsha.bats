@@ -3655,7 +3655,8 @@ steps_flow() {
   # With every need there, ready passes, and writes the answers to the settings' to.
   rm -rf "${WS}/.naqsha"
   unset PLUGIN_FILES PLUGIN_LIMITS
-  plugin '{"extension": "./ext-steps", "only": {"conflicts": "has-conflicts", "report": "tests-ran"}, "settings": {"to": "out/s.json"}}'
+  printf '{"a": 1}\n' >"${WS}/c.json"
+  plugin '{"extension": "./ext-steps", "only": {"conflicts": "has-conflicts", "report": "tests-ran"}, "settings": {"file": "c.json", "keys": ["a"], "to": "out/s.json"}}'
   assert_success
   assert_line 'ready: test has all it needs'
   run jq -c '{skip, skips}' "${WS}/out/s.json"
