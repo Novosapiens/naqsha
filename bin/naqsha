@@ -512,6 +512,7 @@ nq_from_env() {
                elif $v == "" then []
                else $v | split(",") end)
             elif $d.type == "object" then ($v | fromjson)
+            elif ($d.type | type) == "array" and ($d.type | index("object")) and ($v | startswith("{")) then ($v | fromjson)
             elif $d.type == "integer" or $d.type == "number" then ($v | tonumber)
             else $v end)}] | from_entries)} end'
 }
@@ -1107,10 +1108,12 @@ nq_ext_check() {
   theirs=$(jq -c --argjson gh "${gh}" "${NQ_JQ}"' . as $s | nq_ext
     | if $gh or ($s.reaches | if type == "object" then .self else null end | type) != "object" then . else .needs.reaches.self = $s.reaches.self end' <<<"${settings}") || return 2
   # only is Naqsha's (nq_only), but for an extension that doesn't say its names: its own kind, as
-  # before.
+  # before. only as a map, by step, is always Naqsha's.
   [[ -z ${ext} ]] || nq_names_load "${root}" "${ext}"
   if [[ -z ${ext} ]] || nq_names_said "${ext}"; then
     theirs=$(jq -c 'map_values(del(.only))' <<<"${theirs}") || return 2
+  else
+    theirs=$(jq -c 'map_values(if (.only | type) == "object" then del(.only) else . end)' <<<"${theirs}") || return 2
   fi
   # A service by a bare name is a container the workflow starts (its own services:), or one the
   # extension knows. The plugin has only its settings, not the workflow's file, so: with no
@@ -1161,10 +1164,12 @@ nq_names_said() {
   [[ -n $1 ]] && jq -e --arg e "$1" '.[$e] | type == "object"' <<<"${NQ_NAMES}" >/dev/null
 }
 
-# nq_skip_write <root> <settings> <true|false>: skip, in the settings file the steps after ready
-# read (the settings' to, else .naqsha/settings.json), its other keys kept. Fails when it can't.
+# nq_skip_write <root> <settings> <true|false> [<skips>]: skip, and skips (each step's answer, by
+# step name) when it is given, in the settings file the steps after ready read (the settings' to,
+# else .naqsha/settings.json), its other keys kept. Fails when it can't.
 nq_skip_write() {
-  local root=$1 to file had='{}'
+  local root=$1 to file had='{}' patch
+  patch=$(jq -nc --argjson v "$3" --argjson s "${4:-null}" '{skip: $v} + (if $s == null then {} else {skips: $s} end)') || return 1
   to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"$2")
   case /${to}/ in
     */../* | //*) return 1 ;;
@@ -1172,7 +1177,7 @@ nq_skip_write() {
   esac
   file="${root}/${to}"
   [[ ! -f ${file} ]] || had=$(cat "${file}")
-  mkdir -p "$(dirname "${file}")" && jq --argjson v "$3" '. + {skip: $v}' <<<"${had}" >"${file}"
+  mkdir -p "$(dirname "${file}")" && jq --argjson p "${patch}" '. + $p' <<<"${had}" >"${file}"
 }
 
 # nq_only <root> <settings> <workflow>: the condition only names, asked of the extension that
@@ -1182,10 +1187,15 @@ nq_skip_write() {
 # that doesn't declare the name, any other exit, a settings file it can't write), which is noted;
 # then NQ_ONLY is set, and nq_check writes skip: false. With an extension that doesn't say its
 # names, only is its own kind, handed to its check (nq_ext_check), and nothing is done here.
-NQ_ONLY=false
+# only as a map, by step name, is nq_only_steps, and returns 1.
+NQ_ONLY=false NQ_SKIPS=
 nq_only() {
   local root=$1 settings=$2 workflow=$3 name ext out rc=0 need to
-  NQ_ONLY=false
+  NQ_ONLY=false NQ_SKIPS=
+  if jq -e '.only | type == "object"' <<<"${settings}" >/dev/null; then
+    nq_only_steps "${root}" "${settings}"
+    return 1
+  fi
   name=$(jq -r '.only // "" | strings' <<<"${settings}")
   [[ -n ${name} ]] || return 1
   ext=$(jq -r '.extension // ""' <<<"${settings}")
@@ -1225,9 +1235,55 @@ nq_only() {
   esac
 }
 
+# nq_only_steps <root> <settings>: only as a map, a condition for each step, by the step's name.
+# Each condition is asked of the extension once, as nq_only asks it, and each step's answer goes in
+# NQ_SKIPS, by step name: true when its condition doesn't hold, so the step passes without its
+# work; false when it holds, or when ready can't tell (no extension, one that doesn't say its names
+# or doesn't declare the condition, any other exit), which is noted. It sets NQ_ONLY, so nq_check
+# writes skip: false and skips, and checks every need, as the other steps do their work.
+nq_only_steps() {
+  local root=$1 settings=$2 ext step name out rc said='{}' skip need
+  NQ_ONLY=true NQ_SKIPS='{}'
+  ext=$(jq -r '.extension // ""' <<<"${settings}")
+  [[ -z ${ext} ]] || nq_names_load "${root}" "${ext}"
+  while IFS=$'\t' read -r step name; do
+    [[ -n ${step} ]] || continue
+    skip=false need="only ${step} (${name})"
+    if [[ -z ${ext} ]]; then
+      echo "ready: note: ${need}: not checked: no extension is set to check it; step ${step} does its work"
+    elif ! nq_names_said "${ext}"; then
+      echo "ready: note: ${need}: not checked: the extension (${ext}) doesn't say its names (${ext} names); step ${step} does its work"
+    elif ! jq -e --arg e "${ext}" --arg n "${name}" '.[$e].only | has($n)' <<<"${NQ_NAMES}" >/dev/null; then
+      echo "ready: note: ${need}: not checked: the extension (${ext}) doesn't declare it under only (${ext} names); step ${step} does its work"
+    else
+      # Each condition is asked once, however many steps it is for.
+      if jq -e --arg n "${name}" 'has($n)' <<<"${said}" >/dev/null; then
+        rc=$(jq -r --arg n "${name}" '.[$n].rc' <<<"${said}")
+        out=$(jq -r --arg n "${name}" '.[$n].out' <<<"${said}")
+      else
+        rc=0
+        out=$(nq_secrets_env "${settings}"; nq_ext_run "${root}" "${ext}" only "${name}" </dev/null 2>/dev/null) || rc=$?
+        out=${out%%$'\n'*}
+        said=$(jq -c --arg n "${name}" --arg o "${out}" --argjson r "${rc}" '. + {($n): {rc: $r, out: $o}}' <<<"${said}")
+      fi
+      case ${rc} in
+        0) nq_ok "${need}" "${out:-the extension (${ext}) says it holds}" ;;
+        1)
+          skip=true
+          [[ -n ${out} ]] || out="the extension (${ext}) says it doesn't hold"
+          echo "ready: ${need}: it doesn't hold: ${out}"
+          echo "ready: step ${step} skips its work: skips.${step} is true, so it passes without it" ;;
+        *) echo "ready: note: ${need}: not checked: the extension (${ext}) couldn't say whether it holds (exit status ${rc}); step ${step} does its work" ;;
+      esac
+    fi
+    NQ_SKIPS=$(jq -c --arg s "${step}" --argjson v "${skip}" '. + {($s): $v}' <<<"${NQ_SKIPS}")
+  done < <(jq -r '.only | to_entries[] | "\(.key)\t\(.value)"' <<<"${settings}" || true)
+}
+
 # nq_check <root> <settings> <workflow>: every need of the settings. Returns 1 when one is
 # missing, 2 when the settings can't be read. A condition (only) that doesn't hold comes first:
-# then nothing else is checked, and it returns 0.
+# then nothing else is checked, and it returns 0. A condition for one step (only as a map) doesn't
+# stop the others: every need is checked.
 nq_check() {
   local root=$1 settings=$2 workflow=$3 part needs count names rc=0
   NQ_MISSING=() NQ_HINT=false
@@ -1241,8 +1297,16 @@ nq_check() {
   nq_limits "${root}" "${settings}"
   nq_builders "${root}" "${settings}"
   nq_checks_hand "${root}" "${settings}"
-  # The steps of a workflow with a condition read skip from the file either way.
-  if ${NQ_ONLY}; then nq_skip_write "${root}" "${settings}" false || true; fi
+  # The steps of a workflow with a condition read skip (and skips, with a condition by step) from
+  # the file either way. Unwritten, each step reads no answer, and does its work.
+  if ${NQ_ONLY}; then
+    # shellcheck disable=SC2310 # its status is the test
+    if ! nq_skip_write "${root}" "${settings}" false "${NQ_SKIPS}" && [[ -n ${NQ_SKIPS} ]]; then
+      local to
+      to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"${settings}") || to=.naqsha/settings.json
+      echo "ready: note: only: skips couldn't be written to ${to}; each step does its work"
+    fi
+  fi
   while IFS= read -r part; do
     [[ -n ${part} ]] || continue
     NQ_HINT=$(jq -r .hint <<<"${part}")
@@ -1903,13 +1967,21 @@ nq_lint() {
         | select(. != "native" and (startswith("step:") | not)) | . as $b | select($n.builders | has($b) | not)
         | "\($f): the image \($i) may be built by \($b), which its extension (\($e)) doesn'"'"'t declare as a builder (\(declared($n; "builders"; "builders"))): fix the name, or take \($b) off its builder list"),
       ($r.only | strings | select(. as $x | $n.only | has($x) | not)
-        | "\($f): its ready step'"'"'s only names \(.), which its extension (\($e)) doesn'"'"'t declare as a condition (\(declared($n; "only"; "conditions"))): fix the name, or take only off")' <<<"${flows}" || true)
-  # only: a condition is asked of the extension, so a workflow with one has an extension.
+        | "\($f): its ready step'"'"'s only names \(.), which its extension (\($e)) doesn'"'"'t declare as a condition (\(declared($n; "only"; "conditions"))): fix the name, or take only off"),
+      ($r.only | objects | to_entries[] | select(.value | strings | . as $x | $n.only | has($x) | not)
+        | "\($f): its ready step'"'"'s only.\(.key) names \(.value), which its extension (\($e)) doesn'"'"'t declare as a condition (\(declared($n; "only"; "conditions"))): fix the name, or take only.\(.key) off")' <<<"${flows}" || true)
+  # only: a condition is asked of the extension, so a workflow with one has an extension; and a
+  # condition for one step (only as a map) names a step after ready.
   while IFS= read -r line; do
     [[ -n ${line} ]] && problems+=("${line}")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
-    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) | select((.extension // "") == "") | .only | strings
-    | "\($f): its ready step'"'"'s only names \(.), a condition only an extension checks, and its ready step has no extension: set one that declares \(.) under only, or take only off"' <<<"${flows}" || true)
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r | [$s[1:][].name] as $after
+    | (select(($r.extension // "") == "") | $r.only
+        | (strings | "\($f): its ready step'"'"'s only names \(.), a condition only an extension checks, and its ready step has no extension: set one that declares \(.) under only, or take only off"),
+          (objects | to_entries[] | select(.value | type == "string")
+            | "\($f): its ready step'"'"'s only.\(.key) names \(.value), a condition only an extension checks, and its ready step has no extension: set one that declares \(.value) under only, or take only.\(.key) off")),
+      ($r.only | objects | keys[] | select(. as $x | any($after[]; . == $x) | not)
+        | "\($f): its ready step'"'"'s only.\(.) names the step \(.), which no step after ready is (\(if $after == [] then "it has none" else $after | join(", ") end)): fix the name, or take only.\(.) off")' <<<"${flows}" || true)
   # makes files and caches: each is made by one workflow, under a name of its own; a file's step is
   # a step after ready. A name a ready step takes, and a cache a program comes from, is one a
   # workflow makes, or a source the extension declares (one that doesn't say its names keeps any).
@@ -2300,7 +2372,7 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
                + (used("sources"; [$r | (., .hints // {}) | (.takes // [] | arrays | .[] | strings),
                    (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("cache:")) | ltrimstr("cache:"))])
                  | if . == {} then {} else {sources: .} end)
-               + (used("only"; [$r.only | strings]) | if . == {} then {} else {only: .} end)}] | .[0] // {})
+               + (used("only"; [$r.only | strings, (objects | .[] | strings)]) | if . == {} then {} else {only: .} end)}] | .[0] // {})
          + ([$things[] | select(.file == $f)] | if . == [] then {} else
              {makes: (group_by(.kind) | map({key: "\(.[0].kind)s", value: (map({key: .name, value: (.spec + {taken_by: (.name as $x
                | [$takers[] | select(.name == $x) | .workflow] | unique)})}) | from_entries)}) | from_entries)} end)
@@ -2364,7 +2436,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
           if ($p | length) == 2 and $p[0] == "services" and any($c[]; .name == $p[1]) then
             first($c[] | select(.name == $p[1])) | if .image then ": the container \(.image), which the workflow starts" else ": a container the workflow starts" end
           elif ($p | length) == 2 and ($p[0] == "services" or $p[0] == "images") then said($r; $p[0]; $p[1])
-          elif $p == ["only"] then said($r; "only"; $v | tostring) else "" end)\($w)\(because($r; $at + $p))"),
+          elif $p == ["only"] or (($p | length) == 2 and $p[0] == "only") then said($r; "only"; $v | tostring) else "" end)\($w)\(because($r; $at + $p))"),
       ($n.keeps // [] | arrays | .[] | tostring | "keeps \(.), on purpose: nothing cleans it\($w)\(because($r; $at + ["keeps", .]))");
   (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f | ($d | nq_containers) as $c
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
@@ -2436,7 +2508,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
          (kinds($r; false; $c; $f) | "line\t    \(.)"),
          (kinds($r; true; $c; $f) | "line\t    \(.)"),
          (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | nq_drop_services([$c[].name])
-           | if ($names[$r.extension | tostring] | type) == "object" then map_values(del(.only)) else . end | tojson)" else empty end)
+           | if ($names[$r.extension | tostring] | type) == "object" then map_values(del(.only))
+             else map_values(if (.only | type) == "object" then del(.only) else . end) end | tojson)" else empty end)
      else "line\t  lists no needs: it has no ready step" end)'
 
 # NQ_CHECKS_JSON_JQ: every check on the map, by tool, as data, given the files and the folder's name
