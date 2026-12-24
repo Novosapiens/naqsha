@@ -189,6 +189,11 @@
       "description": "Where the workflow's when gets its file list (path.include) for a push or pull request. ci-changes: it runs only when a change touches the CI process: the list is what naqsha paths prints. own-changes: it runs only when a change touches a file its own needs name (its workflow file, files, configs, settings, makes, rules, runs, its steps' commands, its extension): the list is what naqsha paths <workflow> prints. For both, naqsha paths --write sets it and naqsha lint fails when it isn't. by-hand: the list is written by hand, as a choice; naqsha lint warns on a hand-written list only in a workflow with no trigger. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
       "enum": ["ci-changes", "own-changes", "by-hand"]
     },
+    "clone": {
+      "description": "step:<name>: the workflow clones with its own program, the plugin step <name> that runs before ready. That step is the workflow's first, a plugin step (an image, settings, no commands), and the workflow sets skip_clone: true; naqsha lint fails on each other shape. The workflow has a checkout, so its needs may read it. Each reader of the ready step skips that one step first, and the map says the workflow's clone: the step's image. The plugin doesn't check it.",
+      "type": "string",
+      "pattern": "^step:[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
     "only": {
       "description": "A condition ready checks before the steps do their work: a name the extension declares under only (<extension> names), asked of it (<extension> only <name>). When it doesn't hold, ready says why, writes skip: true to the settings file (the settings' to, else .naqsha/settings.json), and passes; the steps read it and pass without their work. Its reason is at why.only. naqsha lint fails on one the extension doesn't declare, and on one with no extension to check it.",
       "type": "string",
