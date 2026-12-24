@@ -144,7 +144,7 @@
       }
     },
     "stage": {
-      "description": "Where the workflow stands on a change's way, one word or a list: pull-request, merge-queue, after-merge, nightly, or the project's own word. The columns of naqsha explain --checks; naqsha lint compares the checks of the first two, which run before a merge, and warns when the stages and the when's events don't match. Said on the map; the plugin doesn't check it.",
+      "description": "Where the workflow stands on a change's way, one word or a list: pull-request, merge-queue, after-merge, nightly, or the project's own word. The columns of naqsha explain --checks; naqsha lint compares the checks of the first two, which run before a merge, and warns when the stages and the when's events don't match. The ready step hands it to the steps after it in the settings file, under stage, always as a list; it checks nothing of it.",
       "type": ["string", "array"],
       "pattern": "^[a-z][a-z0-9-]*$",
       "minItems": 1,
@@ -152,7 +152,7 @@
       "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
     },
     "checks": {
-      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other, and when a check's when says paths or a label its step's when doesn't. Said on the map; the plugin doesn't check it, nor that the steps run them.",
+      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other, and when a check's when says paths or a label its step's when doesn't. The ready step hands them to the steps after it in the settings file, under checks, as they are here, and checks nothing of them; naqsha ran compares them with what the steps ran.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },

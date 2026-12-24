@@ -142,6 +142,62 @@ woodpecker() {
   assert [ ! -e "${WS}/.naqsha/settings.json" ]
 }
 
+# bats test_tags=issue:37
+@test "Woodpecker's steps after ready read the checks and the stage it hands them, and naqsha ran fails the step that ran a check the map doesn't have" {
+  woodpecker 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      stage: [pull-request, merge-queue]
+      checks:
+        sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}
+        md: {does: Checks Markdown., step: lint, tool: markdownlint, files: changed}
+  - name: lint
+    image: bash
+    commands:
+      - jq -c "[.stage, (.checks | keys)]" .naqsha/settings.json
+      - printf "ran\tsh\nskipped\tmd\tno Markdown file changed\n" >.naqsha/ran.tsv
+      - naqsha ran .naqsha/ran.tsv --step lint
+      - printf "ran\tspell\n" >>.naqsha/ran.tsv
+      - naqsha ran .naqsha/ran.tsv --step lint
+  - name: after
+    image: bash
+    commands: [echo "after ran"]'
+  assert_failure
+  assert_output --partial 'ready: checks: md, sh, in .naqsha/settings.json for the steps after ready'
+  assert_output --partial '[["pull-request","merge-queue"],["md","sh"]]'
+  assert_output --partial "naqsha ran: what ran is what the map says: 1 ran, 1 skipped (.naqsha/ran.tsv against step lint's checks in .naqsha/settings.json)"
+  assert_output --partial "naqsha ran: spell ran and isn't on the map: add it to the ready step's checks, or stop running it"
+  refute_output --partial 'after ran'
+}
+
+# bats test_tags=issue:85
+@test "Woodpecker's step after ready checks only the files its check's list holds, the changed ones still in the checkout" {
+  printf 'echo a\n' >"${WS}/a.sh"
+  printf 'echo b\n' >"${WS}/b.sh"
+  git -C "${WS}" add a.sh b.sh
+  git -C "${WS}" -c user.name=t -c user.email=t@t commit -q -m scripts
+  printf '%s\n' 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      checks:
+        sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}
+  - name: lint
+    image: bash
+    commands:
+      - jq -r ".checks.sh.list // empty | .[] | \"lint gets \(.)\"" .naqsha/settings.json' >"${WS}/.woodpecker/w.yml"
+  printf '{}\n' >"${BATS_TEST_TMPDIR}/secrets.yml"
+  cd "${WS}" || return 1
+  run woodpecker-cli exec --backend-engine local --secrets-file "${BATS_TEST_TMPDIR}/secrets.yml" \
+    --pipeline-changed-files '["a.sh","gone.sh"]' .woodpecker/w.yml
+  assert_success
+  assert_output --partial 'ready: check sh gets 1 of the changed files that are in the checkout (list)'
+  assert_output --partial 'lint gets a.sh'
+  refute_output --partial 'lint gets b.sh'
+  refute_output --partial 'lint gets gone.sh'
+}
+
 @test "Woodpecker hands the plugin does and why, which it takes as the map's, and runs the steps after it" {
   woodpecker 'steps:
   - name: ready
