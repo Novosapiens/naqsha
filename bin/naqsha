@@ -3328,7 +3328,7 @@ nq_explain_costs() {
 
 # nq_explain <dir> [--base <url>] [--checks | --costs] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false checks=false costs=false root flows unread rc=0 kind text more ext listed cf made
+  local dir=.woodpecker base="" based=false json=false checks=false costs=false root flows unread rc=0 kind text more ext listed cf made repo lfs
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
@@ -3364,8 +3364,10 @@ nq_explain() {
   fi
   nq_names_all "${root}" "${flows}"
   if ${json}; then
+    repo=$(nq_repo "${root}") || repo=null
+    lfs=$(nq_lfs_files "${root}") || lfs=null
     jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" \
-      --argjson repo "$(nq_repo "${root}")" --argjson lfs "$(nq_lfs_files "${root}")" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
+      --argjson repo "${repo}" --argjson lfs "${lfs}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
     return "${rc}"
   fi
   made=$(jq -c "${NQ_JQ}"' {things: nq_things, takers: nq_takers}' <<<"${flows}") || return
@@ -3578,11 +3580,12 @@ nq_practices_ext() {
 # nq_practices_list <extensions>: this program's practices, then each extension's (<extensions>, a
 # line "<root><TAB><extension>" each), as one JSON list. A name already on it keeps its first.
 nq_practices_list() {
-  local all root ext
+  local all root ext theirs
   all=$(nq_practices_own)
   while IFS=$'\t' read -r root ext; do
     [[ -n ${ext} ]] || continue
-    all=$(printf '%s\n%s\n' "${all}" "$(nq_practices_ext "${root}" "${ext}")" \
+    theirs=$(nq_practices_ext "${root}" "${ext}") || theirs='[]'
+    all=$(printf '%s\n%s\n' "${all}" "${theirs}" \
       | jq -sc 'reduce (.[0][], .[1][]) as $p ([]; if any(.[]; .name == $p.name) then . else . + [$p] end)')
   done <<<"$1"
   printf '%s\n' "${all}"
@@ -3627,14 +3630,15 @@ NQ_PRACTICE_INPUT_JQ='
 # nq_practices_judge <input file> <practices>: each practice with its rule's results, a line of
 # JSON each. A rule that can't run is named on stderr, its practice has no results, and it returns 2.
 nq_practices_judge() {
-  local input=$1 p name rule res rc=0
+  local input=$1 p name from rule res rc=0
   while IFS= read -r p; do
     [[ -n ${p} ]] || continue
     name=$(jq -r .name <<<"${p}")
+    from=$(jq -r .from <<<"${p}")
     rule=$(jq -r .rule <<<"${p}")
     if ! res=$(jq -c "${NQ_JQ}${NQ_PRACTICE_JQ} [${rule}
       ]" "${input}" 2>/dev/null); then
-      echo "naqsha: the rule of the practice ${name} (from $(jq -r .from <<<"${p}")) couldn't run on the maps" >&2
+      echo "naqsha: the rule of the practice ${name} (from ${from}) couldn't run on the maps" >&2
       res='[]' rc=2
     fi
     printf '%s\n%s\n' "${p}" "${res}" | jq -sc '.[1] as $r | .[0] | del(.rule)
@@ -3642,7 +3646,7 @@ nq_practices_judge() {
           | {verdict, repo, workflow, step: (.step // null), what: (.what // "" | tostring)}
             + (if .verdict == "breaks" then {like: (.like // null), change: (.change // null)} else {} end)
             + (if .verdict == "unjudged" then {why: (.why // null)} else {} end)]}'
-  done < <(jq -c '.[]' <<<"${practices}")
+  done < <(jq -c '.[]' <<<"${practices}" || true)
   return "${rc}"
 }
 
@@ -3699,7 +3703,7 @@ nq_practices_run() {
 # report belongs to the map named before it (else the first). Exits 1 on a break no exception
 # excuses, 2 for a map or report it can't read.
 nq_practices() {
-  local json=false i=-1 arg map maps='[]' runs='[]' report at out exts="" rc=0 n b e u
+  local json=false i=-1 arg map maps='[]' runs='[]' report at out exts="" rc=0 n="" b="" e="" u=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --json) json=true; shift ;;
@@ -3737,7 +3741,8 @@ nq_practices() {
   else
     jq -r "${NQ_PRACTICES_TEXT_JQ}" <<<"${out}" || exit 2
   fi
-  read -r n b e u < <(jq -r '.practices | "\(length) \([.[].breaks[]] | length) \([.[].excused[]] | length) \([.[].unjudged[]] | length)"' <<<"${out}")
+  read -r n b e u < <(jq -r '.practices | "\(length) \([.[].breaks[]] | length) \([.[].excused[]] | length) \([.[].unjudged[]] | length)"' <<<"${out}" || true)
+  [[ -n ${b} ]] || exit 2
   ${json} || echo "naqsha practices: ${n} practices; ${b} to change, ${e} excused, ${u} can't be judged"
   [[ ${rc} -eq 0 ]] || return "${rc}"
   [[ ${b} -eq 0 ]] || return 1

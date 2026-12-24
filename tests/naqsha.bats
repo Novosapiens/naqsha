@@ -5194,7 +5194,7 @@ ${1:+      exceptions: $1$'\n'}      why: {programs: {shellcheck: a check runs i
   assert_failure 1
   assert_line "${warned}"
   # Its exception, with its reason: excused, and no warning.
-  every_file '{changed-files-on-a-pull-request: One file can break another, so it checks them all.}'
+  every_file '{changed-files-on-a-pull-request: "One file can break another, so it checks them all."}'
   run "${NQ}" practices "${WS}/.woodpecker"
   assert_success
   assert_line '  excused: full, step lint: check sh gets every file on a pull request — One file can break another, so it checks them all.'
