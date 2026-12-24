@@ -8,11 +8,13 @@
 #                     Woodpecker gives it, checks each need in the checkout (CI_WORKSPACE, else this
 #                     folder), and exits 1 when one is missing, naming each, so Woodpecker starts no
 #                     step after it
-#   naqsha explain [<dir>] [--base <url>] [--checks] [--json]
+#   naqsha explain [<dir>] [--base <url>] [--checks | --costs] [--json]
 #                     every workflow in <dir> (default .woodpecker), its steps and their needs, each
 #                     config file as a link to it (under <url>, else the origin remote's GitHub page,
-#                     else a path); with --json, as one JSON object, for a program or an agent
+#                     else a path), and under each line that says a cost, a note on what it does to
+#                     it; with --json, as one JSON object, for a program or an agent
 #                     with --checks, only the table of every check, by tool, and where each runs
+#                     with --costs, the map by kind of cost: a part per kind, a row per workflow
 #   naqsha lint [<dir>] [--strict] [--agents]
 #                     checks every workflow in <dir> starts with a ready step (one with no clone
 #                     too, whose needs mustn't read the checkout; or a clone step, then ready, when
@@ -39,7 +41,16 @@
 #                     ran and isn't on the map, and on one on the map that neither ran nor was said
 #                     to be skipped. The map's checks are the ones ready handed the steps (the
 #                     settings file: --settings, else .naqsha/settings.json); with --workflow, the
-#                     ones <name>'s file in <dir> says; with --step, only that step's
+#                     ones <name>'s file in <dir> says; with --step, only that step's. A ran line
+#                     may also say seconds=<n>, cache=hit or cache=miss, and result=pass or fail
+#   naqsha practices [<dir> | <map.json>]... [--ran <report>]... [--json]
+#                     each practice (a way to do a run's work for less), held against each repo's
+#                     map (a folder, else .woodpecker, or what explain --json printed) and the ran
+#                     reports given (each belongs to the map before it): the workflows that keep it,
+#                     each that breaks it, with the step that keeps it and the setting to change,
+#                     each its exceptions excuse, and what the map says too little to judge; the
+#                     extension's practices (<extension> practices) too. Exits 1 on a break no
+#                     exception excuses
 #   naqsha queue [--older <seconds>] [--fix]
 #                     each task in Woodpecker's queue (WOODPECKER_SERVER, with an admin's
 #                     WOODPECKER_TOKEN) that no agent can take (its labels against each agent's),
@@ -98,6 +109,10 @@
 #                         cache:<name>, it declares under sources, as cache): exits 0 when it is, 1
 #                         when it isn't, with a line saying why; any other exit is a note; each secret is in
 #                         its environment
+#   <extension> practices
+#                     (optional) prints a JSON list of its own practices, each {name, says, cost,
+#                     reads, rule}, rule a jq program in the form naqsha's own have (nq_practices);
+#                     naqsha practices and lint hold them against the map with the rest
 #   <extension> only <name>
 #                         (optional) whether the condition <name>, which the only setting names and
 #                         it declares under only, holds: exits 0 when it does, 1 when it doesn't,
@@ -141,7 +156,7 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,53p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,64p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -496,6 +511,144 @@ NQ_JQ='
     | ({at: $r, hint: false}, {at: ($r.hints // {}), hint: true}) | .hint as $h | .at | objects
     | .takes // [] | arrays | .[] | strings
     | {file: $f, workflow: ($f | sub("\\.ya?ml$"; "")), name: ., hint: $h}];
+  # nq_cost_table: the kinds of cost, in the order of the README'"'"'s table ("What a run'"'"'s work
+  # costs"), each with a note for each value of each of its settings: [setting, value, note]. The
+  # notes of explain and the parts of explain --costs both read it, so each is said once.
+  def nq_cost_table: [
+    {kind: "Getting the repo", notes: [
+      ["clone", "none", "no clone, so the run fetches no repo"],
+      ["clone", "nothing", "starts from nothing, so it fetches the repo each run"],
+      ["clone", "from", "starts from a lasting copy, so it fetches only what is new"],
+      ["clone", "full", "gets the whole history, the most a clone can fetch"],
+      ["clone", "shallow", "gets the last commits, not the whole history"],
+      ["clone", "partial", "gets one commit, and fetches each file only when it is read"],
+      ["history", "full", "the steps need the whole history, so the clone can'"'"'t be shallow"]]},
+    {kind: "Getting programs and images", notes: [
+      ["programs.<name>.from", "image", "from the step'"'"'s image, so no download while the step runs"],
+      ["programs.<name>.from", "cache", "from a cache, so it is downloaded only when the cache is empty"],
+      ["programs.<name>.from", "checkout", "from the checkout, so nothing is downloaded"],
+      ["programs.<name>.from", "url", "downloaded while the step runs, each run"],
+      ["programs.<name>.from", "through", "installed through another program while the step runs, each run"],
+      ["programs.<name>.pin", "pinned", "pinned, so its version changes only when its pin does"],
+      ["programs.<name>.pin", "none", "no pin, so its version can change from one run to the next"],
+      ["programs.<name>.steps", "set", "got only by the steps named, not by every step"],
+      ["programs.<name>.compiled", "true", "built from source each run, so each run pays for the build"],
+      ["images", "set", "pulled before its step starts, unless the machine has it already"],
+      ["makes.images.<name>.holds", "set", "what it holds is in the image, so the steps don'"'"'t download it"],
+      ["makes.images.<name>.key", "set", "built again only when a file its key names changes"]]},
+    {kind: "Starting things", notes: [
+      ["services", "container", "a container the workflow starts once, beside the steps, not in each step"],
+      ["services", "address", "already running at its address, so the run starts nothing"],
+      ["services", "name", "a name the extension knows, so the map doesn'"'"'t say what starts it"],
+      ["once", "set", "started once a run, and each step that needs it uses that one"]]},
+    {kind: "How much a check covers", notes: [
+      ["checks.<name>.files", "changed", "gets only the files a change touched"],
+      ["checks.<name>.files", "reached", "gets the files a change touched and what depends on them"],
+      ["checks.<name>.files", "every", "gets every file, each run"],
+      ["checks.<name>.files", "other", "gets the files of the project'"'"'s own scope"],
+      ["checks.<name>.when", "paths", "runs only when a change touches one of its globs"],
+      ["checks.<name>.when", "label", "runs only on a pull request with its label"],
+      ["checks.<name>.when", "title", "runs only on a pull request whose title has its text"],
+      ["checks.<name>.when", "cron", "runs only on its cron"],
+      ["checks.<name>.when", "every-files-when", "gets every file only when a change touches one of its globs"]]},
+    {kind: "When a check runs", notes: [
+      ["stage", "pull-request", "runs on each pull request"],
+      ["stage", "merge-queue", "runs once in the merge queue, before a merge"],
+      ["stage", "after-merge", "runs after a merge, so no change waits for it"],
+      ["stage", "nightly", "runs once a night, so no change waits for it"],
+      ["stage", "other", "runs at a stage of the project'"'"'s own"],
+      ["checks.<name>.stage", "set", "runs only at some of its workflow'"'"'s stages"],
+      ["checks.<name>.again", "set", "runs again on files the tool already gets elsewhere before a merge, for the reason it says"]]},
+    {kind: "Reusing results", notes: [
+      ["makes.caches.<name>.key", "set", "kept while what keys it doesn'"'"'t change, so later runs reuse it"],
+      ["makes.caches.<name>.at", "agent", "on the disk of the machine the steps run on, so only a run on that machine finds it"],
+      ["makes.caches.<name>.at", "service", "in a service, so a run on any machine finds it"],
+      ["makes.caches.<name>.cleaned-by", "place", "the place it lives at clears it, so no workflow has to"],
+      ["takes", "made", "made by a workflow, so these steps reuse it and don'"'"'t make it"],
+      ["takes", "source", "from a source the extension knows, so these steps don'"'"'t make it"],
+      ["checks.<name>.reuses", "cache", "reuses its results from a cache when what it reads didn'"'"'t change"],
+      ["checks.<name>.reuses", "none", "always runs, reusing no results"]]},
+    {kind: "Moving work to another machine", notes: [
+      ["uses", "set", "takes part of a place with a limit, so a run waits while the place is full"],
+      ["alone", "set", "only one step at a time may use it, so the others wait"],
+      ["moves.<name>", "missing", "sends only what the other side lacks"],
+      ["moves.<name>", "all", "sends all of it, each run"]]},
+    {kind: "Skipping work nothing needs", notes: [
+      ["trigger", "ci-changes", "runs only when a change touches the CI process"],
+      ["trigger", "own-changes", "runs only when a change touches a file its own needs name"],
+      ["trigger", "by-hand", "runs only when a change touches a file of its list, written by hand"],
+      ["only", "set", "does its work only when its condition holds, and passes without it otherwise"],
+      ["only", "step", "this step passes without its work when its condition doesn'"'"'t hold"]]}];
+  # nq_cost_notes: the table'"'"'s notes, one by one: [{kind, setting, value, note}].
+  def nq_cost_notes: [nq_cost_table[] | .kind as $k | .notes[] | {kind: $k, setting: .[0], value: .[1], note: .[2]}];
+  # nq_costs($things): the notes of a workflow ({file, doc}), in the order of its lines: [{path,
+  # subject, kind, setting, value, note}]. path is where the setting is in the ready step'"'"'s settings
+  # (["clone"] for the clone, which is said of every workflow); subject is what the note is about.
+  # $things is nq_things, to tell what a workflow makes from a source the extension knows.
+  def nq_costs($things): (.doc // {}) as $d | ($d | nq_steps) as $s | ($d | nq_containers) as $c
+    | nq_cost_notes as $t
+    | def note($p; $sub; $set; $v): first($t[] | select(.setting == $set and .value == $v)) | {path: $p, subject: $sub} + .;
+    [($d | nq_clone) as $cl
+     | (if $cl == null then note(["clone"]; "clone"; "clone"; "none")
+        else note(["clone"]; "clone"; "clone"; if $cl.from != null then "from" else "nothing" end),
+          ($cl.history | strings | note(["clone"]; "clone"; "clone"; .)) end),
+     (if $s != [] and ($s[0] | nq_is_ready) then ($s[0].settings // {}) as $r
+      | (([[], $r], [["hints"], ($r.hints // {} | objects)]) as [$at, $n]
+         | (if $n.history == "full" then note($at + ["history"]; "history"; "history"; "full") else empty end),
+           ($n.services // [] | arrays | .[] | nq_service_key as $k
+             | note($at + ["services", $k]; "service \($k)"; "services";
+                 if type == "object" or ($k | test("^https?://")) then "address" elif any($c[]; .name == $k) then "container" else "name" end)),
+           ($n.images // [] | arrays | .[] | strings | note($at + ["images", .]; "image \(.)"; "images"; "set")),
+           ($n.programs // {} | objects | to_entries[] | .key as $p | .value | objects | ($at + ["programs", $p]) as $q | "program \($p)" as $u
+             | (.from | strings | note($q + ["from"]; $u; "programs.<name>.from"; if startswith("image:") then "image"
+                 elif startswith("cache:") then "cache" elif . == "checkout" then "checkout" elif startswith("https://") then "url" else "through" end)),
+               note($q + ["pin"]; $u; "programs.<name>.pin"; if .pin then "pinned" else "none" end),
+               (.steps | arrays | select(. != []) | note($q + ["steps"]; $u; "programs.<name>.steps"; "set")),
+               (select(.compiled == true) | note($q + ["compiled"]; $u; "programs.<name>.compiled"; "true"))),
+           ($n.once // [] | arrays | .[] | strings | note($at + ["once", .]; "once \(.)"; "once"; "set")),
+           ($n.takes // [] | arrays | .[] | strings | . as $x
+             | note($at + ["takes", $x]; "takes \($x)"; "takes"; if any($things[]; .name == $x) then "made" else "source" end)),
+           ($n.uses // {} | objects | keys[] | note($at + ["uses", .]; "uses \(.)"; "uses"; "set")),
+           ($n.alone // [] | arrays | .[] | strings | note($at + ["alone", .]; "alone \(.)"; "alone"; "set"))),
+        ($r.only | strings | note(["only"]; "only \(.)"; "only"; "set")),
+        ($r.only | objects | to_entries[] | note(["only", .key]; "step \(.key) only \(.value)"; "only"; "step")),
+        ($r.stage | nq_stage_list[] | note(["stage"]; "stage \(.)";
+          "stage"; if IN("pull-request", "merge-queue", "after-merge", "nightly") then . else "other" end)),
+        ($r.checks // {} | objects | to_entries[] | .key as $k | .value | objects | ["checks", $k] as $q | "check \($k)" as $u
+          | (.files | strings | note($q + ["files"]; $u; "checks.<name>.files"; if IN("changed", "reached", "every") then . else "other" end)),
+            (.when | objects | . as $w | "paths", "label", "title", "cron", "every-files-when" | select(. as $x | $w | has($x))
+              | note($q + ["when", .]; $u; "checks.<name>.when"; .)),
+            (select(.stage != null) | note($q + ["stage"]; $u; "checks.<name>.stage"; "set")),
+            (.again | strings | note($q + ["again"]; $u; "checks.<name>.again"; "set")),
+            (.reuses | strings | note($q + ["reuses"]; $u; "checks.<name>.reuses"; if . == "none" then "none" else "cache" end))),
+        ($r.moves // {} | objects | to_entries[] | .key as $m | .value | arrays | to_entries[] | .key as $i | .value | objects
+          | note(["moves", $m, $i]; "step \($m) moves \(.what)"; "moves.<name>"; if .sends == "missing" then "missing" else "all" end)),
+        ($r.makes.images // {} | objects | to_entries[] | .key as $m | .value | objects | ["makes", "images", $m] as $q
+          | (select(.holds | objects | . != {}) | note($q + ["holds"]; "image \($m)"; "makes.images.<name>.holds"; "set")),
+            (select(.key | arrays | . != []) | note($q + ["key"]; "image \($m)"; "makes.images.<name>.key"; "set"))),
+        ($r.makes.caches // {} | objects | to_entries[] | .key as $m | .value | objects | ["makes", "caches", $m] as $q
+          | (select(.key != null) | note($q + ["key"]; "cache \($m)"; "makes.caches.<name>.key"; "set")),
+            (.at | strings | note($q + ["at"]; "cache \($m)"; "makes.caches.<name>.at"; if . == "agent" then "agent" else "service" end)),
+            (select(.["cleaned-by"] == "place") | note($q + ["cleaned-by"]; "cache \($m)"; "makes.caches.<name>.cleaned-by"; "place"))),
+        ($r.trigger | strings | note(["trigger"]; "trigger \(.)"; "trigger"; .))
+      else empty end)];
+  # nq_costs_at($ns; $p): of a workflow'"'"'s notes ($ns, nq_costs), those of the line at $p (each
+  # whose path starts with $p), as the lines explain prints under it.
+  def nq_costs_at($ns; $p): $ns[] | select(.path[:($p | length)] == $p) | "\(.kind): \(.note)";
+  # nq_cost_view($things): the map by kind of cost, given every workflow ({file, doc}): a part per
+  # kind, in the table'"'"'s order, with its settings and their notes, and a row per workflow, or per
+  # check where the kind has a check'"'"'s setting, with the notes of that kind ([] when the map is
+  # silent on it).
+  def nq_cost_view($things): [.[] | select(.unreadable | not) | {workflow: (.file | sub("\\.ya?ml$"; "")), doc: (.doc // {}),
+      costs: nq_costs($things), checks: [nq_checks | .check]}] as $w
+    | [nq_cost_table[] | .kind as $k
+      | {kind: $k, notes: [.notes[] | {setting: .[0], value: .[1], note: .[2]}]}
+      | ([.notes[].setting | select(startswith("checks.") | not)] != []) as $flows
+      | ([.notes[].setting | select(startswith("checks."))] != []) as $checks
+      | . + {rows: [$w[] | .workflow as $f | .costs as $ns
+          | (if $flows then {workflow: $f, costs: [$ns[] | select(.kind == $k and .path[0] != "checks") | del(.kind)]} else empty end),
+            (if $checks then .checks[] | . as $x
+              | {workflow: $f, check: $x, costs: [$ns[] | select(.kind == $k and .path[:2] == ["checks", $x]) | del(.kind)]} else empty end)]}];
   def nq_hop: capture("^(?<file>[^:]+?)(: (?<name>.+))?$");
   def nq_rule_files: .rules // [] | arrays | .[] | objects | .by | strings | select(. != "none") | nq_hop.file;
   def nq_cmd_words: [(.commands // []) | if type == "array" then .[] else . end | strings
@@ -2722,6 +2875,28 @@ nq_lint_check_warnings() {
   fi
 }
 
+# nq_lint_practices <dir> <flows>: the practices (naqsha practices) on this folder's map alone,
+# with no ran report: each exception has a reason and names a practice there is, and each break no
+# exception excuses is warned of, with the setting to change.
+nq_lint_practices() {
+  local dir=$1 flows=$2 map exts out names
+  map=$(nq_practices_map "${dir}" 2>/dev/null) || return 0
+  exts=$(nq_practices_exts "${dir}" "${map}")
+  names=$(nq_practices_list "${exts}" | jq -c '[.[].name]')
+  nq_lint_problems < <(jq -r --argjson names "${names}" "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | $s[0].settings.exceptions // {} | objects | to_entries[]
+    | .key as $k
+    | if (.value | type) != "string" or (.value | test("\\S") | not) then
+        "\($f): its ready step'"'"'s exception for the practice \($k) has no reason: say why the workflow breaks it, in a plain sentence"
+      elif any($names[]; . == $k) | not then
+        "\($f): its ready step'"'"'s exceptions name \($k), which is no practice naqsha practices knows: fix the name, or take it off"
+      else empty end' <<<"${flows}" || true)
+  out=$(nq_practices_run "[${map}]" '[]' "${exts}" 2>/dev/null) || [[ -n ${out} ]] || return 0
+  nq_lint_warnings < <(jq -r '.practices[] | .name as $n | .breaks[]
+    | "\(.file // .workflow | split("/") | last): warning: it breaks the practice \($n): \(.what)\(
+        if .like != null then "; where \(.like.workflow)\(if .like.step != null then ", step \(.like.step)" else "" end): \(.like.what)" else "" end): change \(.change), or say under exceptions why it breaks it"' <<<"${out}" || true)
+}
+
 # nq_lint_schema <root> <flows>: each ready step's settings are what the schema (and its
 # extension's) allows. It counts the ready steps in n, of the nq_lint that calls it.
 nq_lint_schema() {
@@ -2799,6 +2974,7 @@ nq_lint() {
   nq_lint_checks "${flows}"
   nq_lint_program_steps "${flows}"
   nq_lint_check_warnings "${root}" "${flows}"
+  nq_lint_practices "${dir}" "${flows}"
   nq_lint_schema "${root}" "${flows}"
   if ${agents}; then
     nobody=$(nq_lint_agents "${flows}") || exit 2
@@ -2864,15 +3040,17 @@ nq_lfs_files() {
 # NQ_EXPLAIN_JQ: one workflow's lines, given its {file, doc}, the folder's name ($dir) and the
 # links' base ($base); the extension's lines come after, marked "ext\t<{needs, hints}>".
 # NQ_EXPLAIN_JSON_JQ: the map as one JSON object, given the files, the folder's name ($dir), the
-# links' base ($base), the repo's name ($repo, null when it isn't known) and whether the repo has
-# Git LFS files ($lfs, null when it isn't known). A secret written into the file as a value is said only to be set there. A
-# ready step's does is said, and each of its needs with its reason (null when it has none).
+# links' base ($base), the repo's name ($repo, null when it isn't known) and whether the repo keeps
+# files in Git LFS ($lfs, null when it isn't known). A secret written into the file as a value is
+# said only to be set there. A ready step's does is said, and each of its needs with its reason
+# (null when it has none). costs is each of a workflow's notes (nq_costs), and a need's costs are
+# those of its line.
 NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
   nq_things as $things | nq_takers as $takers
   | {base: $base, repo: $repo, lfs_files: $lfs, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
    workflows: [.[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
-    | ($s != [] and ($s[0] | nq_is_ready)) as $ready
-    | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_clone),
+    | ($s != [] and ($s[0] | nq_is_ready)) as $ready | nq_costs($things) as $ns
+    | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_clone), costs: $ns,
        clone_defaults: ($d | nq_clone_defaults),
        clone_step: ($d | nq_clone_step | if . == null then null else {name, image: (.image // null)} end),
        steps: [$d | nq_all_steps[].name],
@@ -2888,7 +3066,8 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
          ($s[0].settings // {}) as $r
          | {before: [$s[1:][].name],
           does: ($r.does // null),
-          needs: [$r | nq_need_paths | . as $p | {need: nq_path_name, path: $p, why: ($r | nq_why($p))}],
+          needs: [$r | nq_need_paths | . as $p | {need: nq_path_name, path: $p, why: ($r | nq_why($p))}
+            + ([$ns[] | select(.path[:($p | length)] == $p)] | if . == [] then {} else {costs: .} end)],
           settings: (($s[0].settings // {}) | if .secrets then .secrets |= map_values(
             if type == "object" then {from_secret: .from_secret} else "set in the file" end) else . end)}
          + ($r.moves | if type == "object" then {moves: .} else {} end)
@@ -2932,7 +3111,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   # uses, leaves, cleans and alone, a service or image given by a bare name, and only, with the
   # sentence its extension declares for it). keeps has its own line,
   # apart from what is left; reaches, a line for each place, with its access, pin and token.
-  def kinds($r; $h; $c; $f):
+  def kinds($r; $h; $c; $f; $ns):
     (if $h then " (the steps run without it)" else "" end) as $w
     | (if $h then ["hints"] else [] end) as $at
     | (if $h then ($r.hints // {}) else $r end) as $n
@@ -2940,11 +3119,11 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         | "config \($t): \(link(.))\($w)\(because($r; $at + ["configs", $t]))"),
       ($n.options // {} | to_entries[] | "options of \(.key) for this run: \(.value)\($w)\(because($r; $at + ["options", .key]))"),
       ($n.files // [] | .[] | "file \(.): \(link(.))\($w)\(because($r; $at + ["files", .]))"),
-      (if $n.history == "full" then "history: the clone has the whole history\($w)\(because($r; $at + ["history"]))" else empty end),
+      (if $n.history == "full" then ("history: the clone has the whole history\($w)\(because($r; $at + ["history"]))", (nq_costs_at($ns; $at + ["history"]) | "  \(.)")) else empty end),
       ($n.machine // [] | .[] | "machine: \(.)\($w)\(because($r; $at + ["machine", .]))"),
       ($n.services // [] | .[] | select(nq_bare | not) | nq_service_key as $k
-        | "service \($k)\(if type == "object" then ": its address is in the secret \(.secret)" else "" end)\($w)\(because($r; $at + ["services", $k]))"),
-      ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))"),
+        | "service \($k)\(if type == "object" then ": its address is in the secret \(.secret)" else "" end)\($w)\(because($r; $at + ["services", $k]))", (nq_costs_at($ns; $at + ["services", $k]) | "  \(.)")),
+      ($n.images // [] | .[] | select(nq_bare | not) | "image \(.)\($w)\(because($r; $at + ["images", .]))", (nq_costs_at($ns; $at + ["images", .]) | "  \(.)")),
       ($n.limits.time // empty | "limit time: \(if type == "object" then to_entries | map("\(.key) \(.value)") | join(", ") else "\(.) each step" end)\($w)\(because($r; $at + ["limits", "time"]))"),
       ($n.programs // {} | objects | to_entries[] | .key as $p | .value | objects
         | "program \($p): \(.from | strings | if startswith("image:") then "from the image \(ltrimstr("image:"))"
@@ -2953,9 +3132,9 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
             if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
             if .fallback then ", else from \(.fallback)" else "" end)\(
             if .compiled == true then ", built from source each run" else "" end)\(
-            .steps // [] | if (type != "array") or . == [] then "" else ", run by step\(if length > 1 then "s" else "" end) \(map(tostring) | join(", "))" end)\($w)\(because($r; $at + ["programs", $p]))"),
+            .steps // [] | if (type != "array") or . == [] then "" else ", run by step\(if length > 1 then "s" else "" end) \(map(tostring) | join(", "))" end)\($w)\(because($r; $at + ["programs", $p]))", (nq_costs_at($ns; $at + ["programs", $p]) | "  \(.)")),
       ($n.once // [] | arrays | .[] | strings
-        | "once \(.): the steps of one run start it only once\($w)\(because($r; $at + ["once", .]))"),
+        | "once \(.): the steps of one run start it only once\($w)\(because($r; $at + ["once", .]))", (nq_costs_at($ns; $at + ["once", .]) | "  \(.)")),
       ($n.reaches // {} | objects | to_entries[] | .key as $k | .value | objects
         | "reaches \($k)\($k | nq_reach_kind | if . == "self" then " (this repo)"
             elif . == "file" then " (the repo \($k | split("#")[0])'"'"'s \($k | split("#")[1]) line names)" else "" end): \(.access)\(
@@ -2963,7 +3142,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
       ($n.takes // [] | arrays | .[] | strings | . as $x | first($things[] | select(.name == $x)) // null
         | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
             elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
-            else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))"),
+            else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))", (nq_costs_at($ns; $at + ["takes", $x]) | "  \(.)")),
       (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .once, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .exceptions)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
@@ -2973,14 +3152,14 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
           if ($p | length) == 2 and $p[0] == "services" and any($c[]; .name == $p[1]) then
             first($c[] | select(.name == $p[1])) | if .image then ": the container \(.image), which the workflow starts" else ": a container the workflow starts" end
           elif ($p | length) == 2 and ($p[0] == "services" or $p[0] == "images") then said($r; $p[0]; $p[1])
-          elif $p == ["only"] or (($p | length) == 2 and $p[0] == "only") then said($r; "only"; $v | tostring) else "" end)\($w)\(because($r; $at + $p))"),
+          elif $p == ["only"] or (($p | length) == 2 and $p[0] == "only") then said($r; "only"; $v | tostring) else "" end)\($w)\(because($r; $at + $p))", (nq_costs_at($ns; $at + $p) | "  \(.)")),
       ($n.keeps // [] | arrays | .[] | tostring | "keeps \(.), on purpose: nothing cleans it\($w)\(because($r; $at + ["keeps", .]))");
-  (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f | ($d | nq_containers) as $c
+  (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f | ($d | nq_containers) as $c | nq_costs($things) as $ns
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$d | nq_all_steps[].name] | join(", "))",
-    "line\t  clone: \($d | nq_clone | nq_clone_text)",
+    "line\t  clone: \($d | nq_clone | nq_clone_text)", (nq_costs_at($ns; ["clone"]) | "line\t    \(.)"),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
-    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | nq_stage_list | select(. != []) | "line\t  stage: \(join(", "))" else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | nq_stage_list | select(. != []) | ("line\t  stage: \(join(", "))", (nq_costs_at($ns; ["stage"]) | "line\t    \(.)")) else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then nq_checks
        | "line\t  check \(.check): \(.tool)\(if .via == [] then "" else " (in \(.via | join(" → ")))" end), files: \(.files), in step \(.step) — \(.does)\(
            if has("workflow_stage") then "; only at \(.stage | nq_stage_list | join(", "))" else "" end)\(
@@ -2989,14 +3168,14 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
            if .options == null then "" else "; options: \(.options | tojson)" end)\(
            if .otherwise == null then "" else "; when it can'"'"'t run: \(.otherwise)" end)\(
            if .again == null then "" else "; runs again: \(.again)" end)\(
-           if .fix == null then "" else "; fixes it with: \(.fix.command)\(if .fix.push then ", and pushes the fix" else "" end)" end)" else empty end),
+           if .fix == null then "" else "; fixes it with: \(.fix.command)\(if .fix.push then ", and pushes the fix" else "" end)" end)", (nq_costs_at($ns; ["checks", .check]) | "line\t    \(.)") else empty end),
     (if ($d | nq_no_checkout) and $s != [] and ($s[0] | nq_is_ready) then "line\t  has no clone: ready checks only what needs none" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.runs // {} | objects | to_entries[]
        | "line\t  step \(.key) runs: \(.value | join(" → "))" else empty end),
-    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.moves // {} | objects | to_entries[] | .key as $n | .value | arrays | .[] | objects
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.moves // {} | objects | to_entries[] | .key as $n | .value | arrays | to_entries[] | .key as $i | .value | objects
        | "line\t  step \($n) moves \(.what | tostring | if . == "repo" then "the repo" elif . == "files" then "the files its work reads"
            elif startswith("image:") then "the image \(ltrimstr("image:"))" elif startswith("cache:") then "the cache \(ltrimstr("cache:"))" else . end) to \(.to): \(
-           if .sends == "missing" then "only what it lacks" else "all of it, each run" end)" else empty end),
+           if .sends == "missing" then "only what it lacks" else "all of it, each run" end)", (nq_costs_at($ns; ["moves", $n, $i]) | "line\t    \(.)") else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.rules // [] | arrays | .[] | objects
        | "line\t  rule: \(.rule) — \(if .by == "none" then "kept by nothing: only said" else "kept by \(link(.by | nq_hop.file))\(.by | nq_hop.name // "" | if . != "" then ": \(.)" else "" end)" end)"
      else empty end),
@@ -3004,7 +3183,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
        | "line\t  breaks the practice \(.key) on purpose\(.value | strings | select(test("\\S")) | " — \(.)")"
      else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
-       | .value as $m
+       | .value as $m | .key as $k
        | "line\t  makes image \(.key): built from \(link($m.build))",
          ($m.builder // [] | arrays | select(length > 0) | "line\t    built by the first that works here of: \(join(", ")) (ready picks it)",
            (.[] | strings | . as $b | said($s[0].settings // {}; "builders"; $b) | select(. != "") | "line\t      \($b)\(.)"),
@@ -3014,7 +3193,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
          ($m.lacks // [] | .[] | "line\t    lacks \(.)"),
          ($m.test // empty | "line\t    checked by \(link(.))"),
          ($m.key // [] | arrays | select(length > 0) | "line\t    named by the content of \(map(link(.)) | join(", ")): the same image while none of them changes"),
-         ($m.note // empty | "line\t    \(.)")
+         ($m.note // empty | "line\t    \(.)"), (nq_costs_at($ns; ["makes", "images", $k]) | "line\t    \(.)")
      else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $things[] | select(.file == $f) | .spec as $m | .name as $x
        | "line\t  makes \(.kind) \($x)\(if ($m.path | type) == "string" then ", at \($m.path) in the workspace" else "" end)\(
@@ -3025,7 +3204,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
            if $m["cleaned-by"] == "place" then ", which clears it itself" else "" end)"),
          ($m.holds // {} | objects | to_entries[] | "line\t    holds \(.key), pinned in \(link(.value))"),
          ($m.note // empty | "line\t    \(.)"),
-         ([$takers[] | select(.name == $x) | .workflow] | unique | if . == [] then "line\t    taken by no workflow on the map" else "line\t    taken by: \(join(", "))" end)
+         ([$takers[] | select(.name == $x) | .workflow] | unique | if . == [] then "line\t    taken by no workflow on the map" else "line\t    taken by: \(join(", "))" end), (nq_costs_at($ns; ["makes", "\(.kind)s", $x]) | "line\t    \(.)")
      else empty end),
     (($d | nq_when_items) as $w | ($d | nq_trigger_of) as $t
      | (if $w == [] then "line\t  runs on every event, on every change (it has no when)"
@@ -3034,7 +3213,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         elif $t == "own-changes" then "line\t  its file list: the paths its own needs name (trigger: own-changes; naqsha paths \($f | sub("\\.ya?ml$"; "")))"
         elif $t == "by-hand" then "line\t  its file list: written by hand, as a choice (trigger: by-hand)"
         elif any($w[]; nq_includes != []) then "line\t  its file list: written by hand, and nothing checks it (no trigger)"
-        else empty end)),
+        else empty end), (nq_costs_at($ns; ["trigger"]) | "line\t    \(.)")),
     ([$d | nq_step_secrets
       | "line\t  step \(.step): secret \(.variable // "in its settings, \(.setting)"), Woodpecker'"'"'s \(.from_secret)"] | unique[]),
     # A container the ready step lists is said among its needs; any other here.
@@ -3047,8 +3226,8 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
          ($r.secrets // {} | to_entries[]
            | "line\t    secret \(.key)\(if (.value | type) == "object" then ", Woodpecker'"'"'s \(.value.from_secret)" else "" end)\(because($r; ["secrets", .key]))"),
          ($r.settings // empty | "line\t    settings from \(link(.file))\(if .schema then ", defaults from \(link(.schema))" else "" end), as \(.to // ".naqsha/settings.json"): \(.keys | join(", "))\(because($r; ["settings"]))"),
-         (kinds($r; false; $c; $f) | "line\t    \(.)"),
-         (kinds($r; true; $c; $f) | "line\t    \(.)"),
+         (kinds($r; false; $c; $f; $ns) | "line\t    \(.)"),
+         (kinds($r; true; $c; $f; $ns) | "line\t    \(.)"),
          (if ($r.extension // "") != "" then "ext\t\($r.extension)\t\($r | nq_ext | nq_drop_services([$c[].name])
            | if ($names[$r.extension | tostring] | type) == "object" then map_values(del(.only))
              else map_values(if (.only | type) == "object" then del(.only) else . end) end | tojson)" else empty end)
@@ -3085,6 +3264,16 @@ NQ_CHECKS_JQ="${NQ_JQ}"'
             if $fixes then " \([$g[] | select(.fix != null) | "\(nq_fix_text)\(if ($g | length) > 1 then " (\(.workflow))" else "" end)"] | unique | join("; ") | if . == "" then "–" else cell end) |" else "" end)")
     end'
 
+# NQ_COSTS_JSON_JQ: the map by kind of cost (nq_cost_view), given the files and the folder's name
+# ($dir). NQ_COSTS_JQ: the same for people: a part per kind, a row per workflow or check.
+NQ_COSTS_JSON_JQ="${NQ_JQ}"'
+  {unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"], kinds: nq_cost_view(nq_things)}'
+NQ_COSTS_JQ='
+  .kinds | to_entries[] | (if .key > 0 then "" else empty end), "\(.value.kind):",
+    (.value.rows[] | "  \(.workflow)\(if .check then " check \(.check)" else "" end): \(
+      if .costs == [] then "says nothing"
+      else .costs | map(if .path[0] == "checks" then .note else "\(.subject): \(.note)" end) | join("; ") end)")'
+
 # nq_agents: what to tell the coding agents that work on a repo's CI, as Markdown.
 nq_agents() {
   cat <<'AGENTS'
@@ -3103,6 +3292,9 @@ Before you change, debug or run anything in CI:
    A secret goes under `settings.secrets`, with `from_secret`, and reaches the steps through a YAML
    anchor. Keep `does`, the one sentence on what the workflow's steps do, true. Before you add a
    check, see whether it runs already (`naqsha explain --checks`), then list it under `checks`.
+   Before you change what a run's work costs (how it gets the repo, programs and images, what it
+   starts, what a check covers and when it runs, what it reuses, moves or skips), read the map by
+   kind of cost (`naqsha explain --costs`), to see what each workflow does about it already.
    The steps are handed `checks` in the settings file; where a step runs `naqsha ran`, a check
    that runs and isn't listed fails it, and so does one listed that doesn't run.
 3. Run `naqsha lint` before you commit. It fails on a workflow without a `ready` step first (one
@@ -3126,14 +3318,23 @@ What each setting means: `naqsha schema`.
 AGENTS
 }
 
-# nq_explain <dir> [--base <url>] [--json]: the map: every workflow, its steps and their needs.
+# nq_explain_costs <folder's name> <json: true or false> <flows>: the map by kind of cost, as JSON
+# or for people.
+nq_explain_costs() {
+  local view
+  view=$(jq --arg dir "$1" "${NQ_COSTS_JSON_JQ}" <<<"$3") || return
+  if [[ $2 == true ]]; then printf '%s\n' "${view}"; else jq -r "${NQ_COSTS_JQ}" <<<"${view}"; fi
+}
+
+# nq_explain <dir> [--base <url>] [--checks | --costs] [--json]: the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false checks=false root flows unread rc=0 kind text more ext listed cf made
+  local dir=.woodpecker base="" based=false json=false checks=false costs=false root flows unread rc=0 kind text more ext listed cf made
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
       --json) json=true; shift ;;
       --checks) checks=true; shift ;;
+      --costs) costs=true; shift ;;
       -*) nq_usage ;;
       *) dir=${1%/}; shift ;;
     esac
@@ -3155,6 +3356,10 @@ nq_explain() {
     cf=$(nq_check_files "${root}" "${flows}") || return
     flows=$(jq --arg dir "${dir##*/}" --argjson cf "${cf}" "${NQ_CHECKS_JSON_JQ}" <<<"${flows}") || return
     if ${json}; then printf '%s\n' "${flows}"; else jq -r --argjson listed "${listed}" "${NQ_CHECKS_JQ}" <<<"${flows}" || return; fi
+    return "${rc}"
+  fi
+  if ${costs}; then
+    nq_explain_costs "${dir##*/}" "${json}" "${flows}" || return
     return "${rc}"
   fi
   nq_names_all "${root}" "${flows}"
