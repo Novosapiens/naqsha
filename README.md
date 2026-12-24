@@ -86,7 +86,7 @@ A workflow's own `depends_on`, at the top of its file, names other workflows: ea
 | A need given as | Its reason is at | Example |
 | --- | --- | --- |
 | A map's key (`configs`, `options`, `programs`, `uses`, `secrets`, `reaches`) | `why.<kind>.<key>` | `why.configs.bazel` |
-| A list's item (`files`, `machine`, `services`, `images`, `takes`, `leaves`, `keeps`, `cleans`, `alone`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
+| A list's item (`files`, `machine`, `services`, `images`, `takes`, `leaves`, `keeps`, `cleans`, `alone`, `once`) | `why.<kind>.<item>` | `why.files.".mergify.yml"` |
 | One value (`history`, `settings`, `only`) | `why.<kind>` | `why.history` |
 | A service named by its secret (`{secret: NAME}`) | `why.services."secret:NAME"` | `why.services."secret:ROCKETCHAT_WEBHOOK"` |
 | A hint | the same, under `why.hints` | `why.hints.services."https://traces.example.com"` |
@@ -201,7 +201,7 @@ So the map is of the cases in the folder, and of no others.
 | `machine` | `darwin` or `linux`, and `awake` | The machine's system; `awake`: `caffeinate` or `systemd-inhibit` is there |
 | `services` | A URL the steps call, a [service container](#service-containers) the workflow starts, a name the extension knows, or `{secret: NAME}`, a [service named by the secret](#a-service-named-by-its-secret) that holds its address | A URL answers (any HTTP status but 5xx), and so does the address in a secret, never printed; a container is only noted; `lint` fails on a container that `services` doesn't list, on a name the extension doesn't [declare](#the-names-it-knows), and on a secret that `secrets` doesn't list |
 | `images` | An image the steps start: a reference with a registry, tag or digest, or a name the extension knows | A reference can be pulled, asked with `crane`, `skopeo` or `docker`; with none, a note; `lint` fails on a name no workflow makes that the extension doesn't [declare](#the-names-it-knows) |
-| `programs` | Each program the steps run, by its name: where it comes `from`, the file that pins its version (`pin`), and one `fallback` site | A program from an `https://` URL answers, else its fallback, and the log says which; `lint` checks the rest (see below) |
+| `programs` | Each program the steps run, by its name: where it comes `from`, the file that pins its version (`pin`), one `fallback` site, the `steps` that run it, and whether it is `compiled` | A program from an `https://` URL answers, else its fallback, and the log says which; `lint` checks the rest (see below) |
 | `takes` | What the steps use that other steps make: each a file or cache a workflow `makes`, or a source the extension knows | One the extension [declares](#the-names-it-knows) is asked of it; one a workflow makes is only noted; `lint` fails on one that no workflow makes (see [below](#files-and-caches-a-workflow-makes)) |
 | `uses` | How much of each place with a limit the steps take: a number, or `<least>-<most>` | Nothing: said on the map, for a tool that counts the places |
 | `limits` | What the steps must stay within, beside what they take (`uses`): `time`, a duration (`30m`, `1h30m`, `90s`) for each step, or by step name (`{lint: 30m}`) | Nothing; handed to the steps in the settings file, in seconds (see below); `lint` fails on a step name no step after ready has |
@@ -209,6 +209,7 @@ So the map is of the cases in the folder, and of no others.
 | `keeps` | What the steps leave on purpose, for good (a release, a published version, a pushed tag) | Nothing; `lint` asks no cleaner for it, and fails on a workflow that cleans it (see below) |
 | `cleans` | What the steps clear that workflows leave | Nothing; `lint` fails on one that no workflow leaves |
 | `alone` | What only one step may use at a time | Nothing: said on the map |
+| `once` | The programs the steps of one run start only once | Nothing: said on the map; `lint` fails on one that is no program on the list (see [below](#programs-started-once-a-run)) |
 | `secrets` | The secrets the steps get, under their variable names | Each is set, and isn't the `placeholder` |
 | `reaches` | Every place a token lets the steps read or write: `self`, a git repo, an image repository, a package, or `<file>#<NAME>`; each with its `access` (`read` or `write`), its `token` (none for a public repo the steps only read), and the `pin` that fixes the commit they read, if one does | A repo on GitHub is reached by its token with its access, or read with no token; any other place is the extension's, else noted; `lint` fails on a token `secrets` doesn't list, and a `pin` not in the checkout (see below) |
 | `placeholder` | A value a secret holds while it isn't really set | |
@@ -221,7 +222,7 @@ So the map is of the cases in the folder, and of no others.
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `moves` | What each step sends to another machine, by step name: each `{what, to, sends}` | Nothing; `lint` checks each name is on the map (see [below](#what-a-step-sends-to-another-machine)) |
-| `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
+| `checks` | The checks the steps run, by name, each with its tool, its step, the files it gets, its own `stage` and what it `reuses` | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step or a stage that isn't there and on a `reuses` that names no cache, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
 | `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only` | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); `lint` fails on a name the extension doesn't declare, and on `only` with no extension |
 | `clone` | `step:<name>`: the workflow [clones with its own program](#a-workflow-that-clones-with-its-own-program), the plugin step `<name>` before `ready` | Nothing; `lint` fails when that step isn't first, is no plugin step, or the workflow doesn't set `skip_clone: true` |
@@ -240,11 +241,11 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | Kind of cost | Said with | A speed-up said with them | Not said yet |
 | --- | --- | --- | --- |
 | Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
-| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | Which steps use a program, whether it is built from source, and what keys an image |
-| Starting things | [`services`](#service-containers) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | A slow program started once a run, not once a step |
+| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`programs.<name>.steps`](#programs-the-steps-run), [`programs.<name>.compiled`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | What keys an image |
+| Starting things | [`services`](#service-containers), [`once`](#programs-started-once-a-run) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | How long a program takes to start |
 | How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
-| When a check runs | [`stage`](#stages-and-events), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | A stage for one check, apart from its workflow's |
-| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, where a cache is kept, and a check that reuses its last results |
+| When a check runs | [`stage`](#stages-and-events), [`checks.<name>.stage`](#a-checks-own-stage), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | |
+| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, and where a cache is kept |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings), [`moves.<name>`](#what-a-step-sends-to-another-machine) | The engine gets only the parts of the checkout and the image it lacks: `moves: {test: [{what: repo, to: engine, sends: missing}]}` | How long a move takes |
 | Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
 
@@ -625,6 +626,23 @@ programs:
   - another program on the list that fetches it (`bazel`, `go`, `npm`, `apk`, `cargo-binstall`).
 - `pin`: the file that pins its version, a path from the checkout's root. Optional.
 - `fallback`: one `https://` site the same pinned version comes from when `from` doesn't answer. Only a program with a `pin` has one.
+- `steps`: the steps that run it, by name. Optional: left out, any step may.
+- `compiled`: `true` when the steps build it from source while they run (`go run`, `cargo install`). Optional; default `false`.
+
+`steps` shows that several steps of one run each get the same program, where one download would do.
+Lemmy's `cargo-binstall` is downloaded by three of its steps:
+
+```yaml
+programs:
+  cargo-binstall: {from: "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz", steps: [check_typos, cargo_shear, check_diesel_schema]}
+```
+
+`compiled` shows a program built each run that could come ready-made:
+
+```yaml
+programs:
+  addlicense: {from: go, compiled: true}
+```
 
 Each program has its reason under `why.programs.<name>`, and a program may be a hint too.
 
@@ -638,13 +656,33 @@ A program from an image by a bare name that the workflow doesn't make, and that 
 - a `from` that names a program that isn't on the list (at the top or under `hints`)
 - a `pin` that isn't in the checkout
 - a program from an image a workflow makes (`image:<name>`) that the image's `holds` doesn't list, and the same for a cache (`cache:<name>`)
+- a name in a program's `steps` that no step after ready has
 
 It warns on a program with no `pin` (one from the checkout, an image or a cache has its version there), and on an image reference, in `images` or in a program's `from`, with no fixed tag or digest: no tag, or `latest`, `next`, `nightly` or `edge`.
 So Lemmy's map, as it is, gets a warning for each program it fetches unpinned, and one for `rustlang/rust:nightly`.
 These are warnings, so a project's first map doesn't fail on them; `naqsha lint --strict` fails on them.
 
 `naqsha paths` counts each `pin` file.
-`naqsha explain` shows each program with where it comes from, its pin and its fallback; with `--json`, they are under the ready step's `settings`.
+`naqsha explain` shows each program with where it comes from, its pin, its fallback, whether it is built from source each run, and the steps that run it; with `--json`, they are under the ready step's `settings`.
+
+### Programs started once a run
+
+Some programs take long to start, such as a build tool that loads the whole project first.
+A project may have one step run every check that needs such a program, so the run starts it only once.
+`once` names those programs, each with its reason:
+
+```yaml
+once: [bazel]
+why:
+  once: {bazel: Bazel takes a minute to start, so one step runs every check that needs it.}
+```
+
+Each item is a program on the `programs` list, at the top or under `hints`.
+It is a fact the map says, so the plugin checks nothing of it.
+`naqsha explain` prints each on a line of its own: `once bazel: the steps of one run start it only once — Bazel takes a minute to start, …`.
+With `--json`, it is under the ready step's `settings`.
+
+`naqsha lint` fails on a `once` item that isn't on `programs`, and on one with no reason under `why.once`.
 
 ## Rules the steps keep
 
@@ -750,6 +788,8 @@ checks:
 - `otherwise`: what runs when the check can't.
 - `again`: why it runs although the tool gets those files elsewhere too.
 - `when`: when it runs, beyond its workflow's own `when` (see [below](#when-a-check-runs)).
+- `stage`: the stages it runs at, when it runs at only some of its workflow's (see [below](#a-checks-own-stage)).
+- `reuses`: the cache its results come from when what it reads didn't change, or `none` for a check that always runs (see [below](#a-checks-own-stage)).
 - `fix`: when the step can also fix what the check finds, the `command` it runs in place of the check alone, which writes the fix; with `push: true` (default `false`), the step pushes what it changed to the branch as one commit. A check that fixes doesn't need a second workflow to run the tool again, and the map shows the one run.
 
 All but the first four are optional, and so are `checks` and `stage`.
@@ -760,7 +800,7 @@ All but the first four are optional, and so are `checks` and `stage`.
 A workflow with checks and no `stage` has a column of its own.
 With `--json`, it prints them as data, for a project to add to: each check's `programs` has each program with its `source` (`programs`, `runs`, `checkout`, or `null`).
 
-`naqsha lint` fails on a check that names a step the workflow doesn't have.
+`naqsha lint` fails on a check that names a step the workflow doesn't have, on a check's `stage` that isn't one of its workflow's, and on a `reuses` that names no cache.
 It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose stages include `pull-request` or `merge-queue`. A check with a `fix` counts like any other.
 A check in a workflow whose stages are both `pull-request` and `merge-queue` runs twice before a merge too, and is warned of unless it says `again`.
 `every` overlaps any other files, and `changed` overlaps `reached`.
@@ -840,6 +880,36 @@ A merge-queue branch is one whose name has `merge-queue`, `merge_queue` or `gh-r
 `tag`, `manual`, `deployment` and other events are at no stage, and aren't checked.
 A stage that is the project's own word isn't checked, and a workflow with one isn't warned of for an event its other stages don't cover, as its own word may.
 Where it can't tell, it doesn't warn: a workflow with no `when`, a `when` with no event, an `evaluate` that says more than the branch, or a `push` to any branch or to another one.
+
+### A check's own stage
+
+A workflow may run at several stages, and each of its checks at only one of them.
+A check's `stage` says the stages it runs at: one word or a list, each one of its workflow's stages.
+Left out, the check runs at each of its workflow's stages.
+
+```yaml
+stage: [pull-request, nightly]
+checks:
+  format: {does: Finds code that isn't formatted., step: cargo_fmt, tool: rustfmt, files: every, stage: pull-request}
+```
+
+`explain --checks` puts such a check only in its own stages' columns.
+The warning on a check that repeats counts it only at its own stages, so a check that runs only `nightly` doesn't repeat one that runs on a pull request.
+`naqsha explain` adds `only at pull-request` to the check's line.
+
+A check's `reuses` says where its results come from when nothing it reads changed:
+
+```yaml
+checks:
+  unit: {does: Runs the unit tests., step: test, tool: go test, files: reached, reuses: test-results}
+  live: {does: Calls the real service., step: test, tool: go test, files: every, reuses: none}
+```
+
+It names a cache a workflow [makes](#files-and-caches-a-workflow-makes), a name its ready step takes, or a source its extension declares; `none` says the check always runs.
+`naqsha explain` says it on the check's line, and `explain --checks` in its cell: `reuses test-results`, or `always runs`.
+`naqsha lint` fails on a `reuses` that names none of these; an extension that doesn't say its names keeps any.
+
+With `--json`, a check has its `stage` and `reuses`; a check with a stage of its own has its workflow's as `workflow_stage`.
 
 ### Where a check's programs come from
 

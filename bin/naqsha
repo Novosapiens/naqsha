@@ -61,7 +61,7 @@
 # each check with list, the files it gets this run (changed: Woodpecker's changed files still in
 # the checkout; null for every file), and nothing of them is checked: naqsha ran compares the
 # checks with what the steps ran.
-# options, uses, leaves, keeps, cleans, alone and takes are said on the map (a
+# options, uses, leaves, keeps, cleans, alone, once and takes are said on the map (a
 # name taken that the extension declares under sources is asked of it), as is a
 # service by a bare name that is a container the workflow starts (its own services:): Woodpecker
 # starts it with the steps, after ready, so it is noted. Every other kind, a service or image given
@@ -244,13 +244,15 @@ NQ_JQ='
   def nq_no_checkout: (.skip_clone // false) == true and nq_clone_step == null;
   # nq_stage_list: a ready step'"'"'s stage, one word or a list, as a list ([] for none).
   def nq_stage_list: if type == "array" then map(strings) elif type == "string" then [.] else [] end;
-  # nq_checks: each check a workflow ({file, doc}) says its steps run, with where it runs.
+  # nq_checks: each check a workflow ({file, doc}) says its steps run, with where it runs: stage is
+  # the check'"'"'s own when it says one, with its workflow'"'"'s as workflow_stage, else its workflow'"'"'s.
   def nq_checks: .file as $f | (.doc // {} | nq_steps) as $s
     | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r
     | $r.checks // {} | objects | to_entries[] | select(.value | type == "object")
     | {tool: .value.tool, check: .key, via: (.value.via // []), does: .value.does,
-       workflow: ($f | sub("\\.ya?ml$"; "")), stage: ($r.stage // null), step: .value.step, files: .value.files}
-      + (.value | {options, otherwise, again} | with_entries(select(.value != null)))
+       workflow: ($f | sub("\\.ya?ml$"; "")), stage: (.value.stage // $r.stage // null), step: .value.step, files: .value.files}
+      + (if .value.stage != null then {workflow_stage: ($r.stage // null)} else {} end)
+      + (.value | {options, otherwise, again, reuses} | with_entries(select(.value != null)))
       + (.value.when | if type == "object" then {when: .} else {} end)
       + (.value.fix | if type == "object" then {fix: {command, push: (.push == true)}} else {} end);
   # nq_check_when_text: a check'"'"'s when ({when} as nq_checks gives it), as phrases, in this order:
@@ -262,6 +264,9 @@ NQ_JQ='
        ($w.title | strings | "only on a pull request whose title has \(.)"),
        ($w.cron | strings | "only on the cron \(.)"),
        ($w["every-files-when"] | arrays | "every file when one of these changes: \(globs)")];
+  # nq_reuses_text: a check'"'"'s reuses ({reuses} as nq_checks gives it), as phrases: [] for none said.
+  def nq_reuses_text: .reuses | if . == null then [] elif . == "none" then ["always runs, reusing no results"]
+    else ["reuses its results from the cache \(.) when what it reads didn'"'"'t change"] end;
   # nq_check_programs($cf): each check a workflow ({file, doc}) says its steps run, as nq_checks
   # gives it, with programs: each program it runs (its tool'"'"'s first word, then each of its via),
   # and where the map says it comes from (source): programs, its ready step'"'"'s list (at the top or
@@ -276,7 +281,7 @@ NQ_JQ='
         | ([($r.programs // {} | objects | .[$p] | objects), ($r.hints // {} | objects | .programs // {} | objects | .[$p] | objects | . + {hint: true})] | .[0]) as $on
         | ($r.runs // {} | objects | (if ($c.step | type) == "string" then .[$c.step] else null end) // [] | arrays
             | [.[] | strings | split(": ")[0] | select(. == $p or (split("/") | last) == $p)] | .[0]) as $run
-        | if $on != null then {program: $p, source: "programs"} + ($on | {from, pin, fallback, hint} | with_entries(select(.value != null)))
+        | if $on != null then {program: $p, source: "programs"} + ($on | {from, pin, fallback, steps, compiled, hint} | with_entries(select(.value != null and .value != false)))
           elif $run != null then {program: $p, source: "runs", path: $run}
           elif $cf[$p] != null then {program: $p, source: "checkout", path: $cf[$p]}
           else {program: $p, source: null} end)];
@@ -285,6 +290,7 @@ NQ_JQ='
       (.from | if type != "string" then "on its programs" elif startswith("image:") then "from the image \(ltrimstr("image:"))"
         elif startswith("cache:") then "from the cache \(ltrimstr("cache:"))" elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)
       + (if .pin then ", pinned in \(.pin)" else "" end) + (if .fallback then ", else from \(.fallback)" else "" end)
+      + (if .compiled then ", built from source each run" else "" end)
       + (if .hint then " (a hint)" else "" end)
     elif .source == "runs" then "a file its step runs, \(.path)"
     elif .source == "checkout" then "a file in the checkout, \(.path)"
@@ -292,18 +298,20 @@ NQ_JQ='
   # nq_fix_text: the fix of a check, for a Markdown cell: the command, and that the step pushes it.
   def nq_fix_text: .fix | if . == null then "" else "`\(.command)`\(if .push then ", pushed" else "" end)" end;
   # nq_repeats: of every workflow, each pair of checks where one tool gets the same files twice before
-  # a merge (in one workflow, or in two with a stage of pull-request or merge-queue), and neither says
-  # again. every covers any other files; changed and reached overlap. Two whose when say other
+  # a merge (in one workflow at a stage both run at, or in two with a stage of pull-request or
+  # merge-queue), and neither says again. A check with a stage of its own counts only there. every covers any other files; changed and reached overlap. Two whose when say other
   # values of one label, title or cron can'"'"'t both run on one change, so they aren'"'"'t a pair.
   def nq_repeats: [.[] | nq_checks] as $c
     | def before: any(.stage | nq_stage_list[]; . == "pull-request" or . == "merge-queue");
       def overlap($x; $y): $x == $y or $x == "every" or $y == "every" or ([$x, $y] | sort) == ["changed", "reached"];
+      def share($x; $y): ($x.stage | nq_stage_list) as $u | ($y.stage | nq_stage_list) as $v
+        | $u == [] or $v == [] or any($u[]; . as $z | any($v[]; . == $z));
       def apart($x; $y): any("label", "title", "cron"; . as $k
         | ($x.when // {} | .[$k]) as $u | ($y.when // {} | .[$k]) as $v | $u != null and $v != null and $u != $v);
       range($c | length) as $i | range($i + 1; $c | length) as $j | $c[$i] as $a | $c[$j] as $b
     | select($a.tool == $b.tool and $a.again == null and $b.again == null and overlap($a.files; $b.files)
         and (apart($a; $b) | not)
-        and ($a.workflow == $b.workflow or (($a | before) and ($b | before))))
+        and (($a.workflow == $b.workflow and share($a; $b)) or (($a | before) and ($b | before))))
     | [$a, $b];
   # nq_twice: each check with no again in a workflow whose stage is both pull-request and
   # merge-queue, so it runs twice before a merge.
@@ -344,7 +352,7 @@ NQ_JQ='
   # moves (latest, next, nightly, edge).
   def nq_fixed_ref: test("@") or ((split("/") | last | split(":")) as $t
     | ($t | length) > 1 and ($t[-1] | IN("latest", "next", "nightly", "edge") | not));
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .once)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | if (.reaches | type) == "object" then .reaches |= with_entries(select(.key | nq_reach_kind == "other")) else . end
@@ -2134,6 +2142,38 @@ nq_lint() {
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | ([.doc // {} | nq_steps | .[1:][] | .name]) as $names
     | nq_checks | select(.step | type == "string") | select(.step as $x | any($names[]; . == $x) | not)
     | "\($f): its ready step'"'"'s check \(.check) names the step \(.step), which no step after ready is: name one of \($names | join(", "))"' <<<"${flows}" || true)
+  # A check's own stage is one of its workflow's stages; what it reuses is a cache the map has: one
+  # a workflow makes, one its ready step takes, or a source its extension declares (one that
+  # doesn't say its names keeps any).
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | nq_checks | select(has("workflow_stage"))
+    | (.workflow_stage | nq_stage_list) as $w | . as $c | .stage | nq_stage_list[] | select(. as $x | any($w[]; . == $x) | not)
+    | "\($f): its ready step'"'"'s check \($c.check) runs at the stage \(.), which isn'"'"'t one of its workflow'"'"'s (\(if $w == [] then "its ready step says no stage" else "its stage says \($w | join(", "))" end)): add \(.) to the workflow'"'"'s stage, or take it off the check'"'"'s"' <<<"${flows}" || true)
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' nq_things as $made | nq_takers as $takers
+    | .[] | select(.unreadable | not) | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings.extension // "" | tostring) as $e
+    | ($names[$e] // null) as $n | select($e == "" or ($n | type) == "object")
+    | nq_checks | select((.reuses | type) == "string" and .reuses != "none") | . as $c | .reuses as $x
+    | select(any($made[]; .kind == "cache" and .name == $x) | not)
+    | select(any($takers[]; .file == $f and .name == $x) | not)
+    | select($n.sources // {} | has($x) | not)
+    | "\($f): its ready step'"'"'s check \($c.check) reuses \($x), which is no cache a workflow makes (makes.caches), no name its ready step takes\(if $e == "" then "" else ", and no source its extension (\($e)) declares" end): name the cache its results come from, or none for a check that always runs"' <<<"${flows}" || true)
+  # programs: each step a program names is a step after ready; each program once names is on the
+  # list, at the top or under hints.
+  while IFS= read -r line; do
+    [[ -n ${line} ]] && problems+=("${line}")
+  done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
+    | select($s != [] and ($s[0] | nq_is_ready)) | ($s[0].settings // {}) as $r | [$s[1:][].name] as $after
+    | ([], ["hints"]) as $at | ($r | getpath($at) // {} | objects) as $p | ($at + [""] | join(".")) as $in
+    | ($p.programs // {} | objects | to_entries[] | .key as $q | .value | objects | .steps // [] | arrays | .[] | strings
+        | select(. as $x | any($after[]; . == $x) | not)
+        | "\($f): its ready step'"'"'s \($in)programs.\($q) is run by step \(.), which no step after ready is: name one of \($after | join(", "))"),
+      ($p.once // [] | arrays | .[] | strings | . as $x
+        | select(any($r, ($r.hints // {}) | objects; .programs // {} | objects | has($x)) | not)
+        | "\($f): its ready step'"'"'s \($in)once names \($x), which isn'"'"'t a program on its list: add \($x) to programs, with its from, or take it off once")' <<<"${flows}" || true)
   while IFS= read -r line; do
     [[ -n ${line} ]] && warnings+=("${line}")
   done < <(jq -r "${NQ_JQ}"' nq_repeats | .[0] as $a | .[1] as $b
@@ -2302,7 +2342,11 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
             elif startswith("cache:") then "from the cache \(ltrimstr("cache:"))"
             elif . == "checkout" then "from the checkout" elif startswith("https://") then "from \(.)" else "through \(.)" end)\(
             if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
-            if .fallback then ", else from \(.fallback)" else "" end)\($w)\(because($r; $at + ["programs", $p]))"),
+            if .fallback then ", else from \(.fallback)" else "" end)\(
+            if .compiled == true then ", built from source each run" else "" end)\(
+            .steps // [] | if (type != "array") or . == [] then "" else ", run by step\(if length > 1 then "s" else "" end) \(map(tostring) | join(", "))" end)\($w)\(because($r; $at + ["programs", $p]))"),
+      ($n.once // [] | arrays | .[] | strings
+        | "once \(.): the steps of one run start it only once\($w)\(because($r; $at + ["once", .]))"),
       ($n.reaches // {} | objects | to_entries[] | .key as $k | .value | objects
         | "reaches \($k)\($k | nq_reach_kind | if . == "self" then " (this repo)"
             elif . == "file" then " (the repo \($k | split("#")[0])'"'"'s \($k | split("#")[1]) line names)" else "" end): \(.access)\(
@@ -2311,7 +2355,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
             elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
             else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))"),
-      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage)
+      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .once, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -2332,7 +2376,9 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | nq_stage_list | select(. != []) | "line\t  stage: \(join(", "))" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then nq_checks
        | "line\t  check \(.check): \(.tool)\(if .via == [] then "" else " (in \(.via | join(" → ")))" end), files: \(.files), in step \(.step) — \(.does)\(
+           if has("workflow_stage") then "; only at \(.stage | nq_stage_list | join(", "))" else "" end)\(
            nq_check_when_text | map("; \(.)") | join(""))\(
+           nq_reuses_text | map("; \(.)") | join(""))\(
            if .options == null then "" else "; options: \(.options | tojson)" end)\(
            if .otherwise == null then "" else "; when it can'"'"'t run: \(.otherwise)" end)\(
            if .again == null then "" else "; runs again: \(.again)" end)\(
@@ -2399,7 +2445,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
 NQ_CHECKS_JSON_JQ="${NQ_JQ}"'
   [.[] | select(.unreadable | not) | nq_check_programs($cf)] as $c
   | ["pull-request", "merge-queue", "after-merge", "nightly"] as $known
-  | ([$c[] | .stage | nq_stage_list[]] | unique) as $stages
+  | ([$c[] | .stage, .workflow_stage | nq_stage_list[]] | unique) as $stages
   | {unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
      columns: ([$known[] | select(. as $k | any($stages[]; . == $k))] + ($stages - $known)
        + ([$c[] | select((.stage | nq_stage_list) == []) | .workflow] | unique)),
@@ -2416,6 +2462,7 @@ NQ_CHECKS_JQ="${NQ_JQ}"'
             [$cols[] | . as $col | [$g[] | (.stage | nq_stage_list) as $l
               | select(if $l == [] then .workflow == $col else any($l[]; . == $col) end)
               | .files as $fs | (if $l == [] then [] else [.workflow] end) + nq_check_when_text
+                + (.reuses | if . == null then [] elif . == "none" then ["always runs"] else ["reuses \(.)"] end)
               | if . == [] then $fs else "\($fs) (\(join("; ")))" end] | join("; ") | if . == "" then "–" else cell end] | join(" | ")) | \($g[0].does | cell) |\(
             if $listed then " \([$g[] | [.programs[] | "\(.program): \(nq_source_text)"] | join("; ")] as $by
               | if ($by | unique | length) == 1 then $by[0] else [range($g | length) as $i | "\($by[$i]) (\($g[$i].workflow))"] | join("; ") end
