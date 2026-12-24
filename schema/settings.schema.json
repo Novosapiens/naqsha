@@ -137,7 +137,7 @@
       "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
     },
     "checks": {
-      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, and warns when one tool gets files that overlap twice before a merge with no again, a check with a fix as any other, and when a check's when says paths or a label its step's when doesn't. Said on the map; the plugin doesn't check it, nor that the steps run them.",
+      "description": "The checks the steps after ready run, by name. naqsha explain --checks prints every workflow's as one table; naqsha lint fails on a step that isn't there, a stage its workflow doesn't have, and a reuses that names no cache the map has, and warns when one tool gets files that overlap twice before a merge with no again (counting a check only at its own stages), a check with a fix as any other, and when a check's when says paths or a label its step's when doesn't. Said on the map; the plugin doesn't check it, nor that the steps run them.",
       "type": "object",
       "minProperties": 1,
       "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
@@ -159,6 +159,19 @@
           "options": { "description": "The project's own choices for the check, such as a mode: said on the map as they are.", "type": "object", "minProperties": 1 },
           "otherwise": { "description": "What runs when the check can't: a plain sentence.", "type": "string", "pattern": "\\S" },
           "again": { "description": "Why it runs although the tool already gets those files elsewhere before a merge: a plain sentence.", "type": "string", "pattern": "\\S" },
+          "stage": {
+            "description": "The stages it runs at, one word or a list, each one of its workflow's stages; left out, it runs at each of them. explain --checks puts it only in those columns, and the warning on a repeat counts it only there. naqsha lint fails on a stage its workflow's stage doesn't say.",
+            "type": ["string", "array"],
+            "pattern": "^[a-z][a-z0-9-]*$",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
+          },
+          "reuses": {
+            "description": "The cache its results come from when what it reads didn't change, or none for a check that always runs. naqsha lint fails on a name that is no cache a workflow makes (makes.caches), no name this workflow takes, and no source the extension declares.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
           "when": {
             "description": "When it runs, beyond its workflow's own when: each kind it says must hold. Said on the map; naqsha lint warns when paths or label isn't in its step's own when or the workflow's.",
             "type": "object",
@@ -308,7 +321,7 @@
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "programs": {
-          "description": "Each program the steps run, by its name, with where it comes from (from), the file that pins its version (pin) and one site the same pinned version comes from when from doesn't answer (fallback). naqsha lint fails on a from that names no program on the list, a pin that isn't in the checkout, a program from an image or a cache a workflow makes whose holds doesn't list it, and a program from a cache that no workflow makes and the extension doesn't know; it warns on a program with no pin (but one from the checkout, an image or a cache), and on an image reference with no fixed tag or digest. The plugin checks a program from an https:// URL answers, else its fallback, and says which it used; naqsha paths counts each pin.",
+          "description": "Each program the steps run, by its name, with where it comes from (from), the file that pins its version (pin), one site the same pinned version comes from when from doesn't answer (fallback), the steps that run it (steps), and whether the steps build it from source (compiled). naqsha lint fails on a from that names no program on the list, a step that no step after ready is, a pin that isn't in the checkout, a program from an image or a cache a workflow makes whose holds doesn't list it, and a program from a cache that no workflow makes and the extension doesn't know; it warns on a program with no pin (but one from the checkout, an image or a cache), and on an image reference with no fixed tag or digest. The plugin checks a program from an https:// URL answers, else its fallback, and says which it used; naqsha paths counts each pin.",
           "type": "object",
           "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]*$" },
           "additionalProperties": {
@@ -327,6 +340,18 @@
                 "description": "One https:// site the same pinned version comes from when from doesn't answer. Only a program with a pin has one.",
                 "type": "string",
                 "pattern": "^https://\\S+$"
+              },
+              "steps": {
+                "description": "The steps after ready that run it; left out, any step may. naqsha lint fails on one that no step after ready is.",
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "compiled": {
+                "description": "true: the steps build it from source while they run (go run, cargo install), so each run pays for the build. Default false.",
+                "type": "boolean",
+                "default": false
               }
             }
           }
@@ -400,6 +425,12 @@
           "description": "Things only one step may use at a time. Said on the map.",
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+        },
+        "once": {
+          "description": "The programs the steps of one run start only once, as a program slow to start (a build tool's server) runs every check that needs it in one step. Each is a program on the list (programs, at the top or under hints), with its reason at why.once.<name>. naqsha lint fails on one that is no program on the list. Said on the map; the plugin doesn't check it.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" }
         }
       }
     },
