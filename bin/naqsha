@@ -29,6 +29,14 @@
 #   naqsha touches [<dir>] [<path>...]
 #                     whether a change touches the CI process: exits 0 when one of the changed
 #                     paths (else Woodpecker's CI_PIPELINE_FILES) is one of naqsha paths, else 1
+#   naqsha ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]
+#                     whether the steps ran the checks the map says. <file> is their report, a line
+#                     per check, its fields separated by tabs: ran, its name, and what it ran on if
+#                     they say; or skipped, its name, and why. Exits 1, naming each, on a check that
+#                     ran and isn't on the map, and on one on the map that neither ran nor was said
+#                     to be skipped. The map's checks are the ones ready handed the steps (the
+#                     settings file: --settings, else .naqsha/settings.json); with --workflow, the
+#                     ones <name>'s file in <dir> says; with --step, only that step's
 #   naqsha schema [<extension>]
 #                     the schema, with the extension's kinds added
 #   naqsha version    the release's version (dev, run from the repo)
@@ -48,7 +56,11 @@
 # docker), and the builder of each image makes names (the first on its list that works here,
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
 # extension's to say), and reaches on GitHub (the token reaches the repo with its access, asked of
-# GitHub's API). options, uses, leaves, keeps, cleans, alone and takes are said on the map (a
+# GitHub's API). checks and stage are handed to the steps in that file too, as the map says them,
+# each check with list, the files it gets this run (changed: Woodpecker's changed files still in
+# the checkout; null for every file), and nothing of them is checked: naqsha ran compares the
+# checks with what the steps ran.
+# options, uses, leaves, keeps, cleans, alone and takes are said on the map (a
 # name taken that the extension declares under sources is asked of it), as is a
 # service by a bare name that is a container the workflow starts (its own services:): Woodpecker
 # starts it with the steps, after ready, so it is noted. Every other kind, a service or image given
@@ -105,7 +117,7 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,37p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,45p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -788,6 +800,98 @@ nq_builders() {
     | select(.value.builder | type == "array" and length > 0) | "\(.key)\t\(.value.builder | tojson)"' <<<"${settings}" || true)
 }
 
+# nq_checks_hand <root> <settings>: the checks and the stage, handed to the steps after ready in
+# the settings file (the settings' to, else .naqsha/settings.json): checks as the map says them, by
+# name, and stage as a list, one word too, as Woodpecker hands the plugin a list joined with commas,
+# so a word and a list of one reach it the same. Nothing of them is checked: a step takes what to
+# run from them, and naqsha ran compares them with what ran. A workflow that says neither is handed
+# neither, and no file is written for it. A file written this run keeps its keys.
+nq_checks_hand() {
+  local root=$1 hand to file said had='{}' NQ_LISTS NQ_LISTS_SAID
+  hand=$(jq -c '
+    (.stage | if type == "array" then . elif type != "string" then []
+       elif startswith("[") then (try fromjson catch [])
+       else split(",") end
+     | [.[]? | strings | select(. != "")]) as $stage
+    | (if (.checks | type) == "object" and .checks != {} then {checks} else {} end)
+      + (if $stage == [] then {} else {stage: $stage} end)
+    | select(. != {})' <<<"$2") || return 0
+  [[ -n ${hand} ]] || return 0
+  nq_checks_lists "${root}" "${hand}"
+  hand=$(jq -c --argjson l "${NQ_LISTS}" 'if has("checks") then .checks |= with_entries(
+      .key as $k | if $l | has($k) then .value.list = $l[$k] else . end) else . end' <<<"${hand}") || return 0
+  to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"$2")
+  case /${to}/ in
+    */../* | //*) return 0 ;; # nq_settings has said so
+    *) ;;
+  esac
+  file="${root}/${to}"
+  [[ ! -f ${file} ]] || had=$(cat "${file}")
+  if ! mkdir -p "$(dirname "${file}")" || ! jq --argjson h "${hand}" '. + $h' <<<"${had}" >"${file}"; then
+    nq_missing "checks" "they couldn't be written to ${to}" "Check the workspace can be written to."
+    return 0
+  fi
+  while IFS= read -r said; do
+    [[ -z ${said} ]] || echo "ready: ${said}, in ${to} for the steps after ready"
+  done < <(jq -r '(.checks // empty | keys | "checks: \(join(", "))"), (.stage // empty | "stage: \(join(", "))")' <<<"${hand}" || true)
+  printf '%s' "${NQ_LISTS_SAID}"
+}
+
+# nq_checks_lists <root> <hand>: of the checks handed over, the files each gets this run (list),
+# by name, as JSON in NQ_LISTS; the log lines saying so in NQ_LISTS_SAID. files: changed gets the
+# paths in Woodpecker's CI_PIPELINE_FILES that are still in the checkout (<root>), so a deleted
+# file isn't handed over; files: every gets null, every file. So does changed when Woodpecker gives
+# no list (another event, or too many files), or when a changed path matches one of the check's
+# every-files-when globs (a glob's ** as bash's *, as nq_touches reads it). Any other word, such as
+# reached, gets no list: only the project knows it.
+nq_checks_lists() {
+  local root=$1 changed kept='' present count path name files globs glob hit why
+  NQ_LISTS='{}' NQ_LISTS_SAID=''
+  changed=null
+  if [[ -n ${CI_PIPELINE_FILES:-} ]]; then
+    changed=$(jq -c 'if type == "array" then [.[] | strings | select(. != "")] else null end' <<<"${CI_PIPELINE_FILES}" 2>/dev/null) || changed=null
+    [[ -n ${changed} ]] || changed=null
+  fi
+  if [[ ${changed} != null ]]; then
+    while IFS= read -r path; do
+      [[ ! -e ${root}/${path#./} && ! -L ${root}/${path#./} ]] || kept+="${path#./}"$'\n'
+    done < <(jq -r '.[]' <<<"${changed}" || true)
+  fi
+  present=$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"${kept}") || present='[]'
+  count=$(jq -r length <<<"${present}")
+  while IFS=$'\t' read -r name files globs; do
+    [[ -n ${name} ]] || continue
+    why=''
+    case ${files} in
+      every) why="its files is every" ;;
+      changed)
+        if [[ ${changed} == null ]]; then
+          why="Woodpecker gave no list of the changed files (CI_PIPELINE_FILES): another event, or too many files"
+        else
+          hit=''
+          while IFS= read -r glob; do
+            [[ -z ${glob} || -n ${hit} ]] && continue
+            while IFS= read -r path; do
+              # shellcheck disable=SC2053 # the glob is a pattern
+              if [[ ${path#./} == ${glob} ]]; then hit="${path#./} changed, which its every-files-when ${glob} matches"; break; fi
+            done < <(jq -r '.[]' <<<"${changed}" || true)
+          done < <(jq -r '.[]' <<<"${globs}" || true)
+          why=${hit}
+        fi ;;
+      *) continue ;;
+    esac
+    if [[ -n ${why} ]]; then
+      NQ_LISTS=$(jq -c --arg n "${name}" '.[$n] = null' <<<"${NQ_LISTS}")
+      NQ_LISTS_SAID+="ready: check ${name} gets every file (list: null): ${why}"$'\n'
+    else
+      NQ_LISTS=$(jq -c --arg n "${name}" --argjson p "${present}" '.[$n] = $p' <<<"${NQ_LISTS}")
+      NQ_LISTS_SAID+="ready: check ${name} gets ${count} of the changed files that are in the checkout (list)"$'\n'
+    fi
+  done < <(jq -r '.checks // {} | to_entries[] | select(.value | type == "object")
+    | "\(.key)\t\(.value.files // "-" | tostring)\t\(.value.when | if type == "object" then .["every-files-when"] else null end
+        | if type == "array" then map(strings) else [] end | tojson)"' <<<"$2" || true)
+}
+
 # nq_ext_source <root> <extension> <settings> <kind> <name> <need>: whether a source only the
 # extension knows is there, asked of it (<extension> source <kind> <name>, with the secrets in its
 # environment): 0 is there, 1 is missing, its first line saying why; any other exit, it couldn't
@@ -1170,6 +1274,7 @@ nq_check() {
   nq_settings "${root}" "${settings}"
   nq_limits "${root}" "${settings}"
   nq_builders "${root}" "${settings}"
+  nq_checks_hand "${root}" "${settings}"
   # The steps of a workflow with a condition read skip (and skips, with a condition by step) from
   # the file either way. Unwritten, each step reads no answer, and does its work.
   if ${NQ_ONLY}; then
@@ -1416,6 +1521,158 @@ nq_touches() {
   ${hit} && return 0
   echo "naqsha touches: none of the ${#changed[@]} changed paths is the CI process's"
   return 1
+}
+
+# NQ_RAN_JQ: the steps' report (the input, as one string) against the map's checks ($all, by name;
+# $step, the one step whose checks count, or "" for every step's), as lines of <kind><TAB><text>:
+#   bad      a line of the report that isn't ran or skipped, then a tab and a check's name
+#   ran      a check on the map that ran, with what it ran on when the report says
+#   skipped  one on the map that was said to be skipped, with why
+#   differ   one that ran and isn't on the map (or is another step's there), and one on the map that
+#            neither ran nor was said to be skipped; a skipped line with no reason says nothing
+#   note     one said to be skipped that isn't on the map
+# A line with only spaces is passed over. With a bad line, only the bad lines are printed.
+NQ_RAN_JQ='
+  def cut: if length > 2000 then .[0:2000] + "..." else . end;
+  def trim: gsub("^\\s+|\\s+$"; "");
+  . as $said
+  | ($all | if $step == "" then . else with_entries(select(.value.step == $step)) end) as $mine
+  | (if $step == "" then "on the map" else "one of step \($step)'"'"'s checks on the map" end) as $there
+  | [$said | split("\n") | to_entries[] | {n: (.key + 1), f: (.value | sub("\r$"; "") | split("\t"))}
+      | select(.f | join("") | test("\\S"))
+      | .f |= [(.[0] // "" | trim), (.[1] // "" | trim)] + .[2:]] as $lines
+  | [$lines[] | select((.f[0] == "ran" or .f[0] == "skipped") and .f[1] != "" | not)] as $bad
+  | if $bad != [] then
+      $bad[] | "bad\tline \(.n) isn'"'"'t ran or skipped, then a tab and a check'"'"'s name: \(.f | join(" ") | trim | .[0:120])"
+    else
+      (reduce ($lines[] | select(.f[0] == "ran")) as $l ({};
+        .[$l.f[1]] = (.[$l.f[1]] // "" | if . != "" then . else ($l.f[2:] | join(" ") | trim) end))) as $ran
+      | (reduce ($lines[] | select(.f[0] == "skipped")) as $l ({}; .[$l.f[1]] = ($l.f[2:] | join(" ") | trim))) as $skipped
+      | ($mine | keys[] | . as $c
+          | if $ran | has($c) then "ran\t\($c) ran\(if $ran[$c] != "" then " on \($ran[$c] | cut)" else "" end)"
+            elif ($skipped[$c] // "") != "" then "skipped\t\($c) was skipped: \($skipped[$c] | cut)"
+            elif $skipped | has($c) then "differ\t\($c) is \($there), and was said to be skipped with no reason: say why, after its name and a tab"
+            else "differ\t\($c) is \($there), but neither ran nor was said to be skipped: run it, say it was skipped and why, or take it off the ready step'"'"'s checks" end),
+        ($ran | keys[] | select(. as $c | $mine | has($c) | not) | . as $c
+          | if $all | has($c) then "differ\t\($c) ran, and the map says step \($all[$c].step) runs it, not step \($step): make \($step) its step on the map, or stop running it here"
+            else "differ\t\($c) ran and isn'"'"'t on the map: add it to the ready step'"'"'s checks, or stop running it" end),
+        ($skipped | keys[] | select(. as $c | ($mine | has($c) | not) and ($ran | has($c) | not))
+          | "note\t\(.) was said to be skipped, and isn'"'"'t \($there)")
+    end'
+
+# What nq_ran compares the report with: NQ_RAN_ALL, the map's checks, by name; NQ_RAN_SRC, where
+# they are, as the lines name it; and NQ_RAN_NONE, what to say when there are none.
+# nq_ran_settings and nq_ran_workflow set them.
+NQ_RAN_ALL='{}' NQ_RAN_SRC="" NQ_RAN_NONE=""
+
+# nq_ran_settings <file, or "">: the checks in the settings file ready wrote (<file>, else
+# .naqsha/settings.json in the workspace, named as ready names it, from the workspace's root). A
+# file that isn't there has none. Returns 1 when its skip is true; exits 2 for one that isn't a
+# JSON object.
+nq_ran_settings() {
+  local settings=$1 got
+  NQ_RAN_SRC=${settings:-.naqsha/settings.json}
+  settings=${settings:-${CI_WORKSPACE:-.}/.naqsha/settings.json}
+  if [[ ! -f ${settings} ]]; then
+    NQ_RAN_NONE="no settings file at ${NQ_RAN_SRC}: the ready step handed over no checks"
+    return 0
+  fi
+  got=$(jq -c 'if type == "object" then {skip: (.skip == true), checks: (.checks | if type == "object" then . else {} end)}
+    else error("not an object") end' "${settings}" 2>/dev/null) \
+    || nq_fail "${NQ_RAN_SRC}, the settings file, isn't a JSON object"
+  if jq -e .skip <<<"${got}" >/dev/null; then return 1; fi
+  NQ_RAN_ALL=$(jq -c .checks <<<"${got}")
+  NQ_RAN_NONE="${NQ_RAN_SRC} has no checks: the ready step handed over none"
+}
+
+# nq_ran_workflow <name> <dir>: the checks the ready step of the workflow <name> in <dir> says.
+# Exits 2 when there is no such workflow, or its file can't be read.
+nq_ran_workflow() {
+  local workflow=$1 dir=$2 flows file
+  flows=$(nq_read "${dir}" keep) || exit 2
+  file=$(jq -r --arg w "${workflow}" 'first(.[] | .file | select(. == $w or sub("\\.ya?ml$"; "") == $w)) // ""' <<<"${flows}")
+  [[ -n ${file} ]] || nq_fail "no workflow ${workflow} in ${dir}"
+  NQ_RAN_SRC="${dir}/${file}"
+  if jq -e --arg f "${file}" 'any(.[]; .file == $f and .unreadable == true)' <<<"${flows}" >/dev/null; then
+    nq_fail "${NQ_RAN_SRC} isn't YAML yq can read"
+  fi
+  NQ_RAN_ALL=$(jq -c --arg f "${file}" "${NQ_JQ}"' first(.[] | select(.file == $f)) | .doc // {} | nq_steps
+    | if . != [] and (.[0] | nq_is_ready) then .[0].settings.checks | if type == "object" then . else {} end else {} end' <<<"${flows}") \
+    || nq_fail "couldn't read the checks ${NQ_RAN_SRC} says"
+  NQ_RAN_NONE="${NQ_RAN_SRC}'s ready step says no checks"
+}
+
+# nq_ran_say <lines> <report> <what>: prints NQ_RAN_JQ's lines, then how <report> compares with
+# <what>, the map's checks in words. Returns 1 when a check differs, 2 for a report line it can't read.
+nq_ran_say() {
+  local report=$2 what=$3 kind text ran=0 skipped=0 differ=0 bad=false
+  while IFS=$'\t' read -r kind text; do
+    case ${kind} in
+      ran) ran=$((ran + 1)); echo "naqsha ran: ${text}" ;;
+      skipped) skipped=$((skipped + 1)); echo "naqsha ran: ${text}" ;;
+      differ) differ=$((differ + 1)); echo "naqsha ran: ${text}" ;;
+      note) echo "naqsha ran: note: ${text}" ;;
+      bad) bad=true; echo "naqsha: ${report}: ${text}" >&2 ;;
+      *) ;;
+    esac
+  done <<<"$1"
+  if ${bad}; then return 2; fi
+  if [[ ${differ} -gt 0 ]]; then
+    echo "naqsha ran: what ran isn't what the map says: ${differ} to fix (${report} against ${what})"
+    return 1
+  fi
+  echo "naqsha ran: what ran is what the map says: ${ran} ran, ${skipped} skipped (${report} against ${what})"
+}
+
+# nq_ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]: whether the steps
+# ran the checks the map says. <file> is the steps' report: a line per check, its fields separated
+# by tabs: ran, the check's name, and (for whoever reads it) what it ran on; or skipped, its name,
+# and why. A report that isn't there says nothing ran; a line that is neither fails it (2).
+# The map's checks are the ones ready handed the steps, under checks in the settings file
+# (--settings, else .naqsha/settings.json in CI_WORKSPACE, else in this folder): the running
+# workflow's, so it needs no name, and no yq. With --workflow, they are the ones <name>'s file in
+# <dir> (default .woodpecker) says, for a run with no settings file. With --step, only those whose
+# step is <name>, and the report is then that step's alone.
+# Prints a line per check, and exits 1 on one that ran and isn't on the map, and on one on the map
+# that neither ran nor was said to be skipped. A settings file whose skip is true says the workflow
+# skipped its work (only): nothing is compared, and it passes.
+nq_ran() {
+  local report="" step="" settings="" workflow="" dir="" from what out
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --step) [[ $# -ge 2 && -n $2 ]] || nq_usage; step=$2; shift 2 ;;
+      --settings) [[ $# -ge 2 && -n $2 ]] || nq_usage; settings=$2; shift 2 ;;
+      --workflow) [[ $# -ge 2 && -n $2 ]] || nq_usage; workflow=$2; shift 2 ;;
+      -*) nq_usage ;;
+      *)
+        if [[ -z ${report} ]]; then report=$1
+        elif [[ -z ${dir} ]]; then dir=${1%/}
+        else nq_usage; fi
+        shift ;;
+    esac
+  done
+  # A folder is read only for a workflow that is named, and the checks come from one place.
+  [[ -n ${report} ]] || nq_usage
+  [[ -z ${dir} || -n ${workflow} ]] || nq_usage
+  [[ -z ${settings} || -z ${workflow} ]] || nq_usage
+  NQ_RAN_ALL='{}'
+  if [[ -n ${workflow} ]]; then
+    nq_ran_workflow "${workflow}" "${dir:-.woodpecker}"
+  elif ! nq_ran_settings "${settings}"; then
+    echo "naqsha ran: skip is true in ${NQ_RAN_SRC}: the workflow's steps pass without their work, so nothing is compared"
+    return 0
+  fi
+  from=${report}
+  if [[ ! -f ${report} ]]; then
+    echo "naqsha ran: note: no report at ${report}, so nothing says a check ran"
+    from=/dev/null
+  fi
+  [[ ${NQ_RAN_ALL} != '{}' ]] || echo "naqsha ran: note: ${NQ_RAN_NONE}"
+  out=$(jq -rRs --argjson all "${NQ_RAN_ALL}" --arg step "${step}" "${NQ_RAN_JQ}" <"${from}") \
+    || nq_fail "couldn't compare ${report} with the map's checks"
+  what="the checks in ${NQ_RAN_SRC}"
+  [[ -z ${step} ]] || what="step ${step}'s checks in ${NQ_RAN_SRC}"
+  nq_ran_say "${out}" "${report}" "${what}"
 }
 
 # nq_check_files <root> <flows>: of the programs the checks on the map run, those that are a file
@@ -2184,6 +2441,8 @@ Before you change, debug or run anything in CI:
    A secret goes under `settings.secrets`, with `from_secret`, and reaches the steps through a YAML
    anchor. Keep `does`, the one sentence on what the workflow's steps do, true. Before you add a
    check, see whether it runs already (`naqsha explain --checks`), then list it under `checks`.
+   The steps are handed `checks` in the settings file; where a step runs `naqsha ran`, a check
+   that runs and isn't listed fails it, and so does one listed that doesn't run.
 3. Run `naqsha lint` before you commit. It fails on a workflow without a `ready` step first (one
    with no clone too, whose needs mustn't read the checkout), a
    `ready` step with commands, settings the schema doesn't allow, a `ready` step without `does`, a
@@ -2263,6 +2522,7 @@ case ${1:-} in
   lint) shift; [[ $# -le 2 ]] || nq_usage; nq_lint "$@" ;;
   paths) shift; nq_paths "$@" ;;
   touches) shift; nq_touches "$@" ;;
+  ran) shift; nq_ran "$@" ;;
   schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
   version) echo "${NAQSHA_VERSION}" ;;
   agents) shift; [[ $# -eq 0 ]] || nq_usage; nq_agents ;;
