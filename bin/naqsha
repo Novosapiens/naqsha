@@ -250,8 +250,11 @@ NQ_JQ='
   def nq_all_steps: (.steps // []) | if type == "object" then to_entries | map(.value + {name: .key}) else . end;
   def nq_image_name: tostring | split("/") | last | split("@")[0] | split(":")[0];
   def nq_is_ready: .name == "ready" and ((.image // "") | nq_image_name) == "naqsha";
-  # nq_clone_named: the step name a ready step'"'"'s clone setting names (clone: step:<name>), or null.
-  def nq_clone_named: .settings.clone // null | if type == "string" and startswith("step:") then ltrimstr("step:") else null end;
+  # nq_clone_set: a ready step'"'"'s clone setting as a map ({by: step:<name>} for the short form), or null.
+  def nq_clone_set: .settings.clone // null | if type == "string" then {by: .} elif type == "object" then . else null end;
+  # nq_clone_named: the step name a ready step'"'"'s clone setting names (by: step:<name>), or null.
+  def nq_clone_named: nq_clone_set | if . == null then null
+    else .by // null | if type == "string" and startswith("step:") then ltrimstr("step:") else null end end;
   # nq_clone_step: of a workflow, its clone step: its first step, when the second is ready and
   # ready'"'"'s clone setting names it (clone: step:<name>); else null.
   def nq_clone_step: nq_all_steps as $a
@@ -261,6 +264,41 @@ NQ_JQ='
   def nq_steps: nq_all_steps as $a | if nq_clone_step != null then $a[1:] else $a end;
   # nq_no_checkout: whether a workflow has an empty workspace: skip_clone, and no clone step.
   def nq_no_checkout: (.skip_clone // false) == true and nq_clone_step == null;
+  # nq_bool($d): a plugin setting as true or false ("true" too), or $d when it isn'"'"'t set.
+  def nq_bool($d): if . == null then $d elif type == "boolean" then . else (tostring | ascii_downcase) == "true" end;
+  # nq_wp_clone: of a workflow, what Woodpecker'"'"'s own clone does, read from its clone: block (a
+  # list or a map of steps; its first), with the git plugin'"'"'s defaults for what it doesn'"'"'t set:
+  # {image, history, lfs, submodules, merged}. partial (true by default) fetches one commit, as
+  # depth 1; else a depth above 0 is shallow, else full. A clone: block whose image isn'"'"'t the git
+  # plugin (woodpeckerci/plugin-git) is a program naqsha can'"'"'t read: each of those is null.
+  def nq_wp_clone: ([.clone // null | if type == "array" then .[0] elif type == "object" then (to_entries | .[0].value) else null end
+      | objects][0]) as $c
+    | ([$c.settings // {} | objects][0] // {}) as $p
+    | if $c == null or (($c.image // "plugin-git") | nq_image_name) == "plugin-git" then
+        {image: ($c.image // null),
+         history: (if ($p.partial | nq_bool(true)) then "partial" elif (($p.depth // 0) | tonumber? // 0) > 0 then "shallow" else "full" end),
+         lfs: ($p.lfs | nq_bool(true)), submodules: ($p.recursive | nq_bool(true)),
+         merged: ($p["merge-pull-request"] // $p.merge_pull_request | nq_bool(false))}
+      else {image: $c.image, history: null, lfs: null, submodules: null, merged: null} end;
+  # nq_clone: how a workflow gets the repo, or null when it has none: {by, image, history, lfs,
+  # submodules, from, merged}. by is woodpecker or step:<name>. For Woodpecker'"'"'s clone, history,
+  # lfs, submodules and merged are read from the file (nq_wp_clone); for a clone step, they are what
+  # its ready step'"'"'s clone says, else null. from is the lasting copy it starts from (null: nothing).
+  def nq_clone: nq_clone_step as $cs
+    | ([nq_all_steps[] | select(nq_is_ready)][0] // {} | nq_clone_set // {}) as $m
+    | if $cs != null then {by: "step:\($cs.name)", image: ($cs.image // null), history: ($m.history // null),
+        lfs: $m.lfs, submodules: $m.submodules, from: ($m.from // null), merged: $m.merged}
+      elif (.skip_clone // false) == true then null
+      else {by: "woodpecker"} + nq_wp_clone + {from: ($m.from // null)} | {by, image, history, lfs, submodules, from, merged} end;
+  # nq_clone_text: a clone (nq_clone) as the map says it.
+  def nq_clone_text: if . == null then "none" else
+    [(if .by == "woodpecker" then "Woodpecker'"'"'s\(if .image != null and .history == null then ", the clone: block'"'"'s \(.image), which naqsha can'"'"'t read" else "" end)"
+      else "step \(.by | ltrimstr("step:")), the plugin \(.image // "with no image"), before ready" end),
+     (.history | strings | if . == "full" then "the whole history" elif . == "shallow" then "shallow history" else "one commit (partial)" end),
+     (.lfs | booleans | if . then "Git LFS" else "no Git LFS" end),
+     (.submodules | booleans | if . then "submodules" else "no submodules" end),
+     "starts from \(.from // "nothing")",
+     (.merged | booleans | if . then "the change merged into its base" else "the branch alone" end)] | join(", ") end;
   # nq_stage_list: a ready step'"'"'s stage, one word or a list, as a list ([] for none).
   def nq_stage_list: if type == "array" then map(strings) elif type == "string" then [.] else [] end;
   # nq_checks: each check a workflow ({file, doc}) says its steps run, with where it runs: stage is
@@ -535,7 +573,8 @@ NQ_JQ='
 
 # nq_from_env <schema>: the settings Woodpecker handed the plugin, as one JSON object, read back
 # from its PLUGIN_<NAME> variables by the schema: a list Woodpecker joined with commas is split, a
-# map is its JSON, a number a number. A variable no property of the schema names is printed on
+# map is its JSON, a number a number; a setting that may be a word or a map (clone) is its JSON when
+# it starts with {. A variable no property of the schema names is printed on
 # stderr, and it returns 2.
 nq_from_env() {
   jq -nc --slurpfile s "$1" "${NQ_JQ}"'
@@ -554,6 +593,7 @@ nq_from_env() {
             elif $d.type == "object" then ($v | fromjson)
             elif ($d.type | type) == "array" and ($d.type | index("object")) and ($v | startswith("{")) then ($v | fromjson)
             elif $d.type == "integer" or $d.type == "number" then ($v | tonumber)
+            elif ($d.type | type) == "array" and ($d.type | index("object")) != null and ($v | startswith("{")) then ($v | fromjson)
             else $v end)}] | from_entries)} end'
 }
 
@@ -1072,7 +1112,7 @@ nq_part_check() {
   if [[ ${history} == full ]]; then
     shallow=$(git -C "${root}" rev-parse --is-shallow-repository 2>/dev/null) || shallow=unknown
     if [[ ${shallow} == false ]]; then nq_ok "history full" "the clone has it"
-    else nq_missing "history full" "the clone is cut short" "Clone the whole history: no depth on the workflow's clone step (partial: false)."; fi
+    else nq_missing "history full" "the clone is cut short" "Clone the whole history: partial: false and no depth in the workflow's clone: block, or in its clone step's settings."; fi
   fi
   while IFS= read -r item; do
     [[ -z ${item} ]] || nq_machine "${item}"
@@ -1991,6 +2031,31 @@ nq_lint_clone_step() {
       end' <<<"${flows}" || true)
 }
 
+# nq_lint_clone <flows>: how a workflow gets the repo (nq_clone): a clone map in a workflow with no
+# clone says what isn't there; for Woodpecker's own clone, what the map says of it is what its
+# clone: block does (with the git plugin's defaults); and a need for the whole history has a clone
+# that gets it.
+nq_lint_clone() {
+  local flows=$1
+  nq_lint_problems < <(jq -r "${NQ_JQ}"'
+    def from_file: {history: "partial and depth", lfs: "lfs", submodules: "recursive", merged: "merge-pull-request"};
+    .[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d
+    | [$d | nq_all_steps[] | select(nq_is_ready)][0] // null | select(. != null) | . as $r
+    | ($r | nq_clone_set) as $m | ($d | nq_clone) as $c
+    | (if $m != null and $m.by == null and ($d.skip_clone // false) == true then
+         "\($f): has no clone (skip_clone: true), but its ready step'"'"'s clone says how it clones: take clone off, or name the step that clones (by: step:<name>)"
+       else empty end),
+      (if $m != null and $m.by == null and $c != null and $c.by == "woodpecker" then
+         ("history", "lfs", "submodules", "merged") as $k | select($m | has($k)) | select($c[$k] != null and $m[$k] != $c[$k])
+         | "\($f): its ready step'"'"'s clone says \($k): \($m[$k] | tostring), but Woodpecker'"'"'s clone gets \($c[$k] | tostring) (its clone: block'"'"'s \(from_file[$k]), or the git plugin'"'"'s default): say \($c[$k] | tostring), or change the clone: block"
+       else empty end),
+      (if ($r.settings.history // null) == "full" and $c != null and ($c.history == "shallow" or $c.history == "partial") then
+         if $c.by == "woodpecker" then
+           "\($f): its ready step needs history: full, but Woodpecker'"'"'s clone gets \(if $c.history == "partial" then "one commit (partial, the git plugin'"'"'s default)" else "a shallow history (depth)" end): set partial: false and no depth in the workflow'"'"'s clone: block, or take history off"
+         else "\($f): its ready step needs history: full, but its clone step \($c.by | ltrimstr("step:")) gets \(if $c.history == "partial" then "one commit (partial)" else "a shallow history" end), as its clone says: clone the whole history and say history: full under clone, or take history off" end
+       else empty end)' <<<"${flows}" || true)
+}
+
 # nq_lint_gated <flows>: a failed ready step stops only the steps that wait for it: with a
 # depends_on anywhere in the workflow, each step after ready waits for it, itself or through the
 # steps it names.
@@ -2269,6 +2334,16 @@ nq_lint_made() {
             | select(any($made[]; .kind == "cache" and .name == $x) | not) | select($n.sources // {} | has($x) | not)
             | if $e == "" then "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the cache \($x), which no workflow makes: say it under makes.caches in the workflow that fills it, or fix the program'"'"'s from"
               else "\($f): its ready step'"'"'s \($in)programs.\($q) comes from the cache \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as a source (\(declared($n))): fix the name, or say it under makes.caches in the workflow that fills it" end))' <<<"${flows}" || true)
+  # clone's from: the lasting copy a clone starts from is a cache a workflow makes, or a source the
+  # extension declares (one that doesn't say its names keeps any).
+  nq_lint_problems < <(jq -r --argjson names "${NQ_NAMES}" "${NQ_JQ}"' nq_things as $made
+    | .[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d
+    | [$d | nq_all_steps[] | select(nq_is_ready)][0] // null | select(. != null) | (.settings // {}) as $r
+    | {settings: $r} | nq_clone_set // {} | .from // null | strings | . as $x
+    | ($r.extension // "" | tostring) as $e | ($names[$e] // null) as $n | ($e != "" and ($n | type) != "object") as $any
+    | select(($any or any($made[]; .kind == "cache" and .name == $x) or ($n.sources // {} | has($x))) | not)
+    | if $e == "" then "\($f): its ready step'"'"'s clone starts from \($x), which no workflow makes: say it under makes.caches in the workflow that fills it, or fix clone'"'"'s from"
+      else "\($f): its ready step'"'"'s clone starts from \($x), which no workflow makes and its extension (\($e)) doesn'"'"'t declare as a source: fix the name, or say it under makes.caches in the workflow that fills it" end' <<<"${flows}" || true)
   while IFS=$'\t' read -r file line; do
     [[ -n ${file} && ! -f "${root}/${line}" ]] && problems+=("${file}: its ready step's makes names ${line}, which isn't in the checkout: fix it, or add the file")
   done < <(jq -r "${NQ_JQ}"' .[] | .file as $f | (.doc // {} | nq_steps) as $s
@@ -2645,6 +2720,7 @@ nq_lint() {
     || nq_fail "jsonschema is needed to check the settings against the schema (https://github.com/sourcemeta/jsonschema)"
   nq_lint_shape "${flows}"
   nq_lint_clone_step "${flows}"
+  nq_lint_clone "${flows}"
   nq_lint_gated "${flows}"
   nq_lint_no_clone "${flows}"
   nq_lint_leaves "${flows}"
@@ -2705,7 +2781,7 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
   | {base: $base, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
    workflows: [.[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
     | ($s != [] and ($s[0] | nq_is_ready)) as $ready
-    | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_no_checkout | not),
+    | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_clone),
        clone_step: ($d | nq_clone_step | if . == null then null else {name, image: (.image // null)} end),
        steps: [$d | nq_all_steps[].name],
        trigger: ($d | nq_trigger_of),
@@ -2810,9 +2886,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
   (.doc // {}) as $d | ($d | nq_steps) as $s | .file as $f | ($d | nq_containers) as $c
   | "line\t\($f | sub("\\.ya?ml$"; "")) (\($dir)/\($f)):",
     "line\t  steps: \([$d | nq_all_steps[].name] | join(", "))",
-    (($d | nq_clone_step) as $cs
-      | "line\t  clone: \(if $cs != null then "step \($cs.name), the plugin \($cs.image // "with no image"), before ready"
-          elif ($d.skip_clone // false) == true then "none" else "Woodpecker'"'"'s" end)"),
+    "line\t  clone: \($d | nq_clone | nq_clone_text)",
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.does | strings | select(test("\\S")) | "line\t  does: \(.)" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.stage | nq_stage_list | select(. != []) | "line\t  stage: \(join(", "))" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then nq_checks

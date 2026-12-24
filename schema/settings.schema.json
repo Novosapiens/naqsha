@@ -238,9 +238,18 @@
       "enum": ["ci-changes", "own-changes", "by-hand"]
     },
     "clone": {
-      "description": "step:<name>: the workflow clones with its own program, the plugin step <name> that runs before ready. That step is the workflow's first, a plugin step (an image, settings, no commands), and the workflow sets skip_clone: true; naqsha lint fails on each other shape. The workflow has a checkout, so its needs may read it. Each reader of the ready step skips that one step first, and the map says the workflow's clone: the step's image. The plugin doesn't check it.",
-      "type": "string",
-      "pattern": "^step:[A-Za-z0-9][A-Za-z0-9_.-]*$"
+      "description": "How the workflow gets the repo. step:<name> is the short form of {by: step:<name>}. by: step:<name>: the workflow clones with its own program, the plugin step <name> that runs before ready. That step is the workflow's first, a plugin step (an image, settings, no commands), and the workflow sets skip_clone: true; naqsha lint fails on each other shape. Left out, Woodpecker's own clone gets the repo, and naqsha reads its history, lfs, submodules and merged from the workflow's clone: block (the git plugin's depth and partial, lfs, recursive, merge-pull-request), with the plugin's defaults for what it doesn't set; said here, they must be what the file does. For a clone step, which naqsha can't read, the map says them. from is the lasting copy the clone starts from: a cache a workflow makes (makes.caches), or a source the extension declares; left out, it starts from nothing. naqsha lint also fails on a clone map in a workflow with skip_clone: true and no by, and on the need history: full where the clone is shallow or partial. Said on the map; the plugin doesn't check it.",
+      "type": ["string", "object"],
+      "pattern": "^step:[A-Za-z0-9][A-Za-z0-9_.-]*$",
+      "additionalProperties": false,
+      "properties": {
+        "by": { "description": "step:<name>: the plugin step <name> before ready clones the workflow. Left out, Woodpecker's own clone does.", "type": "string", "pattern": "^step:[A-Za-z0-9][A-Za-z0-9_.-]*$" },
+        "history": { "description": "How much history the clone gets: full, the whole of it; shallow, the last commits (a depth); partial, one commit, its files fetched as they are needed.", "enum": ["full", "shallow", "partial"] },
+        "lfs": { "description": "Whether the clone runs Git LFS, which fetches the large files the repo keeps apart.", "type": "boolean" },
+        "submodules": { "description": "Whether the clone clones the repo's submodules too.", "type": "boolean" },
+        "from": { "description": "The lasting copy the clone starts from, so it fetches only what is new: a cache a workflow makes (makes.caches), or a source the extension declares. Left out, it starts from nothing.", "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+        "merged": { "description": "true: the clone checks out the change merged into its base branch; false: the branch alone.", "type": "boolean" }
+      }
     },
     "only": {
       "description": "A condition ready checks before the steps do their work: a name the extension declares under only (<extension> names), asked of it (<extension> only <name>). When it doesn't hold, ready says why, writes skip: true to the settings file (the settings' to, else .naqsha/settings.json), and passes; the steps read it and pass without their work. Its reason is at why.only. naqsha lint fails on one the extension doesn't declare, and on one with no extension to check it. As a map, by step name, each step after ready has its own condition: ready asks each condition once, writes each step's answer under skips, by step name (true when its condition doesn't hold), beside skip: false, and checks every need, as the other steps do their work; each step reads its own answer and passes without its work. A condition ready can't answer is noted, and that step does its work. Each reason is at why.only.<step>. naqsha lint fails on a step name no step after ready has, too.",
