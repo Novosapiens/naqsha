@@ -407,7 +407,7 @@ $2
   run "${NQ}" explain "${WS}/.woodpecker"
   assert_success
   assert_line '  steps: clone, ready, test'
-  assert_line '  clone: step clone, the plugin neev-clone, before ready'
+  assert_line '  clone: step clone, the plugin neev-clone, before ready, starts from nothing'
   refute_line --partial 'has no clone'
 }
 
@@ -428,14 +428,14 @@ steps:
   - {name: passed, image: bash, commands: [echo ok]}'
   run "${NQ}" explain "${WS}/.woodpecker"
   assert_success
-  assert_line '  clone: step clone, the plugin neev-clone, before ready'
-  assert_line "  clone: Woodpecker's"
+  assert_line '  clone: step clone, the plugin neev-clone, before ready, starts from nothing'
+  assert_line "  clone: Woodpecker's, one commit (partial), Git LFS, submodules, starts from nothing, the branch alone"
   assert_line '  clone: none'
-  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | [.workflow, .clone, .clone_step, .ready.before]"' _ "${NQ}" "${WS}/.woodpecker"
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | [.workflow, .clone.by, .clone_step, .ready.before]"' _ "${NQ}" "${WS}/.woodpecker"
   assert_success
-  assert_output '["gate",false,null,["passed"]]
-["own",true,{"name":"clone","image":"neev-clone"},["test"]]
-["plain",true,null,["a"]]'
+  assert_output '["gate",null,null,["passed"]]
+["own","step:clone",{"name":"clone","image":"neev-clone"},["test"]]
+["plain","woodpecker",null,["a"]]'
 }
 
 # bats test_tags=issue:75
@@ -510,6 +510,180 @@ steps:
   run "${NQ}" lint "${WS}/.woodpecker"
   assert_failure 1
   assert_line --regexp '^gate\.yml: has no ready step first: .*clone: step:<name>\)$'
+}
+
+# mirror: a workflow that fills the cache repo-mirror, a lasting copy of the repo, and cleans it.
+mirror() {
+  workflow mirror 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Keeps a copy of the repo for the clones to start from.
+      leaves: []
+      cleans: [repo-mirror]
+      makes: {caches: {repo-mirror: {note: A bare clone on the agent.}}}
+      why: {cleans: {repo-mirror: it drops the old copy before it fetches again.}}
+  - {name: fetch, image: bash, commands: [git fetch]}'
+}
+
+# bats test_tags=issue:80
+@test "clone: explain shows each workflow's clone, read from its clone: block, the git plugin's defaults without one, a clone step's from its map, or none" {
+  workflow block 'clone:
+  - name: git
+    image: woodpeckerci/plugin-git:2.6
+    settings: {partial: false, depth: 50, lfs: false, recursive: false, merge-pull-request: true}
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow plain 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow full 'clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings: {partial: false}
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: []}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow own 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs it.
+      leaves: []
+      clone: {by: "step:clone", history: full, lfs: false, submodules: true, from: repo-mirror, merged: true}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow gate 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Passes., leaves: []}
+  - {name: passed, image: bash, commands: [echo ok]}'
+  mirror
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line "  clone: Woodpecker's, shallow history, no Git LFS, no submodules, starts from nothing, the change merged into its base"
+  assert_line "  clone: Woodpecker's, one commit (partial), Git LFS, submodules, starts from nothing, the branch alone"
+  assert_line "  clone: Woodpecker's, the whole history, Git LFS, submodules, starts from nothing, the branch alone"
+  assert_line '  clone: step clone, the plugin neev-clone, before ready, the whole history, no Git LFS, submodules, starts from repo-mirror, the change merged into its base'
+  assert_line '  clone: none'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | select(.workflow != \"mirror\") | [.workflow, .clone]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_success
+  assert_output '["block",{"by":"woodpecker","image":"woodpeckerci/plugin-git:2.6","history":"shallow","lfs":false,"submodules":false,"from":null,"merged":true}]
+["full",{"by":"woodpecker","image":"woodpeckerci/plugin-git","history":"full","lfs":true,"submodules":true,"from":null,"merged":false}]
+["gate",null]
+["own",{"by":"step:clone","image":"neev-clone","history":"full","lfs":false,"submodules":true,"from":"repo-mirror","merged":true}]
+["plain",{"by":"woodpecker","image":null,"history":"partial","lfs":true,"submodules":true,"from":null,"merged":false}]'
+}
+
+# bats test_tags=issue:80
+@test "clone: the schema takes clone as a map with by, history, lfs, submodules, from and merged, and still takes step:<name>" {
+  run "${NQ}" schema
+  run jq -c '.properties.clone | [.type, (.properties | keys), .pattern]' <<<"${output}"
+  assert_output '[["string","object"],["by","from","history","lfs","merged","submodules"],"^step:[A-Za-z0-9][A-Za-z0-9_.-]*$"]'
+  mirror
+  workflow block 'clone:
+  - name: git
+    image: woodpeckerci/plugin-git:2.6
+    settings: {partial: false, depth: 50, lfs: false, recursive: false, merge-pull-request: true}
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Runs it.
+      leaves: []
+      clone: {history: shallow, lfs: false, submodules: false, merged: true, from: repo-mirror}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow short 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: "step:clone"}
+  - {name: a, image: bash, commands: [echo a]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  assert_line 'naqsha lint: 3 ready steps, all as the schema says'
+  # A key the map doesn't know fails.
+  workflow odd 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: {depth: 1}}
+  - {name: a, image: bash, commands: [echo a]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --regexp "^odd\.yml: the ready step's settings aren't what the schema allows"
+}
+
+# bats test_tags=issue:80
+@test "clone: the plugin reads a clone map Woodpecker hands it as JSON, and checks nothing of it" {
+  plugin '{"clone": {"by": "step:clone", "history": "full", "lfs": false}, "files": [".bazelrc"]}'
+  assert_success
+  assert_line 'ready: file .bazelrc: in the checkout'
+  refute_output --partial "doesn't know"
+}
+
+# bats test_tags=issue:80
+@test "clone: lint fails on what the map says of Woodpecker's clone that its file doesn't do, a from no workflow makes, a clone map with no clone, and history: full on a shallow clone" {
+  workflow says 'clone:
+  - name: git
+    image: woodpeckerci/plugin-git:2.6
+    settings: {lfs: false}
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: {history: full, lfs: true, submodules: true, merged: true}}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow far 'steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Runs it., leaves: [], clone: {from: repo-mirror}}
+  - {name: a, image: bash, commands: [echo a]}'
+  workflow gate 'skip_clone: true
+steps:
+  - name: ready
+    image: naqsha
+    settings: {does: Passes., leaves: [], clone: {lfs: false}}
+  - {name: passed, image: bash, commands: [echo ok]}'
+  workflow deep 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Compares the change with main.
+      leaves: []
+      history: full
+      why: {history: it compares the change with main.}
+  - {name: a, image: bash, commands: [git log main]}'
+  workflow cut 'skip_clone: true
+steps:
+  - {name: clone, image: neev-clone}
+  - name: ready
+    image: naqsha
+    settings:
+      does: Compares the change with main.
+      leaves: []
+      clone: {by: "step:clone", history: shallow}
+      history: full
+      why: {history: it compares the change with main.}
+  - {name: a, image: bash, commands: [git log main]}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "says.yml: its ready step's clone says history: full, but Woodpecker's clone gets partial (its clone: block's partial and depth, or the git plugin's default): say partial, or change the clone: block"
+  assert_line "says.yml: its ready step's clone says lfs: true, but Woodpecker's clone gets false (its clone: block's lfs, or the git plugin's default): say false, or change the clone: block"
+  assert_line "says.yml: its ready step's clone says merged: true, but Woodpecker's clone gets false (its clone: block's merge-pull-request, or the git plugin's default): say false, or change the clone: block"
+  refute_line --partial "says submodules"
+  assert_line "far.yml: its ready step's clone starts from repo-mirror, which no workflow makes: say it under makes.caches in the workflow that fills it, or fix clone's from"
+  assert_line "gate.yml: has no clone (skip_clone: true), but its ready step's clone says how it clones: take clone off, or name the step that clones (by: step:<name>)"
+  assert_line "deep.yml: its ready step needs history: full, but Woodpecker's clone gets one commit (partial, the git plugin's default): set partial: false and no depth in the workflow's clone: block, or take history off"
+  assert_line "cut.yml: its ready step needs history: full, but its clone step clone gets a shallow history, as its clone says: clone the whole history and say history: full under clone, or take history off"
 }
 
 @test "lint fails on a setting the schema doesn't know, naming its workflow" {
@@ -614,7 +788,7 @@ steps:
 ["test"]
 {"bazel":".bazelrc"}
 {"GH_TOKEN":{"from_secret":"gh_token"},"RAW":"set in the file"}
-[false,null]'
+[null,null]'
 }
 
 @test "agents prints what to tell a repo's coding agents: read the map, change it first, lint" {

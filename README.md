@@ -151,13 +151,76 @@ steps:
 The clone step goes there and not in a `clone:` section because Woodpecker's local backend runs its own clone for any step in that section, whatever image it names.
 The workflow has a checkout, so its needs may read it, as in a workflow with Woodpecker's clone.
 Each reader of the `ready` step (`lint`, `explain`, `paths`) skips that one clone step first.
-The map says each workflow's clone: the clone step and its image, `Woodpecker's`, or `none`.
-In `explain --json`, `clone` is whether the workflow has a checkout, and `clone_step` is `{name, image}` for a clone step, else `null`.
+The map says each workflow's clone: the clone step and its image, `Woodpecker's`, or `none` (see [How a workflow gets the repo](#how-a-workflow-gets-the-repo)).
+In `explain --json`, `clone_step` is `{name, image}` for a clone step, else `null`.
 
 `naqsha lint` fails on a `clone` that names no step, or a step that isn't the first one, right before `ready`.
 It fails on a clone step with commands or an entrypoint, or with no image: a clone step is a plugin step, whose image is the program that clones.
 It fails on a clone step in a workflow without `skip_clone: true`, which Woodpecker would clone too.
 In a workflow where a step has `depends_on`, it fails when `ready` doesn't list the clone step in its `depends_on`, as `ready` would run before the checkout is there.
+
+## How a workflow gets the repo
+
+Getting the repo is often the first cost of a workflow, paid once each run.
+The `ready` step's `clone` setting says how the workflow gets it, as a map:
+
+| Key | What it says |
+| --- | --- |
+| `by` | `step:<name>`: the [clone step](#a-workflow-that-clones-with-its-own-program) `<name>` clones; left out, Woodpecker's own clone does |
+| `history` | `full`, the whole history; `shallow`, the last commits (a depth); `partial`, one commit, its files fetched as they are needed |
+| `lfs` | Whether it runs Git LFS, which fetches the large files the repo keeps apart |
+| `submodules` | Whether it clones the repo's submodules too |
+| `from` | The lasting copy it starts from, so it fetches only what is new: a cache a workflow [makes](#files-and-caches-a-workflow-makes) (`makes.caches`), or a source the extension [declares](#the-names-it-knows); left out, it starts from nothing |
+| `merged` | `true`: it checks out the change merged into its base branch; `false`: the branch alone |
+
+`clone: step:<name>` is the short form of `clone: {by: step:<name>}`.
+
+Woodpecker's own clone is the plugin [`woodpeckerci/plugin-git`](https://github.com/woodpecker-ci/plugin-git), and a workflow's `clone:` block sets it.
+Naqsha reads that block: `history` from its `partial` and `depth`, `lfs` from `lfs`, `submodules` from `recursive`, and `merged` from `merge-pull-request`.
+For what the block doesn't set, it takes the plugin's defaults: one commit (`partial`), Git LFS, the submodules, and the branch alone.
+So a workflow with no `clone:` block, as in Woodpecker's own repo, clones that way.
+The map needs only `from` for Woodpecker's clone, as the file says the rest.
+A clone step is a program Naqsha can't read, so for one the map says each key.
+
+A public project's clone, with the whole history and no LFS, from a copy kept on the agent:
+
+```yaml
+clone:
+  - name: git
+    image: woodpeckerci/plugin-git:2.6
+    settings: {partial: false, lfs: false}
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Compares the change with main.
+      leaves: []
+      history: full
+      clone: {from: repo-mirror}
+      why:
+        history: the steps compare the change with main.
+  - name: diff
+    image: bash
+    commands: [git diff main...HEAD]
+```
+
+`naqsha explain` prints one line for each workflow: who clones, how much history, LFS or not, submodules or not, what it starts from, merged or not.
+
+```text
+  clone: Woodpecker's, the whole history, no Git LFS, submodules, starts from repo-mirror, the branch alone
+```
+
+A workflow with no clone says `clone: none`.
+In `explain --json`, `clone` is `{by, image, history, lfs, submodules, from, merged}`, with `by` `woodpecker` or `step:<name>`, and `null` for a key a clone step's map doesn't say; it is `null` for a workflow with no clone.
+
+`naqsha lint` fails on:
+
+- a `history`, `lfs`, `submodules` or `merged` that the map says for Woodpecker's clone and that isn't what its `clone:` block does;
+- a `from` that no workflow makes and the extension doesn't declare;
+- a `clone` map in a workflow with `skip_clone: true` and no `by: step:<name>`;
+- the need `history: full` in a workflow whose clone is shallow or partial.
+
+The plugin checks nothing of `clone`.
 
 ## CI a program writes
 
