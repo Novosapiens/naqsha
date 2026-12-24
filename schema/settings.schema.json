@@ -233,6 +233,13 @@
         }
       }
     },
+    "exceptions": {
+      "description": "The practices (naqsha practices) this workflow breaks on purpose, each by the practice's name, with the reason: a plain sentence. A practice it breaks with a reason isn't a finding: naqsha practices says it is excused, with the reason, and naqsha lint doesn't warn of it. naqsha lint fails on an exception with no reason, and on a name that is no practice it knows. Said on the map; the plugin doesn't check it.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+      "additionalProperties": { "type": ["string", "null"] }
+    },
     "trigger": {
       "description": "Where the workflow's when gets its file list (path.include) for a push or pull request. ci-changes: it runs only when a change touches the CI process: the list is what naqsha paths prints. own-changes: it runs only when a change touches a file its own needs name (its workflow file, files, configs, settings, makes, rules, runs, its steps' commands, its extension): the list is what naqsha paths <workflow> prints. For both, naqsha paths --write sets it and naqsha lint fails when it isn't. by-hand: the list is written by hand, as a choice; naqsha lint warns on a hand-written list only in a workflow with no trigger. Its other events (a cron, say) run it as they are. The plugin doesn't check it.",
       "enum": ["ci-changes", "own-changes", "by-hand"]

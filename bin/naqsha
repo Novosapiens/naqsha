@@ -131,6 +131,10 @@ NQ_GH_TOKEN=${GITHUB_TOKEN:-}
 NQ_QUEUE_SECONDS=${NAQSHA_QUEUE_SECONDS:-3600}
 # The time now, in seconds since 1970: NAQSHA_NOW (for a test), else the clock's.
 NQ_NOW=${NAQSHA_NOW:-}
+# For the practices that read what ran: a check is slow when the median of its times is this many
+# seconds or more, and a practice judges a check only from this many runs that say what it needs.
+NQ_SLOW_SECONDS=${NAQSHA_SLOW_SECONDS:-300}
+NQ_LEAST_RUNS=${NAQSHA_LEAST_RUNS:-5}
 
 # What is missing, one "<need>: <why>" each, and whether the need being checked is a hint.
 NQ_MISSING=()
@@ -290,6 +294,18 @@ NQ_JQ='
         lfs: $m.lfs, submodules: $m.submodules, from: ($m.from // null), merged: $m.merged}
       elif (.skip_clone // false) == true then null
       else {by: "woodpecker"} + nq_wp_clone + {from: ($m.from // null)} | {by, image, history, lfs, submodules, from, merged} end;
+  # nq_clone_defaults: of a workflow cloned by Woodpecker'"'"'s git plugin, the keys of its clone
+  # (nq_clone) that are the plugin'"'"'s defaults, as its clone: block doesn'"'"'t set them; [] for
+  # another clone: block; null for a clone step, or no clone.
+  def nq_clone_defaults: if nq_clone_step != null or (.skip_clone // false) == true then null else
+    ([.clone // null | if type == "array" then .[0] elif type == "object" then (to_entries | .[0].value) else null end
+      | objects][0]) as $c
+    | if $c != null and (($c.image // "plugin-git") | nq_image_name) != "plugin-git" then [] else
+        ([$c.settings // {} | objects][0] // {}) as $p
+        | [(if ($p | has("partial") or has("depth")) then empty else "history" end),
+           (if $p | has("lfs") then empty else "lfs" end),
+           (if $p | has("recursive") then empty else "submodules" end),
+           (if ($p | has("merge-pull-request") or has("merge_pull_request")) then empty else "merged" end)] end end;
   # nq_clone_text: a clone (nq_clone) as the map says it.
   def nq_clone_text: if . == null then "none" else
     [(if .by == "woodpecker" then "Woodpecker'"'"'s\(if .image != null and .history == null then ", the clone: block'"'"'s \(.image), which naqsha can'"'"'t read" else "" end)"
@@ -409,7 +425,7 @@ NQ_JQ='
   # moves (latest, next, nightly, edge).
   def nq_fixed_ref: test("@") or ((split("/") | last | split(":")) as $t
     | ($t | length) > 1 and ($t[-1] | IN("latest", "next", "nightly", "edge") | not));
-  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .once)
+  def nq_theirs: del(.configs, .files, .history, .machine, .options, .programs, .takes, .extension, .placeholder, .secrets, .settings, .limits, .hints, .does, .why, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .once, .exceptions)
     | if .services then .services |= map(select(nq_bare)) else . end
     | if .images then .images |= map(select(nq_bare)) else . end
     | if (.reaches | type) == "object" then .reaches |= with_entries(select(.key | nq_reach_kind == "other")) else . end
@@ -434,7 +450,7 @@ NQ_JQ='
       elif type == "object" then keys[] | [$k, .]
       elif type == "array" then .[] | [$k, (if $k == "services" then nq_service_key else tostring end)]
       else [$k] end;
-  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .hints) | nq_kind_paths),
+  def nq_need_paths: (del(.does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .exceptions, .hints) | nq_kind_paths),
     (.hints // {} | nq_kind_paths | ["hints"] + .);
   def nq_path_name: (.[0] | tostring) + (.[1:] | map(if type == "number" then "[\(.)]" elif test("^[A-Za-z_][A-Za-z0-9_-]*$") then "." + . else "[\(tojson)]" end) | join(""));
   def nq_why($p): (try (.why // {} | getpath($p)) catch null) | if type == "string" and test("\\S") then . else null end;
@@ -1658,6 +1674,21 @@ nq_touches() {
   return 1
 }
 
+# NQ_RAN_LINE_JQ: nq_ran_extra, a ran line's fields after the check's name ([string]) as {text,
+# seconds, cache, result}: a field seconds=<n> (how long the check took), cache=hit or cache=miss
+# (whether it used a cached result) or result=pass or result=fail (whether it found nothing) is
+# read as that, and the others are text, what it ran on. Each is optional, so an old line is all
+# text.
+NQ_RAN_LINE_JQ='
+  def nq_ran_extra: reduce .[] as $f ({text: [], seconds: null, cache: null, result: null};
+    ($f | gsub("^\\s+|\\s+$"; "")) as $t
+    | if ($t | test("^seconds=[0-9]+(\\.[0-9]+)?$")) then .seconds = ($t | ltrimstr("seconds=") | tonumber)
+      elif ($t | test("^cache=(hit|miss)$")) then .cache = ($t | ltrimstr("cache="))
+      elif ($t | test("^result=(pass|fail)$")) then .result = ($t | ltrimstr("result="))
+      else .text += [$f] end);
+  def nq_ran_said: [(.seconds | numbers | "\(.) s"), (.cache | strings | "cache \(.)"), (.result | strings | "result \(.)")]
+    | if . == [] then "" else " (\(join(", ")))" end;'
+
 # NQ_RAN_JQ: the steps' report (the input, as one string) against the map's checks ($all, by name;
 # $step, the one step whose checks count, or "" for every step's), as lines of <kind><TAB><text>:
 #   bad      a line of the report that isn't ran or skipped, then a tab and a check's name
@@ -1667,7 +1698,7 @@ nq_touches() {
 #            neither ran nor was said to be skipped; a skipped line with no reason says nothing
 #   note     one said to be skipped that isn't on the map
 # A line with only spaces is passed over. With a bad line, only the bad lines are printed.
-NQ_RAN_JQ='
+NQ_RAN_JQ="${NQ_RAN_LINE_JQ}"'
   def cut: if length > 2000 then .[0:2000] + "..." else . end;
   def trim: gsub("^\\s+|\\s+$"; "");
   . as $said
@@ -1681,10 +1712,12 @@ NQ_RAN_JQ='
       $bad[] | "bad\tline \(.n) isn'"'"'t ran or skipped, then a tab and a check'"'"'s name: \(.f | join(" ") | trim | .[0:120])"
     else
       (reduce ($lines[] | select(.f[0] == "ran")) as $l ({};
-        .[$l.f[1]] = (.[$l.f[1]] // "" | if . != "" then . else ($l.f[2:] | join(" ") | trim) end))) as $ran
+        ($l.f[2:] | nq_ran_extra) as $x
+        | .[$l.f[1]] = (.[$l.f[1]] // "" | if . != "" then . else (($x.text | join(" ") | trim) as $t
+            | if $t == "" then ($x | nq_ran_said) else " on \($t | cut)\($x | nq_ran_said)" end) end))) as $ran
       | (reduce ($lines[] | select(.f[0] == "skipped")) as $l ({}; .[$l.f[1]] = ($l.f[2:] | join(" ") | trim))) as $skipped
       | ($mine | keys[] | . as $c
-          | if $ran | has($c) then "ran\t\($c) ran\(if $ran[$c] != "" then " on \($ran[$c] | cut)" else "" end)"
+          | if $ran | has($c) then "ran\t\($c) ran\($ran[$c])"
             elif ($skipped[$c] // "") != "" then "skipped\t\($c) was skipped: \($skipped[$c] | cut)"
             elif $skipped | has($c) then "differ\t\($c) is \($there), and was said to be skipped with no reason: say why, after its name and a tab"
             else "differ\t\($c) is \($there), but neither ran nor was said to be skipped: run it, say it was skipped and why, or take it off the ready step'"'"'s checks" end),
@@ -2797,17 +2830,50 @@ nq_base() {
   printf '%s/blob/HEAD/\n' "${url}"
 }
 
+# nq_repo <root>: the repo's name on GitHub (<owner>/<name>), from the origin remote, as JSON;
+# null when it has none there.
+nq_repo() {
+  local url
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || { echo null; return 0; }
+  url=${url%.git}
+  case ${url} in
+    git@github.com:*) url=${url#git@github.com:} ;;
+    https://github.com/*) url=${url#https://github.com/} ;;
+    *) echo null; return 0 ;;
+  esac
+  jq -n --arg r "${url}" '$r'
+}
+
+# nq_lfs_files <root>: whether the repo keeps files in Git LFS, as JSON: true when a .gitattributes
+# file (at the root, or one git tracks anywhere) sends a path to the lfs filter, false when none
+# does; null when <root> is no git repo and has no .gitattributes.
+nq_lfs_files() {
+  local root=$1 list f
+  if ! list=$(git -C "${root}" ls-files -- .gitattributes '*/.gitattributes' 2>/dev/null); then
+    [[ -f "${root}/.gitattributes" ]] || { echo null; return 0; }
+    list=""
+  fi
+  list+=$'\n.gitattributes'
+  while IFS= read -r f; do
+    [[ -n ${f} && -f "${root}/${f}" ]] || continue
+    if grep -q 'filter=lfs' "${root}/${f}" 2>/dev/null; then echo true; return 0; fi
+  done <<<"${list}"
+  echo false
+}
+
 # NQ_EXPLAIN_JQ: one workflow's lines, given its {file, doc}, the folder's name ($dir) and the
 # links' base ($base); the extension's lines come after, marked "ext\t<{needs, hints}>".
-# NQ_EXPLAIN_JSON_JQ: the map as one JSON object, given the files, the folder's name ($dir) and the
-# links' base ($base). A secret written into the file as a value is said only to be set there. A
+# NQ_EXPLAIN_JSON_JQ: the map as one JSON object, given the files, the folder's name ($dir), the
+# links' base ($base), the repo's name ($repo, null when it isn't known) and whether the repo has
+# Git LFS files ($lfs, null when it isn't known). A secret written into the file as a value is said only to be set there. A
 # ready step's does is said, and each of its needs with its reason (null when it has none).
 NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
   nq_things as $things | nq_takers as $takers
-  | {base: $base, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
+  | {base: $base, repo: $repo, lfs_files: $lfs, unreadable: [.[] | select(.unreadable) | "\($dir)/\(.file)"],
    workflows: [.[] | select(.unreadable | not) | .file as $f | (.doc // {}) as $d | ($d | nq_steps) as $s
     | ($s != [] and ($s[0] | nq_is_ready)) as $ready
     | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_clone),
+       clone_defaults: ($d | nq_clone_defaults),
        clone_step: ($d | nq_clone_step | if . == null then null else {name, image: (.image // null)} end),
        steps: [$d | nq_all_steps[].name],
        trigger: ($d | nq_trigger_of),
@@ -2898,7 +2964,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
         | "takes \($x): \(if . == null then (said($r; "sources"; $x) | if . == "" then "made by no workflow on the map" else ltrimstr(": ") end)
             elif .file == $f then "the \(.kind) this workflow makes\(if (.spec.step | type) == "string" then ", written by step \(.spec.step)" else "" end)"
             else "the \(.kind) \(.workflow) makes" end)\($w)\(because($r; $at + ["takes", $x]))"),
-      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .once, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage)
+      (($n | del(.reaches, .keeps, .takes, .configs, .options, .files, .programs, .once, .history, .machine, .secrets, .settings, .limits, .hints, .does, .why, .extension, .placeholder, .trigger, .clone, .runs, .moves, .makes, .rules, .checks, .stage, .exceptions)
         | if .services then .services |= map(select(nq_bare)) else . end
         | if .images then .images |= map(select(nq_bare)) else . end) as $o
       | ($o | nq_kind_paths) as $p
@@ -2933,6 +2999,9 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
            if .sends == "missing" then "only what it lacks" else "all of it, each run" end)" else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.rules // [] | arrays | .[] | objects
        | "line\t  rule: \(.rule) — \(if .by == "none" then "kept by nothing: only said" else "kept by \(link(.by | nq_hop.file))\(.by | nq_hop.name // "" | if . != "" then ": \(.)" else "" end)" end)"
+     else empty end),
+    (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.exceptions // {} | objects | to_entries[]
+       | "line\t  breaks the practice \(.key) on purpose\(.value | strings | select(test("\\S")) | " — \(.)")"
      else empty end),
     (if $s != [] and ($s[0] | nq_is_ready) then $s[0].settings.makes.images // {} | objects | to_entries[]
        | .value as $m
@@ -3090,7 +3159,8 @@ nq_explain() {
   fi
   nq_names_all "${root}" "${flows}"
   if ${json}; then
-    jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
+    jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" \
+      --argjson repo "$(nq_repo "${root}")" --argjson lfs "$(nq_lfs_files "${root}")" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
     return "${rc}"
   fi
   made=$(jq -c "${NQ_JQ}"' {things: nq_things, takers: nq_takers}' <<<"${flows}") || return
@@ -3109,6 +3179,365 @@ nq_explain() {
   return "${rc}"
 }
 
+# Practices (docs/adr/108-practices-and-their-exceptions.md). A practice is {name, says, cost,
+# reads, rule}: a name that stays the same in every project, one sentence, the kind of cost it is
+# about (README, "What a run's work costs"), the settings and report fields it reads, and its rule,
+# a jq program. The rule's input is {maps, runs, limits}:
+#   maps    each repo's map, as explain --json prints it, with repo its name
+#   runs    each ran line of the reports given, placed on its workflow: {repo, workflow, check,
+#           seconds, cache, result}, each of the last three null when the line doesn't say it
+#   limits  {slow_seconds, least_runs} (NQ_SLOW_SECONDS, NQ_LEAST_RUNS)
+# It prints a result for each thing it judges: {verdict, repo, workflow, step, what}, verdict keeps,
+# breaks or unjudged. A break has like, the other side ({repo, workflow, step, what}, or null when
+# the maps have none), and change, the setting to change; an unjudged one has why, what the map
+# doesn't say. NQ_PRACTICE_JQ holds the definitions the rules share, after NQ_JQ's.
+NQ_PRACTICE_JQ='
+  def nq_pr_flows: .maps[] | .repo as $r | .lfs_files as $l | .workflows[] | . + {repo: $r, lfs_files: $l};
+  def nq_pr_set: .ready.settings // {} | objects;
+  # nq_pr_programs: of a workflow, each program on its list, at the top or under hints.
+  def nq_pr_programs: . as $w | nq_pr_set | (., .hints // {}) | objects | .programs // {} | objects | to_entries[]
+    | select(.value | type == "object")
+    | {repo: $w.repo, workflow: $w.workflow, program: .key, from: .value.from, steps: .value.steps,
+       step: (.value.steps | if type == "array" then .[0] // null else null end)};
+  def nq_pr_once: [nq_pr_set | (., .hints // {}) | objects | .once // [] | arrays | .[] | strings];
+  # nq_pr_checks: every check on the maps, with the stages it runs at: its own, else its workflow'"'"'s.
+  def nq_pr_checks: [nq_pr_flows | . as $w | nq_pr_set | .stage as $ws | .checks // {} | objects | to_entries[]
+    | select(.value | type == "object") | .value as $v
+    | {repo: $w.repo, workflow: $w.workflow, check: .key, step: $v.step, tool: $v.tool, files: $v.files,
+       again: $v.again, reuses: $v.reuses, stages: (($v.stage // $ws) | nq_stage_list)}];
+  def nq_pr_at($s): any(.stages[]; . == $s);
+  # nq_pr_near($x): of a list of sides, the first in the repo of $x, else the first.
+  def nq_pr_near($x): (map(select(.repo == $x.repo)) + map(select(.repo != $x.repo))) | .[0];
+  def nq_pr_side: {repo, workflow, step: (.step // null)};
+  def nq_pr_is($v): nq_pr_side + {verdict: $v};
+  def nq_pr_overlap($x; $y): $x == $y or $x == "every" or $y == "every" or ([$x, $y] | sort) == ["changed", "reached"];'
+
+# programs-from-an-image: a program downloaded while the steps run, which an image on the maps holds
+# (a program from that image, or one its makes.images holds).
+NQ_PRACTICE_PROGRAMS_JQ='
+  [nq_pr_flows | nq_pr_programs] as $p
+  | ([$p[] | select(.from | strings | startswith("image:")) | . + {image: (.from | ltrimstr("image:"))}]
+     + [nq_pr_flows | . as $w | nq_pr_set | .makes.images // {} | objects | to_entries[] | .key as $i
+        | .value | objects | .holds // {} | objects | keys[]
+        | {repo: $w.repo, workflow: $w.workflow, step: null, program: ., image: $i}]) as $held
+  | $p[] | . as $x | select(.from | type == "string")
+  | if (.from | startswith("https://")) then
+      ([$held[] | select(.program == $x.program)] | nq_pr_near($x)) as $k
+      | if $k == null then nq_pr_is("keeps") + {what: "program \(.program) is downloaded, and no image on the maps holds it"}
+        else nq_pr_is("breaks") + {what: "program \(.program) is downloaded from \(.from) while the steps run",
+          like: ($k | nq_pr_side + {what: "gets \(.program) from the image \(.image)"}),
+          change: "programs.\(.program).from: image:\($k.image), with the step started from that image"} end
+    elif (.from | startswith("image:")) then nq_pr_is("keeps") + {what: "program \(.program) comes from the image \(.from | ltrimstr("image:"))"}
+    else empty end'
+
+# changed-files-on-a-pull-request: a check that gets every file on a pull request, where a check of
+# the same tool gets the changed files (or reached).
+NQ_PRACTICE_FILES_JQ='
+  nq_pr_checks as $c
+  | def narrow: .files == "changed" or .files == "reached";
+    $c[] | . as $x
+    | if narrow and nq_pr_at("pull-request") then nq_pr_is("keeps") + {what: "check \(.check) gets the \(.files) files on a pull request"}
+      elif .files != "every" then empty
+      else ([$c[] | select(.tool == $x.tool and narrow and nq_pr_at("pull-request"))] | nq_pr_near($x)) as $k
+        | if .stages == [] then
+            (if $k == null then empty else nq_pr_is("unjudged") + {what: "check \(.check) gets every file",
+              why: "neither it nor its workflow says a stage, so whether it runs on a pull request is not known"} end)
+          elif nq_pr_at("pull-request") | not then empty
+          elif $k == null then nq_pr_is("keeps") + {what: "check \(.check) gets every file on a pull request, and no check of \(.tool) on the maps gets fewer"}
+          else nq_pr_is("breaks") + {what: "check \(.check) gets every file on a pull request",
+            like: ($k | nq_pr_side + {what: "check \(.check) of the same tool, \(.tool), gets the \(.files) files"}),
+            change: "checks.\(.check).files: \($k.files), with when.every-files-when for the files that change what it finds"} end
+      end'
+
+# passed-files-not-checked-again: a check after the merge that runs a tool again on files a pull
+# request's check of that tool, in the same repo, already passed, and says no again.
+NQ_PRACTICE_AGAIN_JQ='
+  nq_pr_checks as $c
+  | $c[] | . as $x | select(nq_pr_at("after-merge") and (nq_pr_at("pull-request") | not))
+  | ([$c[] | select(.repo == $x.repo and .tool == $x.tool and nq_pr_at("pull-request") and nq_pr_overlap(.files; $x.files))] | .[0]) as $k
+  | ([$c[] | select(.repo == $x.repo and .tool == $x.tool and .stages == [])] | .[0]) as $u
+  | if $k != null and .again != null then nq_pr_is("keeps") + {what: "check \(.check) runs again after the merge, as its again says: \(.again)"}
+    elif $k != null then nq_pr_is("breaks") + {what: "check \(.check) runs \(.tool) again after the merge, on files a pull request already passed",
+      like: ($k | nq_pr_side + {what: "check \(.check) passed the \(.files) files on the pull request"}),
+      change: "take check \(.check) off after-merge (its stage), or say under checks.\(.check).again why it runs again"}
+    elif $u != null then nq_pr_is("unjudged") + {what: "check \(.check) runs after the merge",
+      why: "check \($u.check) in \($u.workflow) runs the same tool and says no stage"}
+    else nq_pr_is("keeps") + {what: "check \(.check) runs after the merge, on files no pull request passed"} end'
+
+# git-lfs-only-with-lfs-files: a clone that runs Git LFS, as the map says, in a repo that keeps no
+# file in it. Woodpecker'"'"'s clone with LFS only by the git plugin'"'"'s default can'"'"'t be judged.
+NQ_PRACTICE_LFS_JQ='
+  [nq_pr_flows | select(.clone != null)] as $w
+  | $w[] | . as $x | .clone as $c
+  | if $c.lfs == false then nq_pr_is("keeps") + {what: "its clone runs no Git LFS"}
+    elif $c.lfs == null then nq_pr_is("unjudged") + {what: "its clone",
+      why: (if $c.by == "woodpecker" then "its clone: block runs \($c.image), which naqsha cannot read" else "the clone setting of its ready step does not say lfs" end)}
+    elif .lfs_files == null then nq_pr_is("unjudged") + {what: "its clone runs Git LFS", why: "the map does not say whether the repo keeps files in Git LFS"}
+    elif .lfs_files then nq_pr_is("keeps") + {what: "its clone runs Git LFS, and the repo keeps files in it"}
+    elif $c.by == "woodpecker" and any(.clone_defaults // [] | .[]; . == "lfs") then nq_pr_is("unjudged") + {what: "its clone runs Git LFS",
+      why: "only by the default of the git plugin, as its clone: block does not set lfs"}
+    else ([$w[] | select(.clone.lfs == false)] | nq_pr_near($x)) as $k
+      | nq_pr_is("breaks") + {what: "its clone runs Git LFS, and the repo keeps no file in it",
+        like: ($k | if . == null then null else nq_pr_side + {what: "clones with no Git LFS"} end),
+        change: (if $c.by == "woodpecker" then "lfs: false in its clone: block" else "clone.lfs: false, with step \($c.by | ltrimstr("step:")) cloning without Git LFS" end)} end'
+
+# started-once: a program each of several steps starts, which another workflow starts once a run.
+NQ_PRACTICE_ONCE_JQ='
+  [nq_pr_flows | . as $w | nq_pr_once[] | {repo: $w.repo, workflow: $w.workflow, step: null, program: .}] as $once
+  | nq_pr_flows | nq_pr_once as $mine | nq_pr_programs | . as $x
+  | ([$once[] | select(.program == $x.program and (.repo != $x.repo or .workflow != $x.workflow))] | nq_pr_near($x)) as $k
+  | if any($mine[]; . == $x.program) then nq_pr_is("keeps") + {what: "the steps of one run start \(.program) once"}
+    elif $k == null then empty
+    elif (.steps | type) != "array" then nq_pr_is("unjudged") + {what: "program \(.program)", why: "its entry under programs does not say the steps that run it"}
+    elif (.steps | length) < 2 then nq_pr_is("keeps") + {what: "one step starts \(.program)"}
+    else nq_pr_is("breaks") + {what: "program \(.program) is started by each of the steps \(.steps | join(", "))",
+      like: ($k | nq_pr_side + {what: "starts \(.program) once a run"}),
+      change: "once: [\(.program)], with one step running the checks that need it"} end'
+
+# slow-checks-off-pull-requests: a check on each pull request that is slow (its median time is
+# slow_seconds or more) and seldom fails (in at most one run of 20), from least_runs runs or more.
+NQ_PRACTICE_SLOW_JQ='
+  .limits as $l | .runs as $runs | nq_pr_checks as $c
+  | $c[] | . as $x | select(nq_pr_at("pull-request"))
+  | [$runs[] | select(.repo == $x.repo and .workflow == $x.workflow and .check == $x.check and .seconds != null and .result != null)] as $r
+  | if ($r | length) < $l.least_runs then nq_pr_is("unjudged") + {what: "check \(.check) runs on each pull request",
+      why: "\($r | length) runs say its time and result, and judging it takes \($l.least_runs)"}
+    else ([$r[].seconds] | sort | .[length / 2 | floor]) as $m | ([$r[] | select(.result == "fail")] | length) as $n
+      | if $m >= $l.slow_seconds and $n * 20 <= ($r | length) then
+          ([$c[] | select(.tool == $x.tool and nq_pr_at("merge-queue") and (nq_pr_at("pull-request") | not))] | nq_pr_near($x)) as $k
+          | nq_pr_is("breaks") + {what: "check \(.check) takes \($m) s (the median of \($r | length) runs), failed in \($n) of them, and runs on each pull request",
+            like: ($k | if . == null then null else nq_pr_side + {what: "check \(.check) runs \(.tool) only in the merge queue"} end),
+            change: "checks.\(.check).stage: merge-queue (with merge-queue in its workflow stage), so it runs once, before the merge"}
+        else nq_pr_is("keeps") + {what: "check \(.check) takes \($m) s (the median of \($r | length) runs), and failed in \($n) of them"} end
+    end'
+
+# caches-that-hit: a check that reuses a cache and found no result in it on most runs, from
+# least_runs runs or more that say.
+NQ_PRACTICE_CACHE_JQ='
+  .limits as $l | .runs as $runs
+  | [nq_pr_checks[] | select((.reuses | type) == "string" and .reuses != "none") | . as $x
+     | [$runs[] | select(.repo == $x.repo and .workflow == $x.workflow and .check == $x.check and .cache != null)] as $r
+     | . + {n: ($r | length), misses: ([$r[] | select(.cache == "miss")] | length)}] as $c
+  | $c[] | . as $x
+  | if .n < $l.least_runs then nq_pr_is("unjudged") + {what: "check \(.check) reuses the cache \(.reuses)",
+      why: "\(.n) runs say whether it used a cached result, and judging it takes \($l.least_runs)"}
+    elif .misses * 2 > .n then
+      ([$c[] | select(.n >= $l.least_runs and .misses * 2 <= .n)] | nq_pr_near($x)) as $k
+      | nq_pr_is("breaks") + {what: "check \(.check) found no result in the cache \(.reuses) in \(.misses) of \(.n) runs",
+        like: ($k | if . == null then null else nq_pr_side + {what: "check \(.check) found one in the cache \(.reuses) in \(.n - .misses) of \(.n) runs"} end),
+        change: "makes.caches.\(.reuses).key: fewer parts, ones that change less often than each run"}
+    else nq_pr_is("keeps") + {what: "check \(.check) found a result in the cache \(.reuses) in \(.n - .misses) of \(.n) runs"} end'
+
+# nq_practices_own: the practices this program knows, as a JSON list.
+nq_practices_own() {
+  jq -nc --arg programs "${NQ_PRACTICE_PROGRAMS_JQ}" --arg files "${NQ_PRACTICE_FILES_JQ}" --arg again "${NQ_PRACTICE_AGAIN_JQ}" \
+    --arg lfs "${NQ_PRACTICE_LFS_JQ}" --arg once "${NQ_PRACTICE_ONCE_JQ}" --arg slow "${NQ_PRACTICE_SLOW_JQ}" \
+    --arg cache "${NQ_PRACTICE_CACHE_JQ}" '[
+    {name: "programs-from-an-image", cost: "getting programs and images", rule: $programs,
+     says: "A program that an image on the maps holds comes from that image, not from a download while the steps run.",
+     reads: ["programs.<name>.from", "makes.images.<name>.holds"]},
+    {name: "changed-files-on-a-pull-request", cost: "how much a check covers", rule: $files,
+     says: "A check on a pull request gets the changed files, where a check of the same tool does.",
+     reads: ["checks.<name>.files", "checks.<name>.tool", "checks.<name>.stage", "stage"]},
+    {name: "passed-files-not-checked-again", cost: "when a check runs", rule: $again,
+     says: "After the merge, a check does not run a tool again on files a pull request already passed, unless its again says why.",
+     reads: ["checks.<name>.again", "checks.<name>.files", "checks.<name>.tool", "checks.<name>.stage", "stage"]},
+    {name: "git-lfs-only-with-lfs-files", cost: "getting the repo", rule: $lfs,
+     says: "A clone runs Git LFS only in a repo that keeps files in it.",
+     reads: ["clone.lfs", "the lfs of the clone: block", ".gitattributes"]},
+    {name: "started-once", cost: "starting things", rule: $once,
+     says: "A program that another workflow starts once a run is not started by each of several steps.",
+     reads: ["programs.<name>.steps", "once"]},
+    {name: "slow-checks-off-pull-requests", cost: "when a check runs", rule: $slow,
+     says: "A slow check that seldom fails runs in the merge queue, not on each pull request.",
+     reads: ["checks.<name>.stage", "stage", "ran: seconds", "ran: result"]},
+    {name: "caches-that-hit", cost: "reusing results", rule: $cache,
+     says: "A check that reuses a cache finds a result in it on most runs.",
+     reads: ["checks.<name>.reuses", "makes.caches.<name>.key", "ran: cache"]}
+  ] | map(. + {from: "naqsha"})'
+}
+
+# nq_practices_ext <root> <extension>: the practices the extension says (<extension> practices: a
+# JSON list, each in the form above), as a JSON list with from its command; [] for one that doesn't
+# know the word, or prints no such list. An item that isn't in the form is left out.
+nq_practices_ext() {
+  local out
+  out=$(nq_ext_run "$1" "$2" practices </dev/null 2>/dev/null) || { echo '[]'; return 0; }
+  jq -sc --arg e "$2" 'if length == 1 and (.[0] | type) == "array" then .[0] else [] end
+    | [.[] | objects | select((.name | type) == "string" and (.name | test("^[a-z0-9][a-z0-9-]*$"))
+        and (.says | type) == "string" and (.cost | type) == "string" and (.rule | type) == "string"
+        and ((.reads // []) | type) == "array")
+       | {name, says, cost, reads: (.reads // []), rule, from: $e}]' <<<"${out}" 2>/dev/null || echo '[]'
+}
+
+# nq_practices_list <extensions>: this program's practices, then each extension's (<extensions>, a
+# line "<root><TAB><extension>" each), as one JSON list. A name already on it keeps its first.
+nq_practices_list() {
+  local all root ext
+  all=$(nq_practices_own)
+  while IFS=$'\t' read -r root ext; do
+    [[ -n ${ext} ]] || continue
+    all=$(printf '%s\n%s\n' "${all}" "$(nq_practices_ext "${root}" "${ext}")" \
+      | jq -sc 'reduce (.[0][], .[1][]) as $p ([]; if any(.[]; .name == $p.name) then . else . + [$p] end)')
+  done <<<"$1"
+  printf '%s\n' "${all}"
+}
+
+# nq_practices_map <arg>: one repo's map, as one line of JSON: a folder's (explain --json), or a
+# file that holds what explain --json printed; repo is its name, else <arg>. Exits 2 when it isn't
+# one.
+nq_practices_map() {
+  local arg=$1 map=""
+  if [[ -d ${arg} ]]; then
+    map=$(nq_explain "${arg}" --json)
+  elif [[ -f ${arg} ]]; then
+    map=$(cat "${arg}")
+  else
+    nq_fail "no folder or map ${arg}"
+  fi
+  jq -ce --arg a "${arg}" 'select(type == "object" and (.workflows | type) == "array") | .repo = (.repo // $a)' <<<"${map}" 2>/dev/null \
+    || nq_fail "${arg} isn't a map: a folder of workflows, or what naqsha explain --json prints"
+}
+
+# nq_practices_exts <dir> <map>: the extensions the ready steps of a folder's map name, a line
+# "<root><TAB><extension>" each.
+nq_practices_exts() {
+  local root ext
+  root=$(cd "$1/.." && pwd) || return 0
+  while IFS= read -r ext; do
+    [[ -n ${ext} ]] && printf '%s\t%s\n' "${root}" "${ext}"
+  done < <(jq -r '[.workflows[] | .ready.settings.extension // empty | strings | select(. != "")] | unique[]' <<<"$2" || true)
+}
+
+# NQ_PRACTICE_INPUT_JQ: the rules' input, given [maps, runs]: each run (a ran line, with the index
+# of its report's map) is placed on the one workflow of that map whose ready step has the check; a
+# line whose check is in no workflow there, or in more than one, isn't counted.
+NQ_PRACTICE_INPUT_JQ='
+  .[0] as $maps
+  | {maps: $maps, limits: {slow_seconds: $slow, least_runs: $least},
+     runs: [.[1][] | . as $r | $maps[$r.map] as $m | select($m != null)
+       | [$m.workflows[] | select(.ready.settings.checks // {} | objects | has($r.check)) | .workflow] as $w
+       | select(($w | length) == 1) | {repo: $m.repo, workflow: $w[0], check, seconds, cache, result}]}'
+
+# nq_practices_judge <input file> <practices>: each practice with its rule's results, a line of
+# JSON each. A rule that can't run is named on stderr, its practice has no results, and it returns 2.
+nq_practices_judge() {
+  local input=$1 p name rule res rc=0
+  while IFS= read -r p; do
+    [[ -n ${p} ]] || continue
+    name=$(jq -r .name <<<"${p}")
+    rule=$(jq -r .rule <<<"${p}")
+    if ! res=$(jq -c "${NQ_JQ}${NQ_PRACTICE_JQ} [${rule}
+      ]" "${input}" 2>/dev/null); then
+      echo "naqsha: the rule of the practice ${name} (from $(jq -r .from <<<"${p}")) couldn't run on the maps" >&2
+      res='[]' rc=2
+    fi
+    printf '%s\n%s\n' "${p}" "${res}" | jq -sc '.[1] as $r | .[0] | del(.rule)
+      + {results: [$r[] | objects | select(.verdict == "keeps" or .verdict == "breaks" or .verdict == "unjudged")
+          | {verdict, repo, workflow, step: (.step // null), what: (.what // "" | tostring)}
+            + (if .verdict == "breaks" then {like: (.like // null), change: (.change // null)} else {} end)
+            + (if .verdict == "unjudged" then {why: (.why // null)} else {} end)]}'
+  done < <(jq -c '.[]' <<<"${practices}")
+  return "${rc}"
+}
+
+# NQ_PRACTICES_JQ: the findings, given each practice with its results (the input, a list) and the
+# rules' input ($in[0]): for each practice, the workflows that keep it, each break that no exception
+# excuses (with its workflow's file), each one an exception excuses (with its reason), and each
+# thing it can't judge.
+NQ_PRACTICES_JQ='
+  ($in[0].maps) as $maps
+  | [$maps[] | .repo as $r | .workflows[] | {repo: $r, workflow, file, ex: (.ready.settings.exceptions // {} | objects)}] as $wf
+  | def wf: . as $x | first($wf[] | select(.repo == $x.repo and .workflow == $x.workflow)) // {file: null, ex: {}};
+    {repos: [$maps[].repo],
+     practices: [.[] | .name as $n | .results as $res
+       | [$res[] | select(.verdict == "breaks") | wf as $w
+          | {repo, workflow, step, file: $w.file, what, like, change,
+             reason: ($w.ex[$n] // null | if type == "string" and test("\\S") then . else null end)}] as $b
+       | {name, says, cost, reads, from,
+          keeps: (([$res[] | {repo, workflow}] | unique) - ([$res[] | select(.verdict != "keeps") | {repo, workflow}] | unique)),
+          breaks: [$b[] | select(.reason == null) | del(.reason)],
+          excused: [$b[] | select(.reason != null)],
+          unjudged: [$res[] | select(.verdict == "unjudged") | {repo, workflow, step, what, why}]}]}'
+
+# NQ_PRACTICES_TEXT_JQ: the findings (NQ_PRACTICES_JQ's) in words, a line each; a side's repo is
+# named when there are several maps.
+NQ_PRACTICES_TEXT_JQ='
+  (.repos | length > 1) as $many
+  | def side: (if $many then "\(.repo) " else "" end) + "\(.workflow)" + (if .step != null then ", step \(.step)" else "" end);
+    .practices[]
+    | "practice \(.name) (\(.cost); from \(.from)): \(.says)",
+      (if .keeps != [] then "  keeps: \(.keeps | map(side) | join("; "))" else empty end),
+      (.breaks[] | "  breaks: \(side): \(.what)\(if .like != null then "; where \(.like | side): \(.like.what)" else "" end). To change: \(.change)"),
+      (.excused[] | "  excused: \(side): \(.what) — \(.reason)"),
+      (.unjudged[] | "  can'"'"'t judge: \(side): \(.what): \(.why)"),
+      (if .keeps == [] and .breaks == [] and .excused == [] and .unjudged == [] then "  nothing on the maps is what it judges" else empty end)'
+
+# nq_practices_run <maps> <runs> <extensions>: the findings (NQ_PRACTICES_JQ's) of every practice,
+# this program's and the extensions', on the maps (a JSON list) and the ran lines (a JSON list).
+# Returns 2 when a rule couldn't run.
+nq_practices_run() {
+  local input practices judged rc=0
+  input=$(mktemp) || nq_fail "couldn't make a temporary file"
+  printf '%s\n%s\n' "$1" "$2" | jq -sc --argjson slow "${NQ_SLOW_SECONDS}" --argjson least "${NQ_LEAST_RUNS}" \
+    "${NQ_PRACTICE_INPUT_JQ}" >"${input}" || { rm -f "${input}"; nq_fail "couldn't read the maps and reports"; }
+  practices=$(nq_practices_list "$3")
+  judged=$(nq_practices_judge "${input}" "${practices}") || rc=2
+  jq -sc --slurpfile in "${input}" "${NQ_PRACTICES_JQ}" <<<"${judged}" || rc=2
+  rm -f "${input}"
+  return "${rc}"
+}
+
+# nq_practices [<dir> | <map.json>]... [--ran <report>]... [--json]: each practice, held against the
+# maps (each folder's, else .woodpecker's) and what ran: the workflows that keep it, each break with
+# both sides and the setting to change, each one an exception excuses, and what can't be judged. A
+# report belongs to the map named before it (else the first). Exits 1 on a break no exception
+# excuses, 2 for a map or report it can't read.
+nq_practices() {
+  local json=false i=-1 arg map maps='[]' runs='[]' report at out exts="" rc=0 n b e u
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --json) json=true; shift ;;
+      --ran)
+        [[ $# -ge 2 && -n $2 ]] || nq_usage
+        report=$2
+        shift 2
+        [[ -f ${report} ]] || nq_fail "no report at ${report}"
+        at=${i}
+        [[ ${at} -ge 0 ]] || at=0
+        out=$(jq -Rsc --argjson m "${at}" "${NQ_RAN_LINE_JQ}"' [split("\n")[] | sub("\r$"; "") | split("\t")
+            | select((.[0] // "" | gsub("\\s"; "")) == "ran" and (.[1] // "" | test("\\S")))
+            | {map: $m, check: (.[1] | gsub("^\\s+|\\s+$"; ""))} + (.[2:] | nq_ran_extra | del(.text))]' <"${report}") \
+          || nq_fail "couldn't read the report ${report}"
+        runs=$(printf '%s\n%s\n' "${runs}" "${out}" | jq -sc '.[0] + .[1]') ;;
+      -*) nq_usage ;;
+      *)
+        arg=${1%/}
+        shift
+        i=$((i + 1))
+        map=$(nq_practices_map "${arg}") || exit 2
+        maps=$(printf '%s\n%s\n' "${maps}" "${map}" | jq -sc '.[0] + [.[1]]')
+        [[ ! -d ${arg} ]] || exts+=$(nq_practices_exts "${arg}" "${map}")$'\n' ;;
+    esac
+  done
+  if [[ ${i} -lt 0 ]]; then
+    map=$(nq_practices_map .woodpecker) || exit 2
+    maps=$(printf '%s\n%s\n' "${maps}" "${map}" | jq -sc '.[0] + [.[1]]')
+    exts+=$(nq_practices_exts .woodpecker "${map}")$'\n'
+  fi
+  out=$(nq_practices_run "${maps}" "${runs}" "${exts}") || rc=2
+  [[ -n ${out} ]] || exit 2
+  if ${json}; then
+    printf '%s\n' "${out}"
+  else
+    jq -r "${NQ_PRACTICES_TEXT_JQ}" <<<"${out}" || exit 2
+  fi
+  read -r n b e u < <(jq -r '.practices | "\(length) \([.[].breaks[]] | length) \([.[].excused[]] | length) \([.[].unjudged[]] | length)"' <<<"${out}")
+  ${json} || echo "naqsha practices: ${n} practices; ${b} to change, ${e} excused, ${u} can't be judged"
+  [[ ${rc} -eq 0 ]] || return "${rc}"
+  [[ ${b} -eq 0 ]] || return 1
+}
+
 case ${1:-} in
   "") nq_plugin ;;
   explain) shift; nq_explain "$@" ;;
@@ -3117,6 +3546,7 @@ case ${1:-} in
   paths) shift; nq_paths "$@" ;;
   touches) shift; nq_touches "$@" ;;
   ran) shift; nq_ran "$@" ;;
+  practices) shift; nq_practices "$@" ;;
   schema) shift; [[ $# -le 1 ]] || nq_usage; nq_schema "${PWD}" "${1:-}" ;;
   version) echo "${NAQSHA_VERSION}" ;;
   agents) shift; [[ $# -eq 0 ]] || nq_usage; nq_agents ;;
