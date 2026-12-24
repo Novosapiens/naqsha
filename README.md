@@ -17,8 +17,7 @@ The one statement of the format is [`schema/settings.schema.json`](schema/settin
 Naqsha maps one setup of a project's CI.
 Some CI runs differently in different setups: a public repo and a private copy of it, each with its own secrets and registry, as [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud)'s `PROFILES` does.
 The map is of one of them; what the other needs isn't on it.
-Naqsha reads the YAML in `.woodpecker/`, so CI that a program writes when the pipeline starts (Woodpecker's Starlark) isn't mapped either.
-[Issue #51](https://github.com/Novosapiens/naqsha/issues/51) is open to discuss it.
+Naqsha reads YAML: CI that a program writes when the pipeline starts is mapped from the pipelines it writes (see [CI a program writes](#ci-a-program-writes)).
 
 ## A ready step
 
@@ -159,6 +158,37 @@ In `explain --json`, `clone` is whether the workflow has a checkout, and `clone_
 It fails on a clone step with commands or an entrypoint, or with no image: a clone step is a plugin step, whose image is the program that clones.
 It fails on a clone step in a workflow without `skip_clone: true`, which Woodpecker would clone too.
 In a workflow where a step has `depends_on`, it fails when `ready` doesn't list the clone step in its `depends_on`, as `ready` would run before the checkout is there.
+
+## CI a program writes
+
+Some projects don't write their CI as YAML.
+A program writes the pipelines when each one starts, such as the 4,124 lines of Starlark in [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud)'s `.woodpecker.star`.
+Woodpecker can't run that program itself: a configuration service, which Woodpecker calls for each pipeline, runs it and hands Woodpecker the YAML it writes.
+Naqsha maps the pipelines the program writes, not the program:
+
+- **Its checks:** the program puts a `ready` step first in each pipeline it writes, with the settings in this README.
+  The plugin checks those needs when the pipeline runs, as it does in a YAML workflow.
+- **Its map:** the project saves what the program writes into a folder, a file for each event or case it cares about, and runs `naqsha lint <folder>` and `naqsha explain <folder>` on it.
+
+```yaml
+# ci/generated/pull_request.yml: what the program writes for a pull request
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Builds the project and runs its unit tests.
+      files: [Makefile]
+      leaves: []
+      why:
+        files: {Makefile: the tests run through it.}
+  - name: test
+    image: bash
+    commands: [make test]
+```
+
+Naqsha doesn't run the program.
+What it writes depends on what Woodpecker hands it: the event, the pull request's title, the cron's name, whether the repo is public.
+So the map is of the cases in the folder, and of no others.
 
 ## Settings
 

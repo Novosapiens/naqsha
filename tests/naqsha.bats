@@ -4003,3 +4003,19 @@ Skipping work nothing needs'
     assert_output --partial 'naqsha lint: 1 ready steps, all as the schema says'
   done
 }
+
+# bats test_tags=issue:51
+@test "generated CI: lint and explain map a folder of the pipelines a program writes, as the README's example" {
+  local dir="${WS}/ci/generated"
+  mkdir -p "${dir}"
+  : >"${WS}/Makefile"
+  sed -n '/^## CI a program writes/,/^## /p' "${NAQSHA_ROOT}/README.md" | sed -n '/^```yaml/,/^```/p' | sed '1d;$d' >"${dir}/pull_request.yml"
+  grep -q '^      does: ' "${dir}/pull_request.yml" || fail "no example in the section"
+  run "${NQ}" lint --strict "${dir}"
+  assert_success
+  assert_output 'naqsha lint: 1 ready steps, all as the schema says'
+  run "${NQ}" explain --json "${dir}"
+  assert_success
+  run jq -r '.workflows[0].ready.does' <<<"${output}"
+  assert_output 'Builds the project and runs its unit tests.'
+}
