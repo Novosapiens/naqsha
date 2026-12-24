@@ -56,6 +56,8 @@ export PATH="${root}/bin:${cache}/bats-core/bin:${cache}/npm/node_modules/.bin:$
 failed=()
 echo "== naqsha lint"
 naqsha lint .woodpecker || failed+=("naqsha lint")
+echo "== naqsha explain --costs"
+naqsha explain --costs .woodpecker || failed+=("naqsha explain --costs")
 if command -v woodpecker-cli >/dev/null 2>&1; then
   echo "== woodpecker-cli lint"
   woodpecker-cli lint .woodpecker || failed+=("woodpecker-cli lint")
