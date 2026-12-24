@@ -29,7 +29,7 @@ There is no hosted CI: GitHub Actions doesn't run for this repo, so a PR has no 
 - `tests/`: bats tests. `tests/fake-curl` stands in for the network, and `tests/woodpecker.bats` runs Naqsha in Woodpecker itself.
 - `.woodpecker/test.yml`: this repo's own CI, which starts with a `ready` step
 - Goal, phases, scope: `docs/PLAN.md`
-- How the system is built (its architecture): `docs/ARCHITECTURE.md` (not written yet; `README.md` is the reference for now)
+- How the system is built (its architecture): `docs/ARCHITECTURE.md`, the explanation of how `bin/naqsha` is built (`README.md` is the reference)
 - Decisions: `docs/adr/`, one file per issue, `<issue>-<slug>.md` (`neev-adr new <issue> "<title>"`; each file is an ADR, a decision record, so read the one that covers a thing before changing it)
 - Work: GitHub Issues + the Projects board (`gh-board overview`)
 

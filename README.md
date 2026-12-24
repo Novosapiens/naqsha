@@ -281,13 +281,13 @@ So the map is of the cases in the folder, and of no others.
 | `extension` | A command that checks the kinds the schema doesn't know | See below |
 | `does` | What the workflow's steps do: one plain sentence | Nothing: said on the map; `lint` fails without it |
 | `why` | Why each need is there, in the needs' shape | Nothing: said on the map; `lint` fails on a need without one |
-| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, and its check; [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
+| `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, its check, and the files that give it its name (`key`); [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives, a cache with what keys it (`key`) and where it lives (`at`) | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
 | `moves` | What each step sends to another machine, by step name: each `{what, to, sends}` | Nothing; `lint` checks each name is on the map (see [below](#what-a-step-sends-to-another-machine)) |
 | `checks` | The checks the steps run, by name, each with its tool, its step, the files it gets, its own `stage` and what it `reuses` | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step or a stage that isn't there and on a `reuses` that names no cache, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
-| `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only` | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); `lint` fails on a name the extension doesn't declare, and on `only` with no extension |
+| `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only`, or a map of them by step name, a condition for each step | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); as a map, each step's answer is written under `skips`, and every need is checked ([a condition for one step](#a-condition-for-one-step)); `lint` fails on a name the extension doesn't declare, on `only` with no extension, and on a step name no step after ready has |
 | `clone` | `step:<name>`: the workflow [clones with its own program](#a-workflow-that-clones-with-its-own-program), the plugin step `<name>` before `ready` | Nothing; `lint` fails when that step isn't first, is no plugin step, or the workflow doesn't set `skip_clone: true` |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
@@ -304,13 +304,13 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | Kind of cost | Said with | A speed-up said with them | Not said yet |
 | --- | --- | --- | --- |
 | Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
-| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`programs.<name>.steps`](#programs-the-steps-run), [`programs.<name>.compiled`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | What keys an image |
+| Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`programs.<name>.steps`](#programs-the-steps-run), [`programs.<name>.compiled`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes), [`makes.images.<name>.key`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}`; the image is built again only when a file its `key` names changes | |
 | Starting things | [`services`](#service-containers), [`once`](#programs-started-once-a-run) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | How long a program takes to start |
 | How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.stage`](#a-checks-own-stage), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | |
-| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, and where a cache is kept |
+| Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.at`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.cleaned-by`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file and the program's version, kept on the agent's disk, and the others restore from it: `makes: {caches: {deps: {key: [composer.lock, "program:php"], at: agent}}}`, `takes: [deps]` | |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings), [`moves.<name>`](#what-a-step-sends-to-another-machine) | The engine gets only the parts of the checkout and the image it lacks: `moves: {test: [{what: repo, to: engine, sends: missing}]}` | How long a move takes |
-| Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
+| Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed`; one step passes without its work when it has none, `only: {conflicts: has-conflicts}` | Stopping Woodpecker from starting a step that has nothing to do |
 
 ### The same work, said two ways
 
@@ -506,6 +506,7 @@ images: [steps]
 - `holds`: each tool it holds, by the file that pins the tool's version, so the pin is written once, where it is kept.
 - `lacks`: what it must not hold, kept out on purpose.
 - `test`: a check of its contents that holds it to `holds` and `lacks`, such as a [container-structure-test](https://github.com/GoogleContainerTools/container-structure-test) file (`fileExistenceTests` with `shouldExist: false` for what it lacks, `commandTests` for a tool's version). Naqsha doesn't run it.
+- `key`: the files whose content gives the image its name, such as `[ci/steps/Dockerfile, .bazelversion]`. While none of them changes, it is the same image, and it isn't built again. `lint` fails on one that isn't in the checkout, and `paths` counts each.
 - `note`: plain sentences, for anything else.
 - `builder`: the tools that may build it, in order, such as `[native, dagger]` or `[step:publish]`. See below.
 
@@ -613,8 +614,48 @@ A file's spec:
 
 A cache's spec:
 - `holds`: each tool it holds, by the file that pins its version. A program from the cache (`from: cache:<name>`) is one it holds. Optional.
-- `key`: the file whose content keys it, such as a lock file. Optional.
+- `key`: what keys it: one file, such as a lock file, or a list of parts. Optional.
+- `at`: where it lives: one of the ready step's `services`, or `agent`, the disk of the machine the steps run on. Optional.
+- `cleaned-by`: `place` when the place it lives at clears it itself, such as a container engine's own garbage collection. Then no workflow needs to clean it. It needs `at`. Optional.
 - `note`: plain sentences. Optional.
+
+A cache saves time only while its key stays the same.
+So the key names each thing whose change must empty the cache, and nothing else.
+Each part of a list is one of these:
+
+| Part | What it adds to the key |
+| --- | --- |
+| `go.sum` | The content of a file in the checkout |
+| `web/` or `web/**/*.ts` | The content of every file in a folder (ending in `/`), or every file a glob matches (`**` crosses folders, `*` doesn't) |
+| `.woodpecker.env#WEB_COMMITID` | The value of one `NAME=` line of a file that holds other values too |
+| `commit` | The commit the run is for |
+| `image:<name>` | The digest of an image a workflow makes, or one the extension [declares](#the-names-it-knows) |
+| `program:<name>` | The pinned version of a program on the workflow's `programs` |
+
+[OpenCloud](https://github.com/opencloud-eu/opencloud/blob/main/.woodpecker.star) keys one cache by every file in a folder, one by two lock files and a program's version, and one by the commit a line of an env file pins:
+
+```yaml
+makes:
+  caches:
+    web-build: {key: [services/web/], at: s3}
+    php-deps: {key: [composer.lock, vendor-bin/behat/composer.lock, "program:php"], at: s3}
+    web-tests: {key: [".woodpecker.env#WEB_COMMITID"], at: s3}
+```
+
+Here `s3` is one of the ready step's `services`.
+A cache on the agent's disk that the container engine clears itself needs no cleaner:
+
+```yaml
+makes:
+  caches:
+    test-results:
+      key: [go.sum, "image:steps", "program:go"]
+      at: agent
+      cleaned-by: place
+```
+
+A key part that changes on its own, such as the digest of an image that is built again each run, empties the cache each time.
+The map shows it: the cache's key names the image, and the image's own `key` says what gives it its name.
 
 Files and caches share one set of names, so `takes` names either.
 Each name taken has its reason under `why.takes.<name>`, and a name may be a hint too.
@@ -627,10 +668,15 @@ A file lives in the workspace and goes with the run, so it needs none.
 - a file or cache made by more than one workflow, or a name under both `files` and `caches`
 - a program from a cache a workflow makes that the cache's `holds` doesn't list
 - a file's `step` that no step after ready is
-- a cache made that no workflow cleans, on a cron or itself, unless a workflow `keeps` it
-- a `holds` pin or a `key` that isn't in the checkout
+- a cache made that no workflow cleans, on a cron or itself, unless a workflow `keeps` it, or it has `cleaned-by: place` and an `at`
+- a `holds` pin or a `key` file that isn't in the checkout
+- a `key` folder or glob that matches no file in the checkout
+- a `key` part `<file>#<NAME>` whose file has no `NAME=` line
+- a `key` part `image:<name>` that no workflow makes and the extension doesn't declare, or `program:<name>` that isn't on the workflow's `programs`
+- an `at` that is neither one of the ready step's `services` nor `agent`
+- `cleaned-by: place` with no `at`
 
-`naqsha paths` counts each `holds` pin and `key`.
+`naqsha paths` counts each `holds` pin, and each file, folder and glob a `key` names.
 
 `ready` asks the extension `source cache <name>` for a name taken, or a program's cache, that the workflow doesn't make and the extension declares under `sources`.
 It can't see another workflow's cache, so it notes a name taken that a workflow makes: `ready: note: takes php-deps: one a workflow on the map makes (makes.files or makes.caches), which ready can't see from here; not checked`.
@@ -645,6 +691,15 @@ One its own workflow makes is noted as made after ready.
     taken by: test
 ```
 
+A key of many parts, and where a cache lives, read so:
+
+```
+  makes cache test-results, keyed by [go.sum](go.sum), the digest of image steps and the version of program go
+    lives at agent, the disk of the machine the steps run on, which clears it itself
+```
+
+An image's `key` reads `named by the content of [ci/steps/Dockerfile](ci/steps/Dockerfile): the same image while none of them changes`.
+
 and each name taken, with who makes it:
 
 ```
@@ -652,7 +707,8 @@ and each name taken, with who makes it:
     takes lemmy-server: the file this workflow makes, written by step cargo_build — check_diesel_schema runs the server cargo_build built.
 ```
 
-With `--json`, a ready step that makes files or caches has `makes`, by kind and name, each spec with `taken_by`, the workflows that take it.
+With `--json`, a ready step that makes files or caches has `makes`, by kind and name, each spec as it is written (its `key`, `at` and `cleaned-by` too) with `taken_by`, the workflows that take it.
+An image's spec, with its `key`, is under the ready step's `settings.makes.images`.
 One that takes any has `takes`, each with its `name`, whether it is a `hint`, and `made_by` (its `workflow` and `kind`, or `null`).
 
 ## Programs the steps run
@@ -1179,6 +1235,8 @@ when:
 - a thing left that only other workflows clean, none of them on a `cron` event, so nothing clears it on a schedule
 - a thing cleaned that no workflow leaves, so a cleaner doesn't outlive what it was for
 
+A cache a workflow `makes` that the place it lives at clears itself (`at` with `cleaned-by: place`) needs no workflow that cleans it (see [files and caches](#files-and-caches-a-workflow-makes)).
+
 A cache a workflow [makes](#files-and-caches-a-workflow-makes) (`makes.caches`) is left by it, whether `leaves` lists it or not.
 
 Some things are meant to stay: a release, a version published where it can't be deleted, a pushed tag.
@@ -1435,6 +1493,47 @@ A workflow that skips its work is handed no [`checks`](#handing-the-steps-their-
 `naqsha explain` shows the condition with the extension's sentence for it, and `--json` has it under the ready step's `names.only`.
 With an extension that doesn't say its names (`names`), `only` is handed to its `check` as one of its own kinds, as before.
 
+### A condition for one step
+
+A workflow often has one step with nothing to do while the others do their work.
+`only` may be a map instead, by step name, each step with its condition:
+
+```yaml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fixes merge conflicts, runs the tests, and builds their report.
+      extension: ci/needs
+      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.
+  - name: conflicts
+    image: bash
+    commands:
+      - |
+        if [ "$(jq -r '.skips.conflicts // false' .naqsha/settings.json)" = true ]; then
+          echo "skipped: ready says there is no conflict"; exit 0
+        fi
+      - ci/fix-conflicts.sh
+```
+
+The ready step asks the extension once for each condition, and writes each step's answer under `skips`, by step name, beside `skip`:
+
+```json
+{"skip": false, "skips": {"conflicts": true, "report": false}}
+```
+
+- A step's answer is `true` when its condition doesn't hold: the step reads it and passes without its work.
+- It is `false` when the condition holds, or when ready can't tell (as for the one-name form), which the log notes: the step does its work.
+- The ready step still checks every need, as the other steps do their work.
+- Woodpecker still starts the step: it reads its answer and passes.
+
+`naqsha lint` fails on a step name no step after ready has, on a condition the extension doesn't declare, on a condition with no extension, and on a step with no reason under `why.only.<step>`.
+`naqsha explain` shows each step's condition with the extension's sentence for it, and `--json` has the conditions under the ready step's `names.only`.
+
 ## An extension
 
 An extension adds kinds of need of its own.
@@ -1492,16 +1591,43 @@ An image a workflow makes needs no declaring.
 `naqsha explain` says each short name's sentence where the name is on the map, and `--json` has them under the ready step's `names`, by place, for the names it uses.
 The ready step still hands each short name to the extension to check (`check`, `builder <name>`), and asks it `source image <name>` for a program from an image it declares, `source cache <name>` for a source it declares, and `only <name>` for the condition `only` names.
 
+## Tasks no agent can take
+
+Woodpecker gives a workflow's tasks to an agent whose labels match the task's labels: each label the workflow sets (`labels:`, and its `platform`) must be one the agent offers, with the same value or `*`.
+An agent offers its own labels (`WOODPECKER_AGENT_LABELS`), its `platform`, `backend` and `hostname`, and `repo=*` and `org-id=*` unless it says otherwise.
+A task no agent can take waits in the queue for ever: Woodpecker has no time limit on a task that hasn't started.
+So when a workflow's labels change, or an agent's, the tasks already queued with the old labels stay there.
+
+`naqsha lint --agents` asks Woodpecker for its agents, and fails on a workflow that no agent can take.
+It names the labels no agent offers, and the agents that come closest, with what each lacks.
+It needs `WOODPECKER_SERVER` and an admin's `WOODPECKER_TOKEN`, the variables `woodpecker-cli` reads.
+
+`naqsha queue` reads Woodpecker's queue (`/api/queue/info`) and its agents.
+It prints each task waiting there that no agent can take, and each that has waited longer than `--older <seconds>` (`NAQSHA_QUEUE_SECONDS`, default 3600), with its pipeline, its pull request and its labels.
+It exits 1 when it prints one, so a scheduler or a status line can show it:
+
+```text
+$ naqsha queue
+acme/app pipeline 5 (pull request #5252), task lint (labels: machine=mac, repo=acme/app): no agent can take it (closest: mac-1, which lacks machine=mac (its own labels: lane=mac)); it has waited 8d 0h, longer than 1h 0m
+acme/app pipeline 5: pull request #5252 is closed, so cancel it: woodpecker-cli pipeline stop acme/app 5 (or naqsha queue --fix)
+naqsha queue: 1 tasks stuck in the queue
+```
+
+A pipeline with a task no agent can take, whose pull request on GitHub is closed, can't be of use: `queue` says how to cancel it, and `queue --fix` cancels it.
+A cancelled pipeline's tasks no longer count, so `--fix` exits 0 when they were all it found.
+It asks GitHub with `GITHUB_TOKEN` when it is set (a private repo needs one).
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
-| `naqsha lint [<dir>] [--strict]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too |
+| `naqsha lint [<dir>] [--strict] [--agents]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too; with `--agents`, it fails on a workflow [no agent can take](#tasks-no-agent-can-take) too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |
 | `naqsha ran <file> [--step <name>] [--settings <file>] [--workflow <name> [<dir>]]` | [Compares the checks with what ran](#comparing-the-checks-with-what-ran): `<file>` is the steps' report, a line for each check. Exits 1, naming each, on a check that ran and isn't on the map, and on one on the map that neither ran nor was said to be skipped; 2 for a report or a settings file it can't read |
+| `naqsha queue [--older <seconds>] [--fix]` | Prints each task in Woodpecker's queue [no agent can take](#tasks-no-agent-can-take), and each that has waited longer than `<seconds>` (default 3600), with its pipeline, pull request and labels, and how to cancel a pipeline of a closed pull request (`--fix` cancels it); exits 1 when one is left, 2 when Woodpecker doesn't answer |
 | `naqsha schema [<extension>]` | Prints the schema, with the extension's kinds added |
 | `naqsha version` | Prints the release's version (`dev` in the repo) |
 | `naqsha agents` | Prints what to tell the coding agents that work on a repo's CI, for its `AGENTS.md` or `CLAUDE.md` |
