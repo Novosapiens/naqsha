@@ -175,7 +175,7 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | Getting the repo | [`history`](#settings) | The clone stays shallow, and only the workflow that compares with `main` says `history: full` | Who clones, and how much history, LFS, and the lasting copy a clone starts from |
 | Getting programs and images | [`programs.<name>.from`](#programs-the-steps-run), [`programs.<name>.pin`](#programs-the-steps-run), [`images`](#settings), [`makes.images.<name>.holds`](#images-a-workflow-makes) | A tool comes from the step's image, not a download: `programs: {shellcheck: {from: "image:steps"}}` | Which steps use a program, whether it is built from source, and what keys an image |
 | Starting things | [`services`](#service-containers) | A database starts once, as a container beside the steps, not in each step: `services: [database]` | A slow program started once a run, not once a step |
-| How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}` | Handing each check its list of files |
+| How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | A stage for one check, apart from its workflow's |
 | Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, where a cache is kept, and a check that reuses its last results |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings) | The tests are spread over two runners: `uses: {runners: 2}` | What a step sends to another machine |
@@ -805,7 +805,7 @@ The ready step hands `checks` and `stage` to the steps after it, in the file it 
 }
 ```
 
-- `checks` is as the map says it, by name.
+- `checks` is as the map says it, by name, with `list` added to each check it can give one.
 - `stage` is always a list, of one word too.
 - A workflow that says neither is handed neither, and no file is written for it.
 - The ready step checks nothing of them.
@@ -816,6 +816,28 @@ So a step takes what to run from the map, and doesn't decide it again in a scrip
 jq -r '.checks | to_entries[] | select(.value.step == "lint") | .key' .naqsha/settings.json   # the checks step lint runs
 jq -r '.checks.shellcheck.files' .naqsha/settings.json                                        # the files one of them gets
 ```
+
+`list` is the files a check gets this run, so a step doesn't work them out in a script of its own:
+
+| The check's `files` | Its `list` |
+| --- | --- |
+| `changed` | The paths in Woodpecker's `CI_PIPELINE_FILES` that are still in the checkout, so a file the change deleted isn't in it |
+| `changed`, when Woodpecker gives no list of changed files (another event, or too many files) | `null`: every file |
+| `changed`, when a changed path matches one of the check's [`every-files-when`](#when-a-check-runs) globs | `null`: every file |
+| `every` | `null`: every file |
+| Any other word, such as `reached` | No `list`: only the project knows those files |
+
+When `list` is `null`, the ready step's log says why.
+A step reads the list, and checks only those files:
+
+```bash
+jq -r '.checks.shellcheck.list // empty | .[]' .naqsha/settings.json
+```
+
+That prints nothing both for an empty list and for `null`, so a step tells them apart with `jq '.checks.shellcheck.list'`.
+An empty list means the change left no file for the check: the step then passes at once, having checked nothing.
+`null` means every file.
+The step's own tool picks the files it reads, such as only the `.sh` ones.
 
 A step under a build tool with a cache, such as Bazel, reads `checks` outside it: the script that starts the tool reads them, and turns them into the tool's targets and options.
 The settings file must not be an input of a cached action.

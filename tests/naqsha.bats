@@ -25,6 +25,8 @@ setup() {
   git -C "${WS}" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
   printf 'build --jobs=4\n' >"${WS}/.bazelrc"
   export CI_WORKSPACE="${WS}" CI_WORKFLOW_NAME=test
+  # A test that plays a change with files sets Woodpecker's list itself.
+  unset CI_PIPELINE_FILES
   # The extension: widgets, a kind of its own; a widget named gone is missing. It says which
   # secrets it was handed, by name.
   cat >"${WS}/ext" <<'EOF'
@@ -1822,6 +1824,7 @@ TOOLS_IMAGE='{from: "image:alpine:3.20"}'
   assert_success
   assert_output 'ready: checks: sh, in .naqsha/settings.json for the steps after ready
 ready: stage: pull-request, in .naqsha/settings.json for the steps after ready
+ready: check sh gets every file (list: null): Woodpecker gave no list of the changed files (CI_PIPELINE_FILES): another event, or too many files
 ready: test has all it needs'
 }
 
@@ -1867,6 +1870,7 @@ ready: test has all it needs'
   plugin '{"does": "Lints.", "checks": {"build": {"does": "Finds a stale BUILD file.", "step": "lint", "tool": "gazelle", "files": "every", "fix": {"command": "tools/regen --push", "push": true}}}}'
   assert_success
   assert_output 'ready: checks: build, in .naqsha/settings.json for the steps after ready
+ready: check build gets every file (list: null): its files is every
 ready: test has all it needs'
   # The steps are handed the fix as the map says it.
   run jq -c .checks.build.fix "${WS}/.naqsha/settings.json"
@@ -2019,7 +2023,69 @@ whenned() {
   plugin '{"does": "Lints.", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed", "when": {"label": "feature", "every-files-when": ["tests/run"]}}}}'
   assert_success
   assert_output 'ready: checks: sh, in .naqsha/settings.json for the steps after ready
+ready: check sh gets every file (list: null): Woodpecker gave no list of the changed files (CI_PIPELINE_FILES): another event, or too many files
 ready: test has all it needs'
+}
+
+# bats test_tags=issue:85
+@test "list: a files: changed check gets the changed paths that are in the checkout, and an empty list when none changed" {
+  printf 'echo a\n' >"${WS}/a.sh"
+  mkdir -p "${WS}/lib"
+  printf 'echo b\n' >"${WS}/lib/b.sh"
+  CI_PIPELINE_FILES='["a.sh", "gone.sh", "lib/b.sh"]' plugin '{"does": "Lints.", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"}}}'
+  assert_success
+  assert_line 'ready: check sh gets 2 of the changed files that are in the checkout (list)'
+  # gone.sh was deleted by the change: it isn't handed over.
+  run jq -c '.checks.sh.list' "${WS}/.naqsha/settings.json"
+  assert_output '["a.sh","lib/b.sh"]'
+  run jq -r '.checks.sh.list // empty | .[]' "${WS}/.naqsha/settings.json"
+  assert_output 'a.sh
+lib/b.sh'
+  rm -rf "${WS}/.naqsha"
+  CI_PIPELINE_FILES='[]' plugin '{"does": "Lints.", "checks": {"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed"}}}'
+  assert_success
+  assert_line 'ready: check sh gets 0 of the changed files that are in the checkout (list)'
+  run jq -c '.checks.sh.list' "${WS}/.naqsha/settings.json"
+  assert_output '[]'
+}
+
+# bats test_tags=issue:85
+@test "list: null for files: every, with no list from Woodpecker, and when an every-files-when glob matches, and the log says which" {
+  local checks='{"sh": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "changed", "when": {"every-files-when": ["tests/lint/**", "tests/run"]}},
+    "all": {"does": "Finds mistakes.", "step": "lint", "tool": "markdownlint", "files": "every"}}'
+  mkdir -p "${WS}/tests/lint"
+  printf 'x\n' >"${WS}/a.sh"
+  printf 'x\n' >"${WS}/tests/lint/rules.sh"
+  plugin "{\"does\": \"Lints.\", \"checks\": ${checks}}"
+  assert_success
+  assert_line 'ready: check sh gets every file (list: null): Woodpecker gave no list of the changed files (CI_PIPELINE_FILES): another event, or too many files'
+  assert_line 'ready: check all gets every file (list: null): its files is every'
+  run jq -c '(.checks.sh | [has("list"), .list]), (.checks.all | [has("list"), .list])' "${WS}/.naqsha/settings.json"
+  assert_output '[true,null]
+[true,null]'
+  rm -rf "${WS}/.naqsha"
+  CI_PIPELINE_FILES='["a.sh", "tests/lint/rules.sh"]' plugin "{\"does\": \"Lints.\", \"checks\": ${checks}}"
+  assert_success
+  assert_line 'ready: check sh gets every file (list: null): tests/lint/rules.sh changed, which its every-files-when tests/lint/** matches'
+  run jq -c '.checks.sh | [has("list"), .list]' "${WS}/.naqsha/settings.json"
+  assert_output '[true,null]'
+  # A change that touches none of the globs gets its list.
+  rm -rf "${WS}/.naqsha"
+  CI_PIPELINE_FILES='["a.sh"]' plugin "{\"does\": \"Lints.\", \"checks\": ${checks}}"
+  assert_success
+  run jq -c '.checks.sh.list' "${WS}/.naqsha/settings.json"
+  assert_output '["a.sh"]'
+}
+
+# bats test_tags=issue:85
+@test "list: a check whose files is another word, such as reached, gets no list" {
+  printf 'x\n' >"${WS}/a.sh"
+  CI_PIPELINE_FILES='["a.sh"]' plugin '{"does": "Tests.", "checks": {"unit": {"does": "Runs the tests.", "step": "lint", "tool": "bazel test", "files": "reached"}, "mine": {"does": "Finds mistakes.", "step": "lint", "tool": "shellcheck", "files": "scripts"}}}'
+  assert_success
+  refute_line --partial 'ready: check unit'
+  refute_line --partial 'ready: check mine'
+  run jq -c '[.checks.unit, .checks.mine | has("list")]' "${WS}/.naqsha/settings.json"
+  assert_output '[false,false]'
 }
 
 # bats test_tags=issue:44
@@ -2159,7 +2225,7 @@ report() {
   assert_line 'ready: checks: md, sh, in .naqsha/settings.json for the steps after ready'
   assert_line 'ready: stage: pull-request, merge-queue, in .naqsha/settings.json for the steps after ready'
   run jq -c '[.limits, .stage, (.checks | keys), .checks.sh]' "${WS}/.naqsha/settings.json"
-  assert_output '[{"time":60},["pull-request","merge-queue"],["md","sh"],{"does":"Finds mistakes.","step":"lint","tool":"shellcheck","via":["prek"],"files":"changed","options":{"mode":"full"}}]'
+  assert_output '[{"time":60},["pull-request","merge-queue"],["md","sh"],{"does":"Finds mistakes.","step":"lint","tool":"shellcheck","via":["prek"],"files":"changed","options":{"mode":"full"},"list":null}]'
 }
 
 # bats test_tags=issue:37

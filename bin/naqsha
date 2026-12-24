@@ -57,7 +57,9 @@
 # handed to the steps in that file: native is podman, else docker, that answers; any other the
 # extension's to say), and reaches on GitHub (the token reaches the repo with its access, asked of
 # GitHub's API). checks and stage are handed to the steps in that file too, as the map says them,
-# and nothing of them is checked: naqsha ran compares the checks with what the steps ran.
+# each check with list, the files it gets this run (changed: Woodpecker's changed files still in
+# the checkout; null for every file), and nothing of them is checked: naqsha ran compares the
+# checks with what the steps ran.
 # options, uses, leaves, keeps, cleans, alone and takes are said on the map (a
 # name taken that the extension declares under sources is asked of it), as is a
 # service by a bare name that is a container the workflow starts (its own services:): Woodpecker
@@ -804,7 +806,7 @@ nq_builders() {
 # run from them, and naqsha ran compares them with what ran. A workflow that says neither is handed
 # neither, and no file is written for it. A file written this run keeps its keys.
 nq_checks_hand() {
-  local root=$1 hand to file said had='{}'
+  local root=$1 hand to file said had='{}' NQ_LISTS NQ_LISTS_SAID
   hand=$(jq -c '
     (.stage | if type == "array" then . elif type != "string" then []
        elif startswith("[") then (try fromjson catch [])
@@ -814,6 +816,9 @@ nq_checks_hand() {
       + (if $stage == [] then {} else {stage: $stage} end)
     | select(. != {})' <<<"$2") || return 0
   [[ -n ${hand} ]] || return 0
+  nq_checks_lists "${root}" "${hand}"
+  hand=$(jq -c --argjson l "${NQ_LISTS}" 'if has("checks") then .checks |= with_entries(
+      .key as $k | if $l | has($k) then .value.list = $l[$k] else . end) else . end' <<<"${hand}") || return 0
   to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"$2")
   case /${to}/ in
     */../* | //*) return 0 ;; # nq_settings has said so
@@ -828,6 +833,62 @@ nq_checks_hand() {
   while IFS= read -r said; do
     [[ -z ${said} ]] || echo "ready: ${said}, in ${to} for the steps after ready"
   done < <(jq -r '(.checks // empty | keys | "checks: \(join(", "))"), (.stage // empty | "stage: \(join(", "))")' <<<"${hand}" || true)
+  printf '%s' "${NQ_LISTS_SAID}"
+}
+
+# nq_checks_lists <root> <hand>: of the checks handed over, the files each gets this run (list),
+# by name, as JSON in NQ_LISTS; the log lines saying so in NQ_LISTS_SAID. files: changed gets the
+# paths in Woodpecker's CI_PIPELINE_FILES that are still in the checkout (<root>), so a deleted
+# file isn't handed over; files: every gets null, every file. So does changed when Woodpecker gives
+# no list (another event, or too many files), or when a changed path matches one of the check's
+# every-files-when globs (a glob's ** as bash's *, as nq_touches reads it). Any other word, such as
+# reached, gets no list: only the project knows it.
+nq_checks_lists() {
+  local root=$1 changed kept='' present count path name files globs glob hit why
+  NQ_LISTS='{}' NQ_LISTS_SAID=''
+  changed=null
+  if [[ -n ${CI_PIPELINE_FILES:-} ]]; then
+    changed=$(jq -c 'if type == "array" then [.[] | strings | select(. != "")] else null end' <<<"${CI_PIPELINE_FILES}" 2>/dev/null) || changed=null
+    [[ -n ${changed} ]] || changed=null
+  fi
+  if [[ ${changed} != null ]]; then
+    while IFS= read -r path; do
+      [[ ! -e ${root}/${path#./} && ! -L ${root}/${path#./} ]] || kept+="${path#./}"$'\n'
+    done < <(jq -r '.[]' <<<"${changed}" || true)
+  fi
+  present=$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"${kept}") || present='[]'
+  count=$(jq -r length <<<"${present}")
+  while IFS=$'\t' read -r name files globs; do
+    [[ -n ${name} ]] || continue
+    why=''
+    case ${files} in
+      every) why="its files is every" ;;
+      changed)
+        if [[ ${changed} == null ]]; then
+          why="Woodpecker gave no list of the changed files (CI_PIPELINE_FILES): another event, or too many files"
+        else
+          hit=''
+          while IFS= read -r glob; do
+            [[ -z ${glob} || -n ${hit} ]] && continue
+            while IFS= read -r path; do
+              # shellcheck disable=SC2053 # the glob is a pattern
+              if [[ ${path#./} == ${glob} ]]; then hit="${path#./} changed, which its every-files-when ${glob} matches"; break; fi
+            done < <(jq -r '.[]' <<<"${changed}" || true)
+          done < <(jq -r '.[]' <<<"${globs}" || true)
+          why=${hit}
+        fi ;;
+      *) continue ;;
+    esac
+    if [[ -n ${why} ]]; then
+      NQ_LISTS=$(jq -c --arg n "${name}" '.[$n] = null' <<<"${NQ_LISTS}")
+      NQ_LISTS_SAID+="ready: check ${name} gets every file (list: null): ${why}"$'\n'
+    else
+      NQ_LISTS=$(jq -c --arg n "${name}" --argjson p "${present}" '.[$n] = $p' <<<"${NQ_LISTS}")
+      NQ_LISTS_SAID+="ready: check ${name} gets ${count} of the changed files that are in the checkout (list)"$'\n'
+    fi
+  done < <(jq -r '.checks // {} | to_entries[] | select(.value | type == "object")
+    | "\(.key)\t\(.value.files // "-" | tostring)\t\(.value.when | if type == "object" then .["every-files-when"] else null end
+        | if type == "array" then map(strings) else [] end | tojson)"' <<<"$2" || true)
 }
 
 # nq_ext_source <root> <extension> <settings> <kind> <name> <need>: whether a source only the
