@@ -818,7 +818,7 @@ nq_checks_hand() {
   [[ -n ${hand} ]] || return 0
   nq_checks_lists "${root}" "${hand}"
   hand=$(jq -c --argjson l "${NQ_LISTS}" 'if has("checks") then .checks |= with_entries(
-      if $l | has(.key) then .value.list = $l[.key] else . end) else . end' <<<"${hand}") || return 0
+      .key as $k | if $l | has($k) then .value.list = $l[$k] else . end) else . end' <<<"${hand}") || return 0
   to=$(jq -r '.settings.to // ".naqsha/settings.json"' <<<"$2")
   case /${to}/ in
     */../* | //*) return 0 ;; # nq_settings has said so

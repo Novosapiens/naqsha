@@ -2225,7 +2225,7 @@ report() {
   assert_line 'ready: checks: md, sh, in .naqsha/settings.json for the steps after ready'
   assert_line 'ready: stage: pull-request, merge-queue, in .naqsha/settings.json for the steps after ready'
   run jq -c '[.limits, .stage, (.checks | keys), .checks.sh]' "${WS}/.naqsha/settings.json"
-  assert_output '[{"time":60},["pull-request","merge-queue"],["md","sh"],{"does":"Finds mistakes.","step":"lint","tool":"shellcheck","via":["prek"],"files":"changed","options":{"mode":"full"}}]'
+  assert_output '[{"time":60},["pull-request","merge-queue"],["md","sh"],{"does":"Finds mistakes.","step":"lint","tool":"shellcheck","via":["prek"],"files":"changed","options":{"mode":"full"},"list":null}]'
 }
 
 # bats test_tags=issue:37
