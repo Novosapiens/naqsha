@@ -396,6 +396,45 @@ steps:
 
 So `naqsha explain --checks` says, for each, where ShellCheck comes from and which files it gets.
 
+### What explain says of each cost
+
+Each setting in the table has a note for each of its values: its kind of cost, and one sentence on what the value does to it.
+`naqsha explain` prints the note under the line of the setting, indented, as `<kind of cost>: <note>`.
+The first workflow above has this under its program line:
+
+```text
+    program shellcheck: from the image koalaman/shellcheck-alpine:v0.10.0, no pin — The lint step runs ShellCheck.
+      Getting programs and images: from the step's image, so no download while the step runs
+      Getting programs and images: no pin, so its version can change from one run to the next
+```
+
+The clone has a note in every workflow, so a workflow with no ready step has one too.
+With `--json`, each workflow has `costs`, a list of its notes, and each need has `costs`, the notes of its line, when it has some.
+A note is `{path, subject, kind, setting, value, note}`: `path` is where the setting is in the ready step's settings (`["clone"]` for the clone), `subject` is what it is about (`program shellcheck`), and `setting` is its name in the table.
+An extension's own kinds have no notes: its `explain` says its own lines.
+
+`naqsha explain --costs` prints the map by kind of cost: a part per kind, in the table's order.
+A part has a row per workflow, or per check where the kind has a check's setting (`checks.<name>.files`), with each of the row's notes.
+A row the map has no setting for says `says nothing`.
+For the first workflow above, its first four parts are:
+
+```text
+Getting the repo:
+  lint: clone: starts from nothing, so it fetches the repo each run; clone: gets one commit, and fetches each file only when it is read
+
+Getting programs and images:
+  lint: image koalaman/shellcheck-alpine:v0.10.0: pulled before its step starts, unless the machine has it already; program shellcheck: from the step's image, so no download while the step runs; program shellcheck: no pin, so its version can change from one run to the next
+
+Starting things:
+  lint: says nothing
+
+How much a check covers:
+  lint check shellcheck: gets only the files a change touched
+```
+
+With `--json`, `explain --costs` prints one object: `kinds`, a list of `{kind, notes, rows}` in the same order, and `unreadable`.
+`notes` is the table's every `{setting, value, note}` for that kind, and each row is `{workflow, costs}`, or `{workflow, check, costs}`, with `costs` the row's notes (`[]` when the map says nothing).
+
 ## Service containers
 
 A workflow's own `services:` block starts containers beside its steps: a database, a cache, a mail server.
@@ -1622,7 +1661,7 @@ It asks GitHub with `GITHUB_TOKEN` when it is set (a private repo needs one).
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
-| `naqsha explain [<dir>] [--base <url>] [--checks] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path; with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs |
+| `naqsha explain [<dir>] [--base <url>] [--checks \| --costs] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path, and under each line that says a cost, [its note](#what-explain-says-of-each-cost); with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs. With `--costs`, only [the map by kind of cost](#what-explain-says-of-each-cost), a part per kind |
 | `naqsha lint [<dir>] [--strict] [--agents]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), and on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from); with `--strict`, a warning fails it too; with `--agents`, it fails on a workflow [no agent can take](#tasks-no-agent-can-take) too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |

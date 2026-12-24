@@ -3764,7 +3764,7 @@ EOF
   refute_line '    only main-changed'
   run "${NQ}" explain --json "${WS}/.woodpecker"
   assert_success
-  run jq -c '.workflows[0].ready | [.names.only, (.needs[] | select(.need == "only")), .settings.only]' <<<"${output}"
+  run jq -c '.workflows[0].ready | [.names.only, (.needs[] | select(.need == "only") | {need, path, why}), .settings.only]' <<<"${output}"
   assert_output '[{"main-changed":"a nightly runs only when main changed"},{"need":"only","path":["only"],"why":"It runs only when main changed."},"main-changed"]'
 }
 
@@ -4682,7 +4682,7 @@ X
   assert_success
   assert_line '    service secret:ROCKETCHAT_WEBHOOK: its address is in the secret ROCKETCHAT_WEBHOOK — The steps post the result to Rocket.Chat.'
   assert_line '    handed {"needs":{"widgets":["w"]},"hints":{}}'
-  run bash -c '"$1" explain --json "$2" | jq -c "[.workflows[0].ready | .settings.services, (.needs[] | select(.path[0] == \"services\"))]"' _ "${NQ}" "${WS}/.woodpecker"
+  run bash -c '"$1" explain --json "$2" | jq -c "[.workflows[0].ready | .settings.services, (.needs[] | select(.path[0] == \"services\") | {need, path, why})]"' _ "${NQ}" "${WS}/.woodpecker"
   assert_output '[[{"secret":"ROCKETCHAT_WEBHOOK"}],{"need":"services[\"secret:ROCKETCHAT_WEBHOOK\"]","path":["services","secret:ROCKETCHAT_WEBHOOK"],"why":"The steps post the result to Rocket.Chat."}]'
 }
 
@@ -4762,6 +4762,175 @@ Skipping work nothing needs'
     assert_success
     assert_output --partial 'naqsha lint: 1 ready steps, all as the schema says'
   done
+}
+
+# cost_flows: two workflows that do the same lint in different ways. lint gets ShellCheck from
+# its step's image, on each pull request, and checks the changed files; full downloads it, at a
+# pin, and checks every file once, in the merge queue, reusing no results.
+cost_flows() {
+  mkdir -p "${WS}/.woodpecker"
+  cat >"${WS}/.woodpecker/lint.yml" <<'YAML'
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Finds mistakes in the shell scripts a change touched.
+      stage: pull-request
+      images: [koalaman/shellcheck-alpine:v0.10.0]
+      programs:
+        shellcheck: {from: "image:koalaman/shellcheck-alpine:v0.10.0"}
+      checks:
+        shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, files: changed}
+      leaves: []
+      why:
+        images: {"koalaman/shellcheck-alpine:v0.10.0": The lint step starts from ShellCheck's image.}
+        programs: {shellcheck: The lint step runs ShellCheck.}
+  - name: lint
+    image: koalaman/shellcheck-alpine:v0.10.0
+    commands: [shellcheck ci/*.sh]
+YAML
+  cat >"${WS}/.woodpecker/full.yml" <<'YAML'
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Checks every shell script once, in the merge queue.
+      stage: merge-queue
+      programs:
+        shellcheck: {from: "https://example.test/shellcheck.tar.xz", pin: .woodpecker/full.yml}
+      checks:
+        shellcheck: {does: Finds mistakes in shell scripts., step: lint, tool: shellcheck, files: every, reuses: none}
+      leaves: []
+      why:
+        programs: {shellcheck: The lint step runs ShellCheck.}
+  - name: lint
+    image: alpine:3.20
+    commands: [./shellcheck ci/*.sh]
+YAML
+}
+
+# bats test_tags=issue:107
+@test "costs: each setting the README's cost table names has a note in the same kind, and each value of its enum one too" {
+  local row kind settings
+  cost_flows
+  run "${NQ}" explain --costs --json "${WS}/.woodpecker"
+  assert_success
+  local view="${output}"
+  while IFS= read -r row; do
+    kind=$(cut -d'|' -f2 <<<"${row}" | sed 's/^ *//; s/ *$//')
+    settings=$(cut -d'|' -f3 <<<"${row}" | grep -o '`[^`]*`' | tr -d '`' | LC_ALL=C sort -u)
+    run jq -r --arg k "${kind}" '.kinds[] | select(.kind == $k) | [.notes[].setting] | unique[]' <<<"${view}"
+    assert_success
+    assert_output "${settings}"
+  done < <(cost_section | grep '^| ' | grep -v '^| Kind of cost \|^| ---')
+  # Each value a setting's enum allows has a note.
+  run bash -c '"$1" schema | jq -c "[.properties.trigger.enum, .properties.clone.properties.history.enum,
+      .\"\$defs\".needs.properties.history.enum, .properties.makes.properties.caches.additionalProperties.properties[\"cleaned-by\"].enum,
+      .properties.moves.additionalProperties.items.properties.sends.enum]"' _ "${NQ}"
+  assert_success
+  local enums="${output}"
+  run jq -c --argjson e "${enums}" '[.kinds[].notes[]] as $n
+    | def vals($s): [$n[] | select(.setting == $s) | .value];
+      [($e[0] - vals("trigger")), ($e[1] - vals("clone")), ($e[2] - vals("history")),
+       ($e[3] - vals("makes.caches.<name>.cleaned-by")), ($e[4] - vals("moves.<name>"))]' <<<"${view}"
+  assert_output '[[],[],[],[],[]]'
+}
+
+# bats test_tags=issue:107
+@test "costs: explain prints each cost's note under its line, indented, and --json carries them under costs" {
+  cost_flows
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_output --partial "    program shellcheck: from the image koalaman/shellcheck-alpine:v0.10.0, no pin — The lint step runs ShellCheck.
+      Getting programs and images: from the step's image, so no download while the step runs
+      Getting programs and images: no pin, so its version can change from one run to the next"
+  assert_output --partial "    image koalaman/shellcheck-alpine:v0.10.0 — The lint step starts from ShellCheck's image.
+      Getting programs and images: pulled before its step starts, unless the machine has it already"
+  assert_output --partial "  stage: pull-request
+    When a check runs: runs on each pull request"
+  assert_line '    How much a check covers: gets only the files a change touched'
+  assert_line '    Getting the repo: starts from nothing, so it fetches the repo each run'
+  assert_line '    Getting the repo: gets one commit, and fetches each file only when it is read'
+  assert_line '      Getting programs and images: downloaded while the step runs, each run'
+  assert_line '      Getting programs and images: pinned, so its version changes only when its pin does'
+  assert_line '    When a check runs: runs once in the merge queue, before a merge'
+  assert_line '    How much a check covers: gets every file, each run'
+  assert_line '    Reusing results: always runs, reusing no results'
+  run "${NQ}" explain --json "${WS}/.woodpecker"
+  assert_success
+  local map="${output}"
+  # A need carries the notes of its line.
+  run jq -c '.workflows[] | select(.workflow == "lint") | .ready.needs[] | select(.need == "programs.shellcheck") | .costs | map([.kind, .setting, .value, .subject])' <<<"${map}"
+  assert_output '[["Getting programs and images","programs.<name>.from","image","program shellcheck"],["Getting programs and images","programs.<name>.pin","none","program shellcheck"]]'
+  # The workflow carries every note, with where its setting is.
+  run jq -c '.workflows[] | select(.workflow == "full") | [.costs[] | [.path, .value]]' <<<"${map}"
+  assert_output '[[["clone"],"nothing"],[["clone"],"partial"],[["programs","shellcheck","from"],"url"],[["programs","shellcheck","pin"],"pinned"],[["stage"],"merge-queue"],[["checks","shellcheck","files"],"every"],[["checks","shellcheck","reuses"],"none"]]'
+  run jq -c '.workflows[] | select(.workflow == "full") | .costs[] | select(.value == "url") | .note' <<<"${map}"
+  assert_output '"downloaded while the step runs, each run"'
+}
+
+# bats test_tags=issue:107
+@test "costs: explain --costs prints the eight kinds in the README's order, a row per workflow or check, and says nothing where the map is silent" {
+  cost_flows
+  run "${NQ}" explain --costs "${WS}/.woodpecker"
+  assert_success
+  assert_line '  lint: image koalaman/shellcheck-alpine:v0.10.0: pulled before its step starts, unless the machine has it already; program shellcheck: from the step'"'"'s image, so no download while the step runs; program shellcheck: no pin, so its version can change from one run to the next'
+  assert_line '  full: program shellcheck: downloaded while the step runs, each run; program shellcheck: pinned, so its version changes only when its pin does'
+  assert_line '  lint: clone: starts from nothing, so it fetches the repo each run; clone: gets one commit, and fetches each file only when it is read'
+  assert_line '  lint check shellcheck: gets only the files a change touched'
+  assert_line '  full check shellcheck: gets every file, each run'
+  assert_line '  full: stage merge-queue: runs once in the merge queue, before a merge'
+  assert_line '  lint: stage pull-request: runs on each pull request'
+  assert_line '  full check shellcheck: always runs, reusing no results'
+  assert_line '  lint check shellcheck: says nothing'
+  assert_line '  lint: says nothing'
+  # The parts, in the README's order.
+  run bash -c 'grep "^| " | grep -v "^| Kind of cost \|^| ---" | cut -d"|" -f2 | sed "s/^ *//;s/ *$//;s/$/:/"' < <(cost_section)
+  local kinds="${output}"
+  run bash -c '"$1" explain --costs "$2" | grep -v "^ \|^$"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output "${kinds}"
+  # Starting things has a row per workflow, each saying nothing; How much a check covers, one per check.
+  run bash -c '"$1" explain --costs "$2" | sed -n "/^Starting things:/,/^$/p"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output 'Starting things:
+  full: says nothing
+  lint: says nothing'
+  run bash -c '"$1" explain --costs "$2" | sed -n "/^How much a check covers:/,/^$/p" | grep -c "^  "' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output 2
+}
+
+# bats test_tags=issue:107
+@test "costs: explain --costs --json prints the same as one object: the kinds, their notes and their rows" {
+  cost_flows
+  run "${NQ}" explain --costs --json "${WS}/.woodpecker"
+  assert_success
+  local view="${output}"
+  run jq -r '.kinds[].kind' <<<"${view}"
+  assert_output 'Getting the repo
+Getting programs and images
+Starting things
+How much a check covers
+When a check runs
+Reusing results
+Moving work to another machine
+Skipping work nothing needs'
+  run jq -c '.unreadable, (.kinds[] | select(.kind == "How much a check covers") | .rows | map([.workflow, .check, (.costs | map(.value))]))' <<<"${view}"
+  assert_output '[]
+[["full","shellcheck",["every"]],["lint","shellcheck",["changed"]]]'
+  run jq -c '.kinds[] | select(.kind == "Starting things") | .rows' <<<"${view}"
+  assert_output '[{"workflow":"full","costs":[]},{"workflow":"lint","costs":[]}]'
+  run jq -c '.kinds[] | select(.kind == "Getting programs and images") | .rows[] | select(.workflow == "lint") | .costs | map(.note)' <<<"${view}"
+  assert_output '["pulled before its step starts, unless the machine has it already","from the step'"'"'s image, so no download while the step runs","no pin, so its version can change from one run to the next"]'
+}
+
+# bats test_tags=issue:107
+@test "costs: explain --costs maps this repo's own CI, and agents names it" {
+  run "${NQ}" explain --costs "${NAQSHA_ROOT}/.woodpecker"
+  assert_success
+  assert_line 'Getting the repo:'
+  assert_line --regexp '^  test: '
+  run "${NQ}" agents
+  assert_success
+  assert_output --partial 'naqsha explain --costs'
 }
 
 # Woodpecker, as Neev's was on 2026-12-14 (1797220000), the day its workflows' labels changed
