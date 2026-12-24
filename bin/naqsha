@@ -638,91 +638,117 @@ nq_self_github() {
   printf '%s\n' "${repo}"
 }
 
-# nq_reaches <root> <settings>: each repo on GitHub a ready step's reaches names (self, a
-# github.com/<owner>/<repo>, or the repo a file's NAME= line names) is reached by its token with its
-# access, asked of GitHub's API: 200 is read, and .permissions.push write. One with no token (the
-# steps only read it) is asked of without one: 200 is a repo anyone can read. A token whose secret is
-# missing already isn't asked with. Any other place is the extension's (nq_ext_check hands it
-# over), else it is noted as one nobody here checks. No token is printed.
+# nq_reach_repo <root> <need> <key> <kind>: sets repo, the caller's variable, to the <owner>/<repo>
+# on GitHub a reaches key names (self, a github.com/<owner>/<repo>, or the repo a file's NAME= line
+# names), or to "" when it names none. A file key whose file or line isn't there is missing, and it
+# returns 1.
+nq_reach_repo() {
+  local root=$1 need=$2 key=$3 kind=$4 file name
+  repo=""
+  case ${kind} in
+    self) repo=$(nq_self_github) || repo="" ;;
+    github) repo=${key#github.com/} ;;
+    file)
+      file=${key%%#*} name=${key#*#}
+      if [[ ! -f "${root}/${file}" ]]; then
+        nq_missing "${need}" "the checkout has no ${file}" "Add ${file} with a ${name}=<owner>/<repo> line, or fix the key."
+        return 1
+      fi
+      repo=$(sed -n "s/^${name}=//p" "${root}/${file}" 2>/dev/null) || repo=""
+      repo=${repo%%$'\n'*} repo=${repo%$'\r'} repo=${repo#[\"\']} repo=${repo%[\"\']}
+      if [[ ! ${repo} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        nq_missing "${need}" "${file} has no ${name}= line that names a repo as <owner>/<repo>" "Write ${name}=<owner>/<repo> in ${file}."
+        return 1
+      fi ;;
+    *) ;;
+  esac
+}
+
+# nq_reach_unchecked <need> <kind>: notes a place reached that isn't a repo on GitHub, when no
+# extension is set to check it.
+nq_reach_unchecked() {
+  if [[ $2 == self ]]; then
+    echo "ready: note: $1: not checked: this repo isn't on GitHub, or Woodpecker didn't say which it is (CI_REPO), and no extension is set to check it"
+  else
+    echo "ready: note: $1: not checked: Naqsha checks only repos on GitHub, and no extension is set to check it"
+  fi
+}
+
+# nq_reach_open <need> <repo>: a repo the steps only read, with no token, is asked of GitHub's API
+# without one: 200 is a repo anyone can read.
+nq_reach_open() {
+  local need=$1 repo=$2 code
+  code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -o /dev/null -w '%{http_code}' \
+    -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${repo}" 2>/dev/null) || code=${code:-000}
+  case ${code} in
+    200) nq_ok "${need}" "github.com/${repo} can be read without a token" ;;
+    000 | 5??)
+      nq_missing "${need}" "GitHub doesn't answer (HTTP ${code})" "Check this machine's network and GitHub's status, then run the pipeline again." ;;
+    403 | 429)
+      nq_missing "${need}" "GitHub won't answer without a token (HTTP ${code}), as it limits how often it is asked" "Run the pipeline again later, or give it a token, one of the ready step's secrets." ;;
+    *)
+      nq_missing "${need}" "github.com/${repo} can't be read without a token (HTTP ${code}): it is private, or isn't there" "Give it a token that can read it, or fix the repo's name." ;;
+  esac
+}
+
+# nq_reach_token <settings> <need> <access> <token> <repo>: the repo is reached by its token with
+# its access, asked of GitHub's API: 200 is read, and .permissions.push write. A token that isn't
+# under secrets is missing; one whose secret is missing already isn't asked with. No token is printed.
+nq_reach_token() {
+  local settings=$1 need=$2 access=$3 token=$4 repo=$5 value body code got
+  if ! jq -e --arg t "${token}" '.secrets // {} | has($t)' <<<"${settings}" >/dev/null; then
+    nq_missing "${need}" "its token, ${token}, isn't under the ready step's secrets" "Add ${token} under the ready step's secrets, with its from_secret."
+    return 0
+  fi
+  # shellcheck disable=SC2310 # its status is the test
+  if nq_known_missing "secret ${token}"; then
+    echo "ready: note: ${need}: not checked, as its token, ${token}, is missing (above)"
+    return 0
+  fi
+  value=$(jq -j --arg t "${token}" '.secrets[$t] | if type == "string" then . else "" end' <<<"${settings}"; printf x)
+  value=${value%x}
+  body=$(mktemp) || nq_fail "couldn't make a temporary file"
+  code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -o "${body}" -w '%{http_code}' -H "Authorization: Bearer ${value}" \
+    -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${repo}" 2>/dev/null) || code=${code:-000}
+  got=$(jq -r 'if .permissions.push == true then "write" else "read" end' "${body}" 2>/dev/null) || got="read"
+  rm -f "${body}"
+  case ${code} in
+    200)
+      if [[ ${access} == write && ${got} != write ]]; then
+        nq_missing "${need}" "${token} can only read github.com/${repo}, and the steps write to it" "Give ${token}'s account write access to github.com/${repo}, or set a ${token} that has it."
+      else
+        nq_ok "${need}" "${token} can ${got} github.com/${repo}"
+      fi ;;
+    000 | 5??)
+      nq_missing "${need}" "GitHub doesn't answer (HTTP ${code})" "Check this machine's network and GitHub's status, then run the pipeline again." ;;
+    *)
+      nq_missing "${need}" "${token} can't reach github.com/${repo} (HTTP ${code})" "Give ${token}'s account access to github.com/${repo}, or set a ${token} that has it." ;;
+  esac
+}
+
+# nq_reaches <root> <settings>: each place a ready step's reaches names is checked. A repo on GitHub
+# (nq_reach_repo) is asked of with its token (nq_reach_token), or with none when it has none
+# (nq_reach_open). Any other place is the extension's (nq_ext_check hands it over), else it is noted
+# as one nobody here checks (nq_reach_unchecked).
 nq_reaches() {
-  local root=$1 settings=$2 ext key access token kind need repo file name value body code got
+  local root=$1 settings=$2 ext key access token kind need repo
   ext=$(jq -r '.extension // ""' <<<"${settings}")
   while IFS=$'\t' read -r key access token kind; do
     [[ -n ${key} ]] || continue
     # A tab is whitespace to read, so an empty field is sent as -, which no access or token is.
     [[ ${access} != - ]] || access=""
     [[ ${token} != - ]] || token=""
-    need="reaches ${key}" repo=""
-    case ${kind} in
-      self) repo=$(nq_self_github) || repo="" ;;
-      github) repo=${key#github.com/} ;;
-      file)
-        file=${key%%#*} name=${key#*#}
-        if [[ ! -f "${root}/${file}" ]]; then
-          nq_missing "${need}" "the checkout has no ${file}" "Add ${file} with a ${name}=<owner>/<repo> line, or fix the key."
-          continue
-        fi
-        repo=$(sed -n "s/^${name}=//p" "${root}/${file}" 2>/dev/null) || repo=""
-        repo=${repo%%$'\n'*} repo=${repo%$'\r'} repo=${repo#[\"\']} repo=${repo%[\"\']}
-        if [[ ! ${repo} =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-          nq_missing "${need}" "${file} has no ${name}= line that names a repo as <owner>/<repo>" "Write ${name}=<owner>/<repo> in ${file}."
-          continue
-        fi ;;
-      *) ;;
-    esac
+    need="reaches ${key}"
+    # shellcheck disable=SC2310 # its status is the test
+    nq_reach_repo "${root}" "${need}" "${key}" "${kind}" || continue
     if [[ -z ${repo} ]]; then
       # The extension is handed it (nq_ext_check); with none, nobody checks it.
-      [[ -z ${ext} ]] || continue
-      if [[ ${kind} == self ]]; then
-        echo "ready: note: ${need}: not checked: this repo isn't on GitHub, or Woodpecker didn't say which it is (CI_REPO), and no extension is set to check it"
-      else
-        echo "ready: note: ${need}: not checked: Naqsha checks only repos on GitHub, and no extension is set to check it"
-      fi
-      continue
+      [[ -n ${ext} ]] || nq_reach_unchecked "${need}" "${kind}"
+    elif [[ -z ${token} ]]; then
+      nq_reach_open "${need}" "${repo}"
+    else
+      nq_reach_token "${settings}" "${need}" "${access}" "${token}" "${repo}"
     fi
-    if [[ -z ${token} ]]; then
-      # A repo the steps only read, with no token: anyone can read it, or the steps can't.
-      code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -o /dev/null -w '%{http_code}' \
-        -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${repo}" 2>/dev/null) || code=${code:-000}
-      case ${code} in
-        200) nq_ok "${need}" "github.com/${repo} can be read without a token" ;;
-        000 | 5??)
-          nq_missing "${need}" "GitHub doesn't answer (HTTP ${code})" "Check this machine's network and GitHub's status, then run the pipeline again." ;;
-        403 | 429)
-          nq_missing "${need}" "GitHub won't answer without a token (HTTP ${code}), as it limits how often it is asked" "Run the pipeline again later, or give it a token, one of the ready step's secrets." ;;
-        *)
-          nq_missing "${need}" "github.com/${repo} can't be read without a token (HTTP ${code}): it is private, or isn't there" "Give it a token that can read it, or fix the repo's name." ;;
-      esac
-      continue
-    fi
-    if ! jq -e --arg t "${token}" '.secrets // {} | has($t)' <<<"${settings}" >/dev/null; then
-      nq_missing "${need}" "its token, ${token}, isn't under the ready step's secrets" "Add ${token} under the ready step's secrets, with its from_secret."
-      continue
-    fi
-    # shellcheck disable=SC2310 # its status is the test
-    if nq_known_missing "secret ${token}"; then
-      echo "ready: note: ${need}: not checked, as its token, ${token}, is missing (above)"
-      continue
-    fi
-    value=$(jq -j --arg t "${token}" '.secrets[$t] | if type == "string" then . else "" end' <<<"${settings}"; printf x)
-    value=${value%x}
-    body=$(mktemp) || nq_fail "couldn't make a temporary file"
-    code=$(curl -sS -m "${NQ_ANSWER_SECONDS}" -o "${body}" -w '%{http_code}' -H "Authorization: Bearer ${value}" \
-      -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${repo}" 2>/dev/null) || code=${code:-000}
-    got=$(jq -r 'if .permissions.push == true then "write" else "read" end' "${body}" 2>/dev/null) || got="read"
-    rm -f "${body}"
-    case ${code} in
-      200)
-        if [[ ${access} == write && ${got} != write ]]; then
-          nq_missing "${need}" "${token} can only read github.com/${repo}, and the steps write to it" "Give ${token}'s account write access to github.com/${repo}, or set a ${token} that has it."
-        else
-          nq_ok "${need}" "${token} can ${got} github.com/${repo}"
-        fi ;;
-      000 | 5??)
-        nq_missing "${need}" "GitHub doesn't answer (HTTP ${code})" "Check this machine's network and GitHub's status, then run the pipeline again." ;;
-      *)
-        nq_missing "${need}" "${token} can't reach github.com/${repo} (HTTP ${code})" "Give ${token}'s account access to github.com/${repo}, or set a ${token} that has it." ;;
-    esac
   done < <(jq -r "${NQ_JQ}"' .reaches // {} | objects | to_entries[] | select(.value | type == "object")
     | "\(.key)\t\(.value.access // "-")\t\(.value.token // "-")\t\(.key | nq_reach_kind)"' <<<"${settings}" || true)
 }
