@@ -2148,6 +2148,113 @@ ready: test has all it needs'
   assert_success
 }
 
+# bats test_tags=issue:83
+@test "check stage: a check with a stage of its own is only in those columns of explain --checks, and explain and --json say it" {
+  local p="{rustfmt: ${TOOLS_IMAGE}, shellcheck: ${TOOLS_IMAGE}}"
+  checked pr '[pull-request, nightly]' '{fmt: {does: Finds unformatted code., step: lint, tool: rustfmt, files: every, stage: pull-request}, sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '  check fmt: rustfmt, files: every, in step lint — Finds unformatted code.; only at pull-request'
+  assert_line '  check sh: shellcheck, files: every, in step lint — Finds shell mistakes.'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  local img='from the image alpine:3.20'
+  assert_output "| Tool | Check | pull-request | nightly | What it finds | Programs |
+| --- | --- | --- | --- | --- | --- |
+| rustfmt | fmt | every (pr) | – | Finds unformatted code. | rustfmt: ${img} |
+| shellcheck | sh | every (pr) | every (pr) | Finds shell mistakes. | shellcheck: ${img} |"
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".columns, (.checks[] | [.check, .stage, .workflow_stage])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["pull-request","nightly"]'
+  assert_line '["fmt","pull-request",["pull-request","nightly"]]'
+  assert_line '["sh",["pull-request","nightly"],null]'
+}
+
+# bats test_tags=issue:83
+@test "check stage: lint fails on a check's stage its workflow doesn't have, and the schema takes a word or a list" {
+  checked pr '[pull-request, nightly]' '{fmt: {does: Finds unformatted code., step: lint, tool: rustfmt, files: every, stage: [nightly, merge-queue]}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "pr.yml: its ready step's check fmt runs at the stage merge-queue, which isn't one of its workflow's (its stage says pull-request, nightly): add merge-queue to the workflow's stage, or take it off the check's"
+  refute_line --partial 'runs at the stage nightly'
+  checked pr '' '{fmt: {does: Finds unformatted code., step: lint, tool: rustfmt, files: every, stage: nightly}}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "pr.yml: its ready step's check fmt runs at the stage nightly, which isn't one of its workflow's (its ready step says no stage): add nightly to the workflow's stage, or take it off the check's"
+  local bad
+  for bad in '[]' '[nightly, nightly]' 'Nightly'; do
+    checked pr nightly "{fmt: {does: Finds unformatted code., step: lint, tool: rustfmt, files: every, stage: ${bad}}}"
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "pr.yml: the ready step's settings aren't what the schema allows"
+  done
+}
+
+# bats test_tags=issue:83
+@test "check stage: the repeat warning counts a check only at its own stages" {
+  local p="{shellcheck: ${TOOLS_IMAGE}}"
+  # One check on pull requests, one only each night: no repeat before a merge.
+  checked pr '[pull-request, nightly]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, stage: pull-request}, all: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every, stage: nightly}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # The same two at the workflow's stages repeat.
+  checked pr '[pull-request, nightly]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed}, all: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial 'warning: shellcheck runs twice before a merge on files that overlap'
+  # A check of a workflow at pull-request and merge-queue that runs only at one of them doesn't repeat itself.
+  checked pr '[pull-request, merge-queue]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, stage: merge-queue}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  # And one in another workflow is counted at its own stage only.
+  checked pr '[pull-request, nightly]' '{sh: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: changed, stage: nightly}}' "${p}"
+  checked queue merge-queue '{all: {does: Finds shell mistakes., step: lint, tool: shellcheck, files: every}}' "${p}"
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+}
+
+# reused <reuses>: the workflows made_things writes, and one, lint, whose check unit reuses that.
+reused() {
+  made_things
+  checked lint '' "{unit: {does: Runs the unit tests., step: lint, tool: go test, files: reached, reuses: $1}}"
+}
+
+# bats test_tags=issue:83
+@test "check reuses: lint passes a cache a workflow makes, or none, and fails on a name that is no cache" {
+  reused php-deps
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  reused none
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_success
+  reused test-results
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "lint.yml: its ready step's check unit reuses test-results, which is no cache a workflow makes (makes.caches), no name its ready step takes: name the cache its results come from, or none for a check that always runs"
+  reused 'Not A Name'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial "lint.yml: the ready step's settings aren't what the schema allows"
+}
+
+# bats test_tags=issue:83
+@test "check reuses: explain says it on the check's line, --checks in its cell, --json carries it" {
+  made_things
+  checked lint '' '{unit: {does: Runs the unit tests., step: lint, tool: go test, files: reached, reuses: php-deps}, live: {does: Calls the real service., step: lint, tool: go test, files: every, reuses: none}}'
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line "  check unit: go test, files: reached, in step lint — Runs the unit tests.; reuses its results from the cache php-deps when what it reads didn't change"
+  assert_line '  check live: go test, files: every, in step lint — Calls the real service.; always runs, reusing no results'
+  run "${NQ}" explain "${WS}/.woodpecker" --checks
+  assert_success
+  assert_line '| go test | live | every (always runs) | Calls the real service. |'
+  assert_line '| go test | unit | reached (reuses php-deps) | Runs the unit tests. |'
+  run bash -c '"$1" explain "$2" --checks --json | jq -c ".checks[] | [.check, .reuses]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '["live","none"]'
+  assert_line '["unit","php-deps"]'
+}
+
 # staged <name> <stage> <when, YAML flow>: a workflow at that stage that runs on that when.
 staged() {
   mkdir -p "${WS}/.woodpecker"
@@ -2714,6 +2821,79 @@ programmed() {
   run "${NQ}" paths "${WS}/.woodpecker" tools
   assert_line 'tools.lock'
   assert_line '.bazelversion'
+}
+
+# run_once <programs> <once> <why.once>: a workflow, tools, with steps lint and test, whose ready
+# step lists those programs (each with its reason) and once.
+run_once() {
+  workflow tools "steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints and tests the change.
+      leaves: []
+      programs: $1
+      once: $2
+      why: {programs: $(yq -o=json -I=0 'map_values("a step runs it.")' <<<"$1"), once: $3}
+  - {name: lint, image: bash, commands: [make lint]}
+  - {name: test, image: bash, commands: [make test]}"
+}
+
+# bats test_tags=issue:83
+@test "program steps: the schema takes steps, compiled and once; explain says each, --json carries them" {
+  run_once '{bazel: {from: checkout, steps: [lint, test]}, addlicense: {from: checkout, compiled: true}, jq: {from: checkout}}' '[bazel]' \
+    '{bazel: Bazel takes a minute to start.}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
+  run "${NQ}" explain "${WS}/.woodpecker"
+  assert_success
+  assert_line '    program bazel: from the checkout, no pin, run by steps lint, test — a step runs it.'
+  assert_line '    program addlicense: from the checkout, no pin, built from source each run — a step runs it.'
+  assert_line '    program jq: from the checkout, no pin — a step runs it.'
+  assert_line '    once bazel: the steps of one run start it only once — Bazel takes a minute to start.'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | select(.workflow == \"tools\") | .ready | (.settings.programs.bazel, .settings.programs.addlicense, .settings.once, [.needs[] | select(.path[0] == \"once\") | .why])"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_line '{"from":"checkout","steps":["lint","test"]}'
+  assert_line '{"from":"checkout","compiled":true}'
+  assert_line '["bazel"]'
+  assert_line '["Bazel takes a minute to start."]'
+  # steps is a list of names, compiled is true or false, once is a list of names, each once.
+  local bad
+  for bad in '{x: {from: checkout, steps: lint}}' '{x: {from: checkout, compiled: yes-please}}'; do
+    run_once "${bad}" '[]' '{}'
+    run "${NQ}" lint "${WS}/.woodpecker"
+    assert_failure 1
+    assert_line --partial "tools.yml: the ready step's settings aren't what the schema allows"
+  done
+  run_once '{x: {from: checkout}}' '[x, x]' '{x: it is slow.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line --partial "tools.yml: the ready step's settings aren't what the schema allows"
+}
+
+# bats test_tags=issue:83
+@test "program steps: lint fails on a program's step that isn't there, a once that is no program, and a once with no reason" {
+  run_once '{bazel: {from: checkout, steps: [lint, deploy]}, go: {from: checkout}}' '[bazel, buck, go]' \
+    '{bazel: it is slow., buck: it is slow.}'
+  run "${NQ}" lint "${WS}/.woodpecker"
+  assert_failure 1
+  assert_line "tools.yml: its ready step's programs.bazel is run by step deploy, which no step after ready is: name one of lint, test"
+  assert_line "tools.yml: its ready step's once names buck, which isn't a program on its list: add buck to programs, with its from, or take it off once"
+  assert_line --partial "tools.yml: the ready step's need once.go has no reason"
+  refute_line --partial 'once names bazel'
+  refute_line --partial 'once names go'
+  # A program under hints is on the list too.
+  workflow tools 'steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Lints the change.
+      leaves: []
+      once: [bazel]
+      hints: {programs: {bazel: {from: checkout}}}
+      why: {once: {bazel: it is slow.}, hints: {programs: {bazel: a step runs it.}}}
+  - {name: lint, image: bash, commands: [make lint]}'
+  run "${NQ}" lint --strict "${WS}/.woodpecker"
+  assert_success
 }
 
 @test "paths: a workflow named as a folder in the current directory is the workflow, not the folder" {
@@ -4038,10 +4218,9 @@ Skipping work nothing needs'
   assert_line 'checks.<name>.files'
   run not_in_schema < <(cost_settings)
   assert_output ''
-  # A README whose table names a setting the schema doesn't have fails, naming it.
-  sed 's/\[`alone`\](#settings)/[`alone`](#settings), [`checks.<name>.reuses`](#settings)/' "${NAQSHA_ROOT}/README.md" >"${BATS_TEST_TMPDIR}/README.md"
-  run not_in_schema < <(cost_settings "${BATS_TEST_TMPDIR}/README.md")
-  assert_output 'checks.<name>.reuses'
+  # A setting the schema doesn't have is named.
+  run not_in_schema < <(printf '%s\n' 'programs.<name>.from' 'checks.<name>.costs' 'checks.<name>.reuses')
+  assert_output 'checks.<name>.costs'
 }
 
 # bats test_tags=issue:79

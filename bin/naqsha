@@ -2344,7 +2344,7 @@ NQ_EXPLAIN_JQ="${NQ_JQ}"'
             if .pin then ", pinned in \(link(.pin))" else ", no pin" end)\(
             if .fallback then ", else from \(.fallback)" else "" end)\(
             if .compiled == true then ", built from source each run" else "" end)\(
-            .steps | arrays | if . == [] then "" else ", run by step\(if length > 1 then "s" else "" end) \(map(tostring) | join(", "))" end)\($w)\(because($r; $at + ["programs", $p]))"),
+            .steps // [] | if (type != "array") or . == [] then "" else ", run by step\(if length > 1 then "s" else "" end) \(map(tostring) | join(", "))" end)\($w)\(because($r; $at + ["programs", $p]))"),
       ($n.once // [] | arrays | .[] | strings
         | "once \(.): the steps of one run start it only once\($w)\(because($r; $at + ["once", .]))"),
       ($n.reaches // {} | objects | to_entries[] | .key as $k | .value | objects

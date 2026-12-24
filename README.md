@@ -626,6 +626,23 @@ programs:
   - another program on the list that fetches it (`bazel`, `go`, `npm`, `apk`, `cargo-binstall`).
 - `pin`: the file that pins its version, a path from the checkout's root. Optional.
 - `fallback`: one `https://` site the same pinned version comes from when `from` doesn't answer. Only a program with a `pin` has one.
+- `steps`: the steps that run it, by name. Optional: left out, any step may.
+- `compiled`: `true` when the steps build it from source while they run (`go run`, `cargo install`). Optional; default `false`.
+
+`steps` shows that several steps of one run each get the same program, where one download would do.
+Lemmy's `cargo-binstall` is downloaded by three of its steps:
+
+```yaml
+programs:
+  cargo-binstall: {from: "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz", steps: [check_typos, cargo_shear, check_diesel_schema]}
+```
+
+`compiled` shows a program built each run that could come ready-made:
+
+```yaml
+programs:
+  addlicense: {from: go, compiled: true}
+```
 
 Each program has its reason under `why.programs.<name>`, and a program may be a hint too.
 
@@ -639,13 +656,33 @@ A program from an image by a bare name that the workflow doesn't make, and that 
 - a `from` that names a program that isn't on the list (at the top or under `hints`)
 - a `pin` that isn't in the checkout
 - a program from an image a workflow makes (`image:<name>`) that the image's `holds` doesn't list, and the same for a cache (`cache:<name>`)
+- a name in a program's `steps` that no step after ready has
 
 It warns on a program with no `pin` (one from the checkout, an image or a cache has its version there), and on an image reference, in `images` or in a program's `from`, with no fixed tag or digest: no tag, or `latest`, `next`, `nightly` or `edge`.
 So Lemmy's map, as it is, gets a warning for each program it fetches unpinned, and one for `rustlang/rust:nightly`.
 These are warnings, so a project's first map doesn't fail on them; `naqsha lint --strict` fails on them.
 
 `naqsha paths` counts each `pin` file.
-`naqsha explain` shows each program with where it comes from, its pin and its fallback; with `--json`, they are under the ready step's `settings`.
+`naqsha explain` shows each program with where it comes from, its pin, its fallback, whether it is built from source each run, and the steps that run it; with `--json`, they are under the ready step's `settings`.
+
+### Programs started once a run
+
+Some programs take long to start, such as a build tool that loads the whole project first.
+A project may have one step run every check that needs such a program, so the run starts it only once.
+`once` names those programs, each with its reason:
+
+```yaml
+once: [bazel]
+why:
+  once: {bazel: Bazel takes a minute to start, so one step runs every check that needs it.}
+```
+
+Each item is a program on the `programs` list, at the top or under `hints`.
+It is a fact the map says, so the plugin checks nothing of it.
+`naqsha explain` prints each on a line of its own: `once bazel: the steps of one run start it only once — Bazel takes a minute to start, …`.
+With `--json`, it is under the ready step's `settings`.
+
+`naqsha lint` fails on a `once` item that isn't on `programs`, and on one with no reason under `why.once`.
 
 ## Rules the steps keep
 
@@ -751,6 +788,8 @@ checks:
 - `otherwise`: what runs when the check can't.
 - `again`: why it runs although the tool gets those files elsewhere too.
 - `when`: when it runs, beyond its workflow's own `when` (see [below](#when-a-check-runs)).
+- `stage`: the stages it runs at, when it runs at only some of its workflow's (see [below](#a-checks-own-stage)).
+- `reuses`: the cache its results come from when what it reads didn't change, or `none` for a check that always runs (see [below](#a-checks-own-stage)).
 - `fix`: when the step can also fix what the check finds, the `command` it runs in place of the check alone, which writes the fix; with `push: true` (default `false`), the step pushes what it changed to the branch as one commit. A check that fixes doesn't need a second workflow to run the tool again, and the map shows the one run.
 
 All but the first four are optional, and so are `checks` and `stage`.
@@ -761,7 +800,7 @@ All but the first four are optional, and so are `checks` and `stage`.
 A workflow with checks and no `stage` has a column of its own.
 With `--json`, it prints them as data, for a project to add to: each check's `programs` has each program with its `source` (`programs`, `runs`, `checkout`, or `null`).
 
-`naqsha lint` fails on a check that names a step the workflow doesn't have.
+`naqsha lint` fails on a check that names a step the workflow doesn't have, on a check's `stage` that isn't one of its workflow's, and on a `reuses` that names no cache.
 It warns when one tool gets files that overlap twice before a merge, with no `again` on either check: in one workflow, or in two whose stages include `pull-request` or `merge-queue`. A check with a `fix` counts like any other.
 A check in a workflow whose stages are both `pull-request` and `merge-queue` runs twice before a merge too, and is warned of unless it says `again`.
 `every` overlaps any other files, and `changed` overlaps `reached`.
@@ -841,6 +880,36 @@ A merge-queue branch is one whose name has `merge-queue`, `merge_queue` or `gh-r
 `tag`, `manual`, `deployment` and other events are at no stage, and aren't checked.
 A stage that is the project's own word isn't checked, and a workflow with one isn't warned of for an event its other stages don't cover, as its own word may.
 Where it can't tell, it doesn't warn: a workflow with no `when`, a `when` with no event, an `evaluate` that says more than the branch, or a `push` to any branch or to another one.
+
+### A check's own stage
+
+A workflow may run at several stages, and each of its checks at only one of them.
+A check's `stage` says the stages it runs at: one word or a list, each one of its workflow's stages.
+Left out, the check runs at each of its workflow's stages.
+
+```yaml
+stage: [pull-request, nightly]
+checks:
+  format: {does: Finds code that isn't formatted., step: cargo_fmt, tool: rustfmt, files: every, stage: pull-request}
+```
+
+`explain --checks` puts such a check only in its own stages' columns.
+The warning on a check that repeats counts it only at its own stages, so a check that runs only `nightly` doesn't repeat one that runs on a pull request.
+`naqsha explain` adds `only at pull-request` to the check's line.
+
+A check's `reuses` says where its results come from when nothing it reads changed:
+
+```yaml
+checks:
+  unit: {does: Runs the unit tests., step: test, tool: go test, files: reached, reuses: test-results}
+  live: {does: Calls the real service., step: test, tool: go test, files: every, reuses: none}
+```
+
+It names a cache a workflow [makes](#files-and-caches-a-workflow-makes), a name its ready step takes, or a source its extension declares; `none` says the check always runs.
+`naqsha explain` says it on the check's line, and `explain --checks` in its cell: `reuses test-results`, or `always runs`.
+`naqsha lint` fails on a `reuses` that names none of these; an extension that doesn't say its names keeps any.
+
+With `--json`, a check has its `stage` and `reuses`; a check with a stage of its own has its workflow's as `workflow_stage`.
 
 ### Where a check's programs come from
 
