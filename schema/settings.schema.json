@@ -243,9 +243,12 @@
       "pattern": "^step:[A-Za-z0-9][A-Za-z0-9_.-]*$"
     },
     "only": {
-      "description": "A condition ready checks before the steps do their work: a name the extension declares under only (<extension> names), asked of it (<extension> only <name>). When it doesn't hold, ready says why, writes skip: true to the settings file (the settings' to, else .naqsha/settings.json), and passes; the steps read it and pass without their work. Its reason is at why.only. naqsha lint fails on one the extension doesn't declare, and on one with no extension to check it.",
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9-]*$"
+      "description": "A condition ready checks before the steps do their work: a name the extension declares under only (<extension> names), asked of it (<extension> only <name>). When it doesn't hold, ready says why, writes skip: true to the settings file (the settings' to, else .naqsha/settings.json), and passes; the steps read it and pass without their work. Its reason is at why.only. naqsha lint fails on one the extension doesn't declare, and on one with no extension to check it. As a map, by step name, each step after ready has its own condition: ready asks each condition once, writes each step's answer under skips, by step name (true when its condition doesn't hold), beside skip: false, and checks every need, as the other steps do their work; each step reads its own answer and passes without its work. A condition ready can't answer is noted, and that step does its work. Each reason is at why.only.<step>. naqsha lint fails on a step name no step after ready has, too.",
+      "type": ["string", "object"],
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "minProperties": 1,
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }
     },
     "extension": {
       "description": "A command, run from the checkout's root, that checks and explains the kinds this schema doesn't know. It is run with schema, check or explain after its own words.",

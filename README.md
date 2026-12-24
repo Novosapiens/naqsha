@@ -224,7 +224,7 @@ So the map is of the cases in the folder, and of no others.
 | `moves` | What each step sends to another machine, by step name: each `{what, to, sends}` | Nothing; `lint` checks each name is on the map (see [below](#what-a-step-sends-to-another-machine)) |
 | `checks` | The checks the steps run, by name, each with its tool, its step, the files it gets, its own `stage` and what it `reuses` | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step or a stage that isn't there and on a `reuses` that names no cache, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
-| `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only` | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); `lint` fails on a name the extension doesn't declare, and on `only` with no extension |
+| `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only`, or a map of them by step name, a condition for each step | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); as a map, each step's answer is written under `skips`, and every need is checked ([a condition for one step](#a-condition-for-one-step)); `lint` fails on a name the extension doesn't declare, on `only` with no extension, and on a step name no step after ready has |
 | `clone` | `step:<name>`: the workflow [clones with its own program](#a-workflow-that-clones-with-its-own-program), the plugin step `<name>` before `ready` | Nothing; `lint` fails when that step isn't first, is no plugin step, or the workflow doesn't set `skip_clone: true` |
 | `trigger` | Where its `when`'s file list comes from: `ci-changes`, the CI process's paths; `own-changes`, the paths its own needs name; `by-hand`, written by hand, as a choice | Nothing; `lint` fails when a derived list isn't what it should be, and warns on a hand-written one with no `trigger` (see below) |
 
@@ -247,7 +247,7 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.stage`](#a-checks-own-stage), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | |
 | Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.at`](#files-and-caches-a-workflow-makes), [`makes.caches.<name>.cleaned-by`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes), [`checks.<name>.reuses`](#a-checks-own-stage) | One workflow fills a cache keyed by the lock file and the program's version, kept on the agent's disk, and the others restore from it: `makes: {caches: {deps: {key: [composer.lock, "program:php"], at: agent}}}`, `takes: [deps]` | |
 | Moving work to another machine | [`uses`](#settings), [`alone`](#settings), [`moves.<name>`](#what-a-step-sends-to-another-machine) | The engine gets only the parts of the checkout and the image it lacks: `moves: {test: [{what: repo, to: engine, sends: missing}]}` | How long a move takes |
-| Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
+| Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed`; one step passes without its work when it has none, `only: {conflicts: has-conflicts}` | Stopping Woodpecker from starting a step that has nothing to do |
 
 ### The same work, said two ways
 
@@ -1429,6 +1429,47 @@ A workflow that skips its work is handed no [`checks`](#handing-the-steps-their-
 `naqsha lint` fails on a name the extension doesn't declare under `only`, and on `only` with no extension, as nothing would check it.
 `naqsha explain` shows the condition with the extension's sentence for it, and `--json` has it under the ready step's `names.only`.
 With an extension that doesn't say its names (`names`), `only` is handed to its `check` as one of its own kinds, as before.
+
+### A condition for one step
+
+A workflow often has one step with nothing to do while the others do their work.
+`only` may be a map instead, by step name, each step with its condition:
+
+```yaml
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      does: Fixes merge conflicts, runs the tests, and builds their report.
+      extension: ci/needs
+      only: {conflicts: has-conflicts, report: tests-ran}
+      why:
+        only:
+          conflicts: A change with no conflict has nothing to fix.
+          report: With no test run there is nothing to report.
+  - name: conflicts
+    image: bash
+    commands:
+      - |
+        if [ "$(jq -r '.skips.conflicts // false' .naqsha/settings.json)" = true ]; then
+          echo "skipped: ready says there is no conflict"; exit 0
+        fi
+      - ci/fix-conflicts.sh
+```
+
+The ready step asks the extension once for each condition, and writes each step's answer under `skips`, by step name, beside `skip`:
+
+```json
+{"skip": false, "skips": {"conflicts": true, "report": false}}
+```
+
+- A step's answer is `true` when its condition doesn't hold: the step reads it and passes without its work.
+- It is `false` when the condition holds, or when ready can't tell (as for the one-name form), which the log notes: the step does its work.
+- The ready step still checks every need, as the other steps do their work.
+- Woodpecker still starts the step: it reads its answer and passes.
+
+`naqsha lint` fails on a step name no step after ready has, on a condition the extension doesn't declare, on a condition with no extension, and on a step with no reason under `why.only.<step>`.
+`naqsha explain` shows each step's condition with the extension's sentence for it, and `--json` has the conditions under the ready step's `names.only`.
 
 ## An extension
 
