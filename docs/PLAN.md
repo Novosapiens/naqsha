@@ -32,6 +32,7 @@ And a project that makes its CI faster does it in its own files, so the next pro
 **In scope**
 - The `ready` step's settings, and the checks the plugin makes on them.
 - The map: `explain`, `lint`, `paths`, `touches`, `ran`, `schema`, `agents`.
+- Woodpecker's queue: tasks no agent can take (`queue`, `lint --agents`).
 - What a run's work costs, said on the map and by `explain`.
 - Practices held against the map and what ran, to find wasted work.
 
@@ -62,7 +63,8 @@ And a project that makes its CI faster does it in its own files, so the next pro
 | Handing the steps their settings, and running only when a condition holds | README, [Handing the steps their settings](../README.md#handing-the-steps-their-settings) and [Running only when a condition holds](../README.md#running-only-when-a-condition-holds) |
 | Extensions, and the names they know | README, [An extension](../README.md#an-extension) |
 | What the map says today about a run's cost, by kind of cost (PR #88) | README, [What a run's work costs](../README.md#what-a-runs-work-costs) |
-| `explain`, `lint`, `paths`, `touches`, `ran`, `schema`, `version`, `agents` | README, [Commands](../README.md#commands); `tests/naqsha.bats` |
+| Tasks no agent can take: `lint --agents`, and `queue`, which reports and cancels them | README, [Tasks no agent can take](../README.md#tasks-no-agent-can-take) |
+| `explain`, `lint`, `paths`, `touches`, `ran`, `queue`, `schema`, `version`, `agents` | README, [Commands](../README.md#commands); `tests/naqsha.bats` |
 | Naqsha run in Woodpecker itself | README, [Tests](../README.md#tests); `tests/woodpecker.bats` |
 | Releases as one file, and the plugin's image | README, [Releases](../README.md#releases); `build/release`, `build/publish` |
 
