@@ -220,6 +220,7 @@ So the map is of the cases in the folder, and of no others.
 | `makes` | What the workflow's steps make for others' steps: `images`, each by its bare name, with what builds it (a tool, or a plugin step of the workflow), what it holds and lacks, and its check; [`files` and `caches`](#files-and-caches-a-workflow-makes), each by a name that `takes` gives | The first `builder` that works here, handed to the steps; `lint` holds each image a step starts by a bare name to the workflow that makes it, a plugin step builder to its step, each name taken to the workflow that makes it, and each cache made to a cleaner (see below) |
 | `rules` | Rules the steps keep that the needs don't say: each a sentence (`rule`) with what holds the steps to it (`by`: a file, `<file>: <name>`, or `none`) | Nothing; `lint` checks each `by` is there (see below) |
 | `runs` | The hand-written programs each step goes through, by step name, in order: `<file>` or `<file>: <name>` | Nothing; `lint` checks the chain holds (see below), and `paths` counts each file |
+| `moves` | What each step sends to another machine, by step name: each `{what, to, sends}` | Nothing; `lint` checks each name is on the map (see [below](#what-a-step-sends-to-another-machine)) |
 | `checks` | The checks the steps run, by name, each with its tool, its step and the files it gets | Nothing; [handed to the steps](#handing-the-steps-their-checks) in the settings file; `lint` fails on a step that isn't there, and warns on a repeat, on a program whose source the map doesn't say, and on a `when` its step doesn't say (see below); [`naqsha ran`](#comparing-the-checks-with-what-ran) compares them with what the steps ran |
 | `stage` | Where the workflow stands on a change's way, one word or a list: `pull-request`, `merge-queue`, `after-merge`, `nightly`, or the project's own word | Nothing; handed to the steps in the settings file, as a list; the columns of `explain --checks`; `lint` warns when the stages and the `when`'s events don't match (see below) |
 | `only` | A condition the steps do their work on: a name the extension [declares](#the-names-it-knows) under `only` | Asked of the extension first; when it doesn't hold, `skip` is written for the steps, nothing else is checked, and ready passes (see [below](#running-only-when-a-condition-holds)); `lint` fails on a name the extension doesn't declare, and on `only` with no extension |
@@ -244,7 +245,7 @@ The second column names each setting by its path in the schema, with `<name>` fo
 | How much a check covers | [`checks.<name>.files`](#what-a-workflow-checks), [`checks.<name>.when`](#when-a-check-runs) | A pull request's lint gets the changed files, and every file only when the lint's own files change: `files: changed`, `when: {every-files-when: [ci/lint/**]}`; the ready step gives the check its `list` of files | The files `reached` stands for, which only the project's build tool knows |
 | When a check runs | [`stage`](#stages-and-events), [`checks.<name>.again`](#what-a-workflow-checks) | A check runs in full once, in the merge queue, not on each pull request too: `stage: merge-queue`, `files: every` | A stage for one check, apart from its workflow's |
 | Reusing results | [`makes.caches.<name>.key`](#files-and-caches-a-workflow-makes), [`takes`](#files-and-caches-a-workflow-makes) | One workflow fills a cache keyed by the lock file, and the others restore from it: `makes: {caches: {deps: {key: composer.lock}}}`, `takes: [deps]` | A key made of several parts, where a cache is kept, and a check that reuses its last results |
-| Moving work to another machine | [`uses`](#settings), [`alone`](#settings) | The tests are spread over two runners: `uses: {runners: 2}` | What a step sends to another machine |
+| Moving work to another machine | [`uses`](#settings), [`alone`](#settings), [`moves.<name>`](#what-a-step-sends-to-another-machine) | The engine gets only the parts of the checkout and the image it lacks: `moves: {test: [{what: repo, to: engine, sends: missing}]}` | How long a move takes |
 | Skipping work nothing needs | [`trigger`](#running-only-when-its-own-files-change), [`only`](#running-only-when-a-condition-holds) | A workflow runs only when its own files change, `trigger: own-changes`, or does its work only when there is some, `only: main-changed` | Skipping one step, not the whole workflow |
 
 ### The same work, said two ways
@@ -682,6 +683,33 @@ A list of names that are only words would rot, so `naqsha lint` checks the chain
 A folder or a glob is only checked to match something, and the chain isn't followed through it.
 
 `naqsha paths` counts each file `runs` names as the CI process's, and, with no `runs`, each word of a step's commands that is a file in the checkout.
+
+## What a step sends to another machine
+
+A step often only starts the work, and the work runs on another machine.
+The step sends the checkout to a container engine, an image to a registry, or input files to remote runners.
+What it sends, and how much of it, is a large part of what the step costs.
+`moves` says it, for each step by its name:
+
+```yaml
+moves:
+  test:
+    - {what: repo, to: engine, sends: missing}
+    - {what: "image:steps", to: engine, sends: missing}
+    - {what: files, to: runners, sends: all}
+```
+
+- `what` is `repo`, `files` (the files the step's work reads), `image:<name>`, `cache:<name>`, or the project's own word.
+- `to` is one of the ready step's `services`, at the top or under `hints` (a secret one as `secret:NAME`), or a place under its `reaches`, such as the registry a step pushes an image to.
+- `sends` is `all`, the whole of it each run, or `missing`, only what the other side doesn't have yet.
+
+It is a fact, like `runs`, so it has no reason under `why`, and the plugin checks nothing of it.
+`naqsha explain` prints each move on its step's lines, and `explain --json` has `moves`.
+`naqsha lint` fails on:
+- a step name that no step after ready has
+- a `to` that neither `services` nor `reaches` lists
+- an `image:<name>` that no workflow makes, the ready step's `images` don't list, and its extension doesn't declare
+- a `cache:<name>` that no workflow makes and its extension doesn't declare as a source
 
 ## What a workflow checks
 
