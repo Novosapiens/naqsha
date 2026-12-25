@@ -9,7 +9,7 @@ NAQSHA_ROOT=$(cd "${BATS_TEST_DIRNAME}/.." && pwd)
 
 # naqsha_setup: a fresh bin folder for the test's stand-ins, first on PATH, and no git variables.
 # With NAQSHA_TEST_BASH set (such as macOS's own /bin/bash, 3.2), that bash is the one on PATH, so
-# it runs the program.
+# it runs the program. With NAQSHA_TEST_JQ set, that jq is the one on PATH.
 naqsha_setup() {
   # Under a git hook GIT_DIR and others are set: the tests' git -C <dir> must not use them.
   local git_vars var
@@ -17,6 +17,7 @@ naqsha_setup() {
   while IFS= read -r var; do unset "${var}"; done <<<"${git_vars}"
   mkdir -p "${BATS_TEST_TMPDIR}/bin"
   [[ -z ${NAQSHA_TEST_BASH:-} ]] || ln -s "${NAQSHA_TEST_BASH}" "${BATS_TEST_TMPDIR}/bin/bash"
+  [[ -z ${NAQSHA_TEST_JQ:-} ]] || ln -s "${NAQSHA_TEST_JQ}" "${BATS_TEST_TMPDIR}/bin/jq"
   export PATH="${BATS_TEST_TMPDIR}/bin:${PATH}"
 }
 

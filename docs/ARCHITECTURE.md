@@ -20,7 +20,7 @@ So a new setting is a change to the schema first, and the code reads it from the
 
 Each function's name starts with `nq_`, and each shared value's name with `NQ_`.
 A comment above each function says what it takes and what it gives back.
-The program needs only `bash`, `jq`, `git` and `curl`, and it must run under macOS's bash 3.2.
+The program needs only `bash`, `jq`, `git` and `curl`, and it must run under macOS's bash 3.2 and on jq 1.7.1.
 `explain` and `lint` also need `yq`, to read the YAML files, and `lint` needs `jsonschema`, to check them against the schema.
 
 ## Most of the work is jq

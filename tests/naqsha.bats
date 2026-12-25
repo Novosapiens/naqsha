@@ -5431,3 +5431,33 @@ EOF
   refute_line --partial 'bazel-config'
   assert_line --regexp "^naqsha practices: 7 practices; 0 to change, 0 excused, [0-9]+ can't be judged$"
 }
+
+# bats test_tags=issue:113
+@test "jq 1.7.1: explain --json and practices give the same output as on the jq on PATH" {
+  local old dir="${BATS_TEST_TMPDIR}/old-jq" args new_status new_output
+  old=$(command -v jq-1.7.1) || skip "no jq-1.7.1 on PATH (tests/local-ci fetches it)"
+  mkdir -p "${dir}"
+  ln -s "${old}" "${dir}/jq"
+  names_ext
+  printf 'FROM x\n' >"${WS}/Dockerfile"
+  names_flow tools '      services: [engine]
+      images: [tools]
+      only: main-changed
+      takes: [browsers]
+      programs: {jq: {from: "image:tools"}}
+      makes: {images: {steps: {build: Dockerfile, builder: [native, dagger]}}}
+      why: {services: {engine: the steps use it}, images: {tools: the steps use it},
+        takes: {browsers: the steps use them}, programs: {jq: the steps run it}}'
+  shellchecked a 'https://example.test/shellcheck.tgz'
+  shellchecked b 'image:koalaman/shellcheck-alpine:v0.10.0'
+  for args in 'explain --json' 'practices' 'practices --json'; do
+    # ${args} is a command and its option: two words.
+    run --separate-stderr "${NQ}" ${args} "${WS}/.woodpecker"
+    new_status=${status} new_output=${output}
+    assert [ -n "${new_output}" ]
+    PATH="${dir}:${PATH}" run --separate-stderr "${NQ}" ${args} "${WS}/.woodpecker"
+    assert_equal "${stderr}" ""
+    assert_equal "${status}" "${new_status}"
+    assert_equal "${output}" "${new_output}"
+  done
+}

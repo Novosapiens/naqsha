@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# jq-1.7.1: the tests again, with the program run on jq 1.7.1, the oldest one Naqsha works with.
+# tests/local-ci fetches it as jq-1.7.1, onto the PATH. A step of .woodpecker/test.yml, and of
+# tests/local-ci.
+set -euo pipefail
+old=$(command -v jq-1.7.1) || { echo "jq-1.7.1: no jq-1.7.1 on PATH (tests/local-ci fetches it)" >&2; exit 2; }
+version=$("${old}" --version)
+echo "jq-1.7.1: the tests, the program on ${version}"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+NAQSHA_TEST_JQ="${old}" exec bats tests

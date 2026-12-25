@@ -3073,14 +3073,14 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
          + ($r.moves | if type == "object" then {moves: .} else {} end)
          + ([$names[$r.extension // "" | tostring] // null | objects
            | . as $n | def used($k; $l): [$l[] | select(. as $x | $n[$k] | has($x))] | unique | map({key: ., value: $n[$k][.]}) | from_entries;
-             {names: {services: used("services"; [$r | (., .hints // {}) | .services // [] | arrays | .[] | strings | select(nq_bare)]),
+             {names: ({services: used("services"; [$r | (., .hints // {}) | .services // [] | arrays | .[] | strings | select(nq_bare)]),
                images: used("images"; [$r | (., .hints // {}) | (.images // [] | arrays | .[] | strings | select(nq_bare)),
                  (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("image:")) | ltrimstr("image:") | select(nq_bare))]),
                builders: used("builders"; [$r.makes.images // {} | objects | .[] | objects | .builder // [] | arrays | .[] | strings])}
                + (used("sources"; [$r | (., .hints // {}) | (.takes // [] | arrays | .[] | strings),
                    (.programs // {} | objects | .[] | objects | .from | strings | select(startswith("cache:")) | ltrimstr("cache:"))])
                  | if . == {} then {} else {sources: .} end)
-               + (used("only"; [$r.only | strings, (objects | .[] | strings)]) | if . == {} then {} else {only: .} end)}] | .[0] // {})
+               + (used("only"; [$r.only | strings, (objects | .[] | strings)]) | if . == {} then {} else {only: .} end))}] | .[0] // {})
          + ([$things[] | select(.file == $f)] | if . == [] then {} else
              {makes: (group_by(.kind) | map({key: "\(.[0].kind)s", value: (map({key: .name, value: (.spec + {taken_by: (.name as $x
                | [$takers[] | select(.name == $x) | .workflow] | unique)})}) | from_entries)}) | from_entries)} end)
