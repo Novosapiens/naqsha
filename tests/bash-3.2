@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# bash-3.2: the tests again, with the program run under macOS's own /bin/bash (3.2), where there is
-# one; a note and success where there isn't. A step of .woodpecker/test.yml, and of tests/local-ci.
+# bash-3.2: the tests again, with the program run under bash 3.2, the one macOS has: its own
+# /bin/bash, else the bash-3.2 on PATH, which tests/local-ci builds; a note and success where there
+# is neither. A step of .woodpecker/test.yml, and of tests/local-ci.
 set -euo pipefail
-version=$(/bin/bash -c 'echo "${BASH_VERSION}"' 2>/dev/null) || version=""
-if [[ ${version} != [123].* ]]; then
-  echo "bash-3.2: no bash 3 at /bin/bash here (${version:-none}): nothing to run"
-  exit 0
+# shellcheck disable=SC2016 # the $ is for the bash asked
+ask='echo "${BASH_VERSION}"'
+old=/bin/bash
+version=$("${old}" -c "${ask}" 2>/dev/null) || version=""
+if [[ ${version} != 3.* ]]; then
+  old=$(command -v bash-3.2) || { echo "bash-3.2: no bash 3 at /bin/bash (${version:-none}), and no bash-3.2 on PATH: nothing to run"; exit 0; }
+  version=$("${old}" -c "${ask}")
+  [[ ${version} == 3.* ]] || { echo "bash-3.2: ${old} is bash ${version}, not 3" >&2; exit 2; }
 fi
-echo "bash-3.2: the tests, the program under /bin/bash ${version}"
+echo "bash-3.2: the tests, the program under ${old} ${version}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-NAQSHA_TEST_BASH=/bin/bash exec bats tests
+NAQSHA_TEST_BASH="${old}" exec bats tests

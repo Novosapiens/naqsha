@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# ci: this repo's whole CI, tests/local-ci, run on a commit in a pod (a small Linux machine in a
+# Kubernetes cluster), so that no test runs on this machine. This clone's git config names the pod:
+#   git config naqsha.ciPod <pod>               the pod, in the kubeconfig's own namespace
+#   git config naqsha.ciKubeconfig <file>       the kubeconfig that reaches it (else kubectl's own)
+# With no pod named, or NAQSHA_CI_LOCAL=1, tests/local-ci runs here. With one named, nothing falls
+# back to this machine: a pod that can't be reached, or a run that doesn't finish, fails.
+# The pod needs git, curl, gcc, make, bison, jq, node, npm, shellcheck, parallel and go, and a
+# folder /work. It keeps the pinned tools there, in a folder named after tests/local-ci's content,
+# so a changed pin gets new tools.
+#
+#   tests/ci [<commit>]  runs it (HEAD, when none is named); exits 1 when it fails, 2 when it
+#                        couldn't be run
+#   tests/ci --pushed    runs it on each commit being pushed, as git tells a pre-push hook (on stdin)
+#   tests/ci --install   as a git pre-push hook in this clone (git push --no-verify skips it)
+set -euo pipefail
+# Run as a git hook, git exports GIT_DIR and others: unset, git finds the checkout from the folder.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r var; do unset "${var}"; done <<<"${git_vars}"
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "${root}"
+fail() { echo "ci: $*" >&2; exit 2; }
+
+# IN_POD <run> <tools>: what the pod runs, a commit's files on its stdin as a tar. Its last line
+# says how the run ended, so a run that was cut short is told from one that failed. bats runs half
+# as many tests at once, in each suite, as the pod may use CPUs.
+# shellcheck disable=SC2016 # the $ are for the pod's bash
+IN_POD='set -euo pipefail
+dir=/work/ci-run-$1 tools=/work/cache/$2 code=0
+trap "cd /; rm -rf ${dir}" EXIT
+find /work -maxdepth 1 -name "ci-run-*" -mmin +720 -exec rm -rf {} +
+mkdir -p "${dir}" "${tools}"
+cd "${dir}"
+tar -x
+git init -q && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm run
+mkdir -p .cache && ln -s "${tools}" .cache/local-ci
+cpus=$(nproc)
+if read -r quota period 2>/dev/null </sys/fs/cgroup/cpu.max && [[ ${quota} != max ]]; then cpus=$((quota / period)); fi
+export BATS_NUMBER_OF_PARALLEL_JOBS=$((cpus > 4 ? cpus / 2 : 2))
+{ flock "${tools}.lock" tests/local-ci --tools && timeout 1800 tests/local-ci; } || code=$?
+echo "ci: the run ended with ${code}"'
+
+# in_pod <commit>: its CI, in the pod.
+in_pod() {
+  local sha tools phase out said code=0
+  sha=$(git rev-parse -q --verify "$1^{commit}") || fail "no commit $1"
+  tools=$(git rev-parse -q --verify "${sha}:tests/local-ci") || fail "${sha:0:7} has no tests/local-ci"
+  phase=$(kubectl get pod "${pod}" --request-timeout=20s -o 'jsonpath={.status.phase}' 2>/dev/null) || phase="can't be reached"
+  [[ ${phase} == Running ]] || fail "the pod ${pod} isn't running (${phase}), so nothing was tested. NAQSHA_CI_LOCAL=1 runs it on this machine"
+  echo "ci: ${sha:0:7}, in the pod ${pod}"
+  out=$(mktemp)
+  # The pod's own last line says how it ended: kubectl's exit doesn't tell a failed run from a lost one.
+  git archive --format=tar "${sha}" \
+    | kubectl exec -i "${pod}" -- bash -c "${IN_POD}" in-pod "${sha:0:12}-$$" "${tools:0:12}" 2>&1 | tee "${out}" || true
+  said=$(sed -n 's/^ci: the run ended with \([0-9][0-9]*\)$/\1/p' "${out}" | tail -n 1)
+  rm -f "${out}"
+  [[ -n ${said} ]] || fail "the run in the pod ${pod} didn't finish, so ${sha:0:7} isn't tested. Run it again, or NAQSHA_CI_LOCAL=1 runs it on this machine"
+  [[ ${said} == 0 ]] || code=1
+  return "${code}"
+}
+
+# run <commit>: its CI, in the pod when one is named, else here.
+run() {
+  if [[ -n ${NAQSHA_CI_LOCAL:-} || -z ${pod} ]]; then tests/local-ci; else in_pod "$1"; fi
+}
+
+install_hook() {
+  local hooks
+  hooks=$(git rev-parse --git-path hooks)
+  [[ ${hooks} == /* ]] || hooks="${root}/${hooks}"
+  mkdir -p "${hooks}"
+  # The hook is shared by every worktree of the clone, and git runs it at the top of the one being
+  # pushed, so it runs that checkout's tests/ci.
+  cat >"${hooks}/pre-push" <<'HOOK'
+#!/usr/bin/env bash
+# Installed by tests/ci --install.
+if [[ ! -x tests/ci ]]; then
+  echo "pre-push: this checkout has no tests/ci: merge main into it, or git push --no-verify" >&2
+  exit 1
+fi
+exec tests/ci --pushed
+HOOK
+  chmod +x "${hooks}/pre-push"
+  echo "ci: runs before each git push from this clone (${hooks}/pre-push)"
+}
+
+pod=$(git config --get naqsha.ciPod) || pod=""
+kubeconfig=$(git config --type=path --get naqsha.ciKubeconfig) || kubeconfig=""
+[[ -z ${kubeconfig} ]] || export KUBECONFIG="${kubeconfig}"
+
+[[ $# -le 1 ]] || fail "usage: tests/ci [<commit> | --pushed | --install]"
+case ${1:-HEAD} in
+  --install) install_hook ;;
+  --pushed)
+    commits=()
+    while read -r _ sha _; do
+      # All zeros: a branch or tag being deleted, with nothing to test.
+      [[ ${sha} =~ ^0+$ || " ${commits[*]-} " == *" ${sha} "* ]] || commits+=("${sha}")
+    done
+    # In a pod's run, stdin is the commit's files.
+    for sha in ${commits[@]+"${commits[@]}"}; do run "${sha}"; done
+    ;;
+  -*) fail "usage: tests/ci [<commit> | --pushed | --install]" ;;
+  *) run "${1:-HEAD}" ;;
+esac

@@ -12,15 +12,17 @@ This project uses the Neev plugin: its workflow rules, the active issue and the 
 
 ```bash
 bats tests                   # the tests (bats, bats-support and bats-assert on BATS_LIB_PATH)
-tests/local-ci               # this repo's CI: naqsha lint, woodpecker-cli lint, then .woodpecker/test.yml run with woodpecker-cli exec
-shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 tests/jq-1.7.1
+tests/ci [<commit>]          # this repo's CI on a commit, in the pod this clone's git config names, else here
+tests/local-ci               # the same CI, on this machine: naqsha lint, woodpecker-cli lint, then .woodpecker/test.yml run with woodpecker-cli exec
+shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/ci tests/local-ci tests/bash-3.2 tests/jq-1.7.1
 bin/naqsha explain           # the map of .woodpecker/ (bin/naqsha lint checks it)
 bazel build //...            # builds every target; bazel run //:gazelle writes the BUILD files again
 build/publish <version> [--image] [--dry-run]   # a release, from a clean checkout of main
 ```
 
 There is no hosted CI: GitHub Actions doesn't run for this repo, so a PR has no checks on GitHub.
-`tests/local-ci` is the CI. Run it before a merge and before a release (`tests/local-ci --install` runs it before each `git push`).
+`tests/ci` is the CI. It runs before each `git push` (`tests/ci --install` sets that up) and before a release.
+When a pod is set, run the tests there, not on this machine: commit, then `tests/ci`.
 
 ## Where things live
 
