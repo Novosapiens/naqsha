@@ -13,6 +13,7 @@ So a missing key or an unset service is found in seconds, with its fix, not at t
 And when a system goes, the map still says what the steps did with it.
 
 The one statement of the format is [`schema/settings.schema.json`](schema/settings.schema.json).
+The formats it was modelled on are in [Where the CI map comes from](docs/ARCHITECTURE.md#where-the-ci-map-comes-from).
 
 Naqsha maps one setup of a project's CI.
 Some CI runs differently in different setups: a public repo and a private copy of it, each with its own secrets and registry, as [opencloud-eu/opencloud](https://github.com/opencloud-eu/opencloud)'s `PROFILES` does.
