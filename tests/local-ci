@@ -80,12 +80,14 @@ fetch_bash
 if ! command -v jsonschema >/dev/null 2>&1 && [[ ! -x "${cache}/npm/node_modules/.bin/jsonschema" ]]; then
   npm install --silent --prefix "${cache}/npm" "@sourcemeta/jsonschema@${JSONSCHEMA_VERSION}" >/dev/null
 fi
+# GOTOOLCHAIN=auto: a tool may need a newer go than the one here, which go then fetches (Docker's
+# golang images turn that off).
 if ! command -v yq >/dev/null 2>&1 && [[ ! -x "${cache}/bin/yq" ]]; then
   command -v go >/dev/null 2>&1 || { echo "local-ci: needs yq (brew install yq), or go to build it" >&2; exit 2; }
-  GOBIN="${cache}/bin" go install "github.com/mikefarah/yq/v4@${YQ_VERSION}"
+  GOTOOLCHAIN=auto GOBIN="${cache}/bin" go install "github.com/mikefarah/yq/v4@${YQ_VERSION}"
 fi
 if [[ ! -x "${cache}/bin/woodpecker-cli" ]] && command -v go >/dev/null 2>&1; then
-  GOBIN="${cache}/bin" go install "go.woodpecker-ci.org/woodpecker/v3/cmd/cli@${WOODPECKER_VERSION}"
+  GOTOOLCHAIN=auto GOBIN="${cache}/bin" go install "go.woodpecker-ci.org/woodpecker/v3/cmd/cli@${WOODPECKER_VERSION}"
   mv "${cache}/bin/cli" "${cache}/bin/woodpecker-cli"
 fi
 [[ ${1:-} != --tools ]] || exit 0
