@@ -13,7 +13,7 @@ This project uses the Neev plugin: its workflow rules, the active issue and the 
 ```bash
 bats tests                   # the tests (bats, bats-support and bats-assert on BATS_LIB_PATH)
 tests/local-ci               # this repo's CI: naqsha lint, woodpecker-cli lint, then .woodpecker/test.yml run with woodpecker-cli exec
-shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2
+shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 tests/jq-1.7.1
 bin/naqsha explain           # the map of .woodpecker/ (bin/naqsha lint checks it)
 bazel build //...            # builds every target; bazel run //:gazelle writes the BUILD files again
 build/publish <version> [--image] [--dry-run]   # a release, from a clean checkout of main
@@ -35,7 +35,7 @@ There is no hosted CI: GitHub Actions doesn't run for this repo, so a PR has no 
 
 ## Conventions
 
-- The program must run under macOS's bash 3.2 (`tests/bash-3.2` checks it), and needs only `bash`, `jq`, `git` and `curl`, plus `yq` and `jsonschema` for `explain` and `lint`.
+- The program must run under macOS's bash 3.2 (`tests/bash-3.2` checks it) and on jq 1.7.1 (`tests/jq-1.7.1` checks it), and needs only `bash`, `jq`, `git` and `curl`, plus `yq` and `jsonschema` for `explain` and `lint`.
 - ShellCheck turns on every optional check (`.shellcheckrc`).
 - A new setting changes the schema, the README section on it, and the tests, all in the same PR.
 - The docs are written in short, plain sentences. Each one says what is true now, not what changed.

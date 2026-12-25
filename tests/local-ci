@@ -4,10 +4,12 @@
 # naqsha) is bin/naqsha. Before it, naqsha lint --strict, naqsha practices and woodpecker-cli lint
 # check .woodpecker/.
 # The pipeline runs ShellCheck, then the tests under the bash on PATH and, where there is one, under
-# macOS's own /bin/bash (3.2); tests/woodpecker.bats runs naqsha in Woodpecker itself.
-# bats, its libraries, jsonschema and woodpecker-cli are fetched or built once, pinned, into
-# .cache/local-ci (git ignores it); yq too, when it isn't on PATH. Building needs go. ShellCheck and
-# jq come from PATH. Without go, it runs the pipeline's commands itself.
+# macOS's own /bin/bash (3.2), then on jq 1.7.1; tests/woodpecker.bats runs naqsha in Woodpecker
+# itself.
+# bats, its libraries, jsonschema, jq 1.7.1 and woodpecker-cli are fetched or built once, pinned,
+# into .cache/local-ci (git ignores it); yq too, when it isn't on PATH. Building needs go. ShellCheck
+# and the jq the other tests run on come from PATH. Without go, it runs the pipeline's commands
+# itself.
 #
 #   tests/local-ci            every check; exits 1 when one fails
 #   tests/local-ci --install  as a git pre-push hook in this clone (git push --no-verify skips it)
@@ -37,10 +39,30 @@ fi
 fetch() {
   [[ -d "${cache}/$1" ]] || git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "https://github.com/bats-core/$1.git" "${cache}/$1" 2>/dev/null
 }
+# fetch_jq: jq 1.7.1, the oldest jq Naqsha works with, into the cache as bin/jq-1.7.1, once its
+# checksum is the one its release gives.
+fetch_jq() {
+  local at="${cache}/bin/jq-1.7.1" machine name sum
+  [[ ! -x ${at} ]] || return 0
+  machine=$(uname -sm)
+  case ${machine} in
+    "Linux x86_64") name=jq-linux-amd64 sum=5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5 ;;
+    "Linux aarch64") name=jq-linux-arm64 sum=4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5 ;;
+    "Darwin x86_64") name=jq-macos-amd64 sum=4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443 ;;
+    "Darwin arm64") name=jq-macos-arm64 sum=0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a ;;
+    *) echo "local-ci: no jq 1.7.1 to fetch for ${machine}" >&2; return 2 ;;
+  esac
+  mkdir -p "${cache}/bin"
+  curl -fsSL --retry 3 -o "${at}.part" "https://github.com/jqlang/jq/releases/download/jq-1.7.1/${name}"
+  shasum -a 256 -c - <<<"${sum}  ${at}.part" >/dev/null
+  chmod +x "${at}.part"
+  mv "${at}.part" "${at}"
+}
 mkdir -p "${cache}"
 fetch bats-core "${BATS_VERSION}"
 fetch bats-support "${SUPPORT_VERSION}"
 fetch bats-assert "${ASSERT_VERSION}"
+fetch_jq
 if ! command -v jsonschema >/dev/null 2>&1 && [[ ! -x "${cache}/npm/node_modules/.bin/jsonschema" ]]; then
   npm install --silent --prefix "${cache}/npm" "@sourcemeta/jsonschema@${JSONSCHEMA_VERSION}" >/dev/null
 fi
@@ -68,12 +90,13 @@ if command -v woodpecker-cli >/dev/null 2>&1; then
   woodpecker-cli exec --backend-engine local .woodpecker/test.yml || failed+=("the pipeline")
 else
   echo "local-ci: no go to build woodpecker-cli: running the pipeline's commands here, and skipping tests/woodpecker.bats" >&2
-  shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 || failed+=(ShellCheck)
+  shellcheck bin/naqsha build/release build/publish tests/fake-curl tests/helpers.bash tests/local-ci tests/bash-3.2 tests/jq-1.7.1 || failed+=(ShellCheck)
   bats tests || failed+=("tests")
   if ! build/release 0.0.0 .cache/naqsha-release || ! NAQSHA="${PWD}/.cache/naqsha-release" bats tests; then
     failed+=("tests on a release")
   fi
   tests/bash-3.2 || failed+=("tests under /bin/bash")
+  tests/jq-1.7.1 || failed+=("tests on jq 1.7.1")
 fi
 
 if [[ ${#failed[@]} -gt 0 ]]; then

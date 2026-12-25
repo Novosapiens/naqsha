@@ -1781,6 +1781,7 @@ It asks GitHub with `GITHUB_TOKEN` when it is set (a private repo needs one).
 
 The plugin needs `bash`, `jq`, `git` and `curl`; `explain` and `lint` read the files with [yq](https://github.com/mikefarah/yq), and `lint` checks them with [jsonschema](https://github.com/sourcemeta/jsonschema).
 `ran` needs only `bash` and `jq`, and `yq` with `--workflow`.
+The oldest `jq` Naqsha works with is 1.7.1, the one Ubuntu 24.04 has.
 
 ## Agents read the map first
 
@@ -1807,6 +1808,7 @@ The step is the ready step when it is named `ready` and its image's name, withou
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
 With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; `tests/local-ci` runs them so on macOS.
+With `NAQSHA_TEST_JQ` set to a `jq`, the program runs on that `jq`; `tests/local-ci` runs them so on jq 1.7.1.
 `tests/local-ci` runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
 `tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
 
@@ -1816,7 +1818,7 @@ This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecke
 `tests/local-ci` runs it on this machine:
 1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
 2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
-3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, and again under macOS's `/bin/bash` (`tests/bash-3.2`).
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, again under macOS's `/bin/bash` (`tests/bash-3.2`), and again on jq 1.7.1 (`tests/jq-1.7.1`).
 
 The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
 `tests/local-ci --install` runs it before each `git push` from your clone.
