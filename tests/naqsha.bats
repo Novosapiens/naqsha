@@ -5461,3 +5461,159 @@ EOF
     assert_equal "${output}" "${new_output}"
   done
 }
+
+# bats test_tags=issue:116
+@test "explain --json says what each workflow and each step waits for, in every form of depends_on" {
+  workflow line 'steps:
+  - {name: ready, image: naqsha, settings: {does: x}}
+  - {name: a, image: bash, commands: [a]}
+  - {name: b, image: bash, commands: [b]}'
+  workflow named 'depends_on: line
+steps:
+  - {name: ready, image: naqsha, settings: {does: x}}
+  - {name: a, image: bash, commands: [a], depends_on: ready}
+  - {name: b, image: bash, commands: [b], depends_on: [ready, a]}
+  - {name: c, image: bash, commands: [c], depends_on: []}'
+  workflow optional 'depends_on: [line, {name: named, optional: true}]
+steps:
+  - {name: a, image: bash, commands: [a], depends_on: []}
+  - {name: b, image: bash, commands: [b]}'
+  run bash -c '"$1" explain "$2" --json | jq -c ".workflows[] | [.workflow, .depends_on, (.step_links[] | [.step, .after])]"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_success
+  assert_output '["line",[],["ready",[]],["a",["ready"]],["b",["a"]]]
+["named",["line"],["ready",[]],["a",["ready"]],["b",["ready","a"]],["c",[]]]
+["optional",["line","named"],["a",[]],["b",[]]]'
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid draws the steps of the only workflow: its events, its needs by kind, and where a missing one stops it" {
+  workflow test 'when: {event: [push, pull_request]}
+steps:
+  - name: ready
+    image: naqsha
+    settings:
+      files: [a, b]
+      secrets: {RAW: written-in-the-file}
+  - {name: build, image: bash, commands: [a]}
+  - {name: test, image: bash, commands: [b]}'
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid
+  assert_success
+  assert_output 'flowchart LR
+  start(["pull_request<br/>push"])
+  needs[/"<b>needs</b><br/>files: 2<br/>secrets: 1"/]
+  subgraph flow["test"]
+    s0{{"ready"}}
+    s1["build"]
+    s2["test"]
+  end
+  start --> s0
+  s0 --> s1
+  s1 --> s2
+  needs -.-> s0
+  stop(["stops here"])
+  s0 -. "a need is missing" .-> stop'
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid --workflow draws side-by-side steps side by side, and a step's unknown name dashed" {
+  workflow other 'steps: [{name: a, image: bash, commands: [a]}]'
+  workflow w 'steps:
+  - {name: ready, image: naqsha, settings: {does: x}}
+  - {name: a, image: bash, commands: [a], depends_on: [ready]}
+  - {name: b, image: bash, commands: [b], depends_on: [ready]}
+  - {name: c, image: bash, commands: [c], depends_on: [a, b, nowhere]}'
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid --workflow w
+  assert_success
+  assert_line '  start(["every event"])'
+  assert_line '  start --> s0'
+  assert_line '  s0 --> s1'
+  assert_line '  s0 --> s2'
+  assert_line '  s1 --> s3'
+  assert_line '  s2 --> s3'
+  assert_line '  x0["nowhere<br/><i>not in this workflow</i>"]:::gone'
+  assert_line '  x0 --> s3'
+  refute_line '  s1 --> s2'
+  refute_line --partial 'needs'
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid draws the workflows by the events that start them, and what each waits for" {
+  local step='steps: [{name: a, image: bash, commands: [a]}]'
+  workflow build "when: {event: push}
+${step}"
+  workflow deploy "when: [{event: push}]
+depends_on: [build, {name: gone, optional: true}]
+${step}"
+  workflow lint "when: {event: push}
+${step}"
+  workflow nightly "when: {event: cron}
+${step}"
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid
+  assert_success
+  assert_output 'flowchart LR
+  subgraph g0["starts on: cron"]
+    l0["nightly"]
+  end
+  subgraph g1["starts on: push"]
+    w0["build"]
+    w1["deploy"]
+    l1["lint"]
+  end
+  x0["gone<br/><i>not in this folder</i>"]:::gone
+  w0 --> w1
+  x0 --> w1
+  classDef gone stroke-dasharray: 5 5'
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid counts the links of a workflow with more than 8 one way, and draws 8" {
+  local step='steps: [{name: a, image: bash, commands: [a]}]' i
+  workflow base "${step}"
+  for i in 1 2 3 4 5 6 7 8; do workflow "w${i}" "depends_on: [base]
+${step}"; done
+  run bash -c '"$1" explain "$2" --mermaid | grep -c -- "-->"' _ "${NQ}" "${WS}/.woodpecker"
+  assert_output 8
+  workflow all "depends_on: [w1, w2, w3, w4, w5, w6, w7, w8, base]
+${step}"
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid
+  assert_success
+  assert_line '    w1["base<br/><i>9 workflows wait for it</i>"]:::many'
+  assert_line '    w0["all<br/><i>waits for 9 workflows</i>"]:::many'
+  assert_line '    l0["w1<br/>w2<br/>w3<br/>w4<br/>w5<br/>w6<br/>w7<br/>w8"]'
+  refute_output --partial '-->'
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid: a name can't be read as Mermaid's own words or marks, and a secret's value is never in it" {
+  workflow end 'steps:
+  - {name: ready, image: naqsha, settings: {secrets: {RAW: written-in-the-file}}}
+  - {name: end, image: bash, commands: [a]}
+  - {name: '\''a "b" [c] <i>d</i> `e` #1; & \f'\'', image: bash, commands: [b]}'
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid
+  assert_success
+  assert_line '  subgraph flow["end"]'
+  assert_line '    s1["end"]'
+  assert_line '    s2["a #34;b#34; [c] #60;i#62;d#60;/i#62; #96;e#96; #35;1; #38; #92;f"]'
+  refute_output --partial written-in-the-file
+}
+
+# bats test_tags=issue:116
+@test "explain --mermaid refuses the other forms and an unknown workflow, and exits 2 on a file it can't read" {
+  local args
+  workflow a 'steps: [{name: a, image: bash, commands: [a]}]'
+  workflow b 'steps: [{name: a, image: bash, commands: [a]}]'
+  for args in '--mermaid --json' '--mermaid --checks' '--mermaid --costs' '--workflow a' '--mermaid --workflow'; do
+    # ${args} is a list of options: more than one word.
+    run "${NQ}" explain "${WS}/.woodpecker" ${args}
+    assert_failure 2
+    assert_output --partial 'naqsha explain [<dir>] --mermaid [--workflow <name>]'
+  done
+  run "${NQ}" explain "${WS}/.woodpecker" --mermaid --workflow c
+  assert_failure 2
+  assert_output 'naqsha: no workflow c on the map; it has: a, b'
+  workflow b 'steps: ['
+  run --separate-stderr "${NQ}" explain "${WS}/.woodpecker" --mermaid
+  assert_failure 2
+  assert_line '  subgraph g0["starts on: every event"]'
+  assert_equal "${stderr}" "naqsha: b.yml isn't YAML yq can read, so it isn't on the map"
+}

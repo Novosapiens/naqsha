@@ -9,12 +9,16 @@
 #                     folder), and exits 1 when one is missing, naming each, so Woodpecker starts no
 #                     step after it
 #   naqsha explain [<dir>] [--base <url>] [--checks | --costs] [--json]
+#   naqsha explain [<dir>] --mermaid [--workflow <name>]
 #                     every workflow in <dir> (default .woodpecker), its steps and their needs, each
 #                     config file as a link to it (under <url>, else the origin remote's GitHub page,
 #                     else a path), and under each line that says a cost, a note on what it does to
 #                     it; with --json, as one JSON object, for a program or an agent
 #                     with --checks, only the table of every check, by tool, and where each runs
 #                     with --costs, the map by kind of cost: a part per kind, a row per workflow
+#                     with --mermaid, a picture of it for people, as a Mermaid flowchart: the
+#                     workflows, what starts each and what it waits for; with --workflow (or when
+#                     there is only one), that workflow's steps
 #   naqsha lint [<dir>] [--strict] [--agents]
 #                     checks every workflow in <dir> starts with a ready step (one with no clone
 #                     too, whose needs mustn't read the checkout; or a clone step, then ready, when
@@ -156,7 +160,7 @@ NQ_MISSING=()
 NQ_HINT=false
 
 nq_usage() {
-  sed -n '7,64p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '7,68p' "${NQ_SELF}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -405,6 +409,15 @@ NQ_JQ='
   # merge-queue, so it runs twice before a merge.
   def nq_twice: .[] | nq_checks | select(.again == null)
     | select((.stage | nq_stage_list) as $l | any($l[]; . == "pull-request") and any($l[]; . == "merge-queue"));
+  # nq_depends: the names in a workflow'"'"'s or a step'"'"'s depends_on: one name, a list of them, or a list
+  # of maps with a name.
+  def nq_depends: .depends_on // [] | if type == "array" then . else [.] end
+    | map(if type == "object" then .name else . end | strings);
+  # nq_step_links: the steps each step waits for: the one before it, or, once any step has a
+  # depends_on ([] too), only those it names.
+  def nq_step_links: nq_all_steps as $s | any($s[]; .depends_on != null) as $named
+    | [range($s | length) as $i | {step: $s[$i].name,
+        after: (if $named then $s[$i] | nq_depends elif $i > 0 then [$s[$i - 1].name] else [] end)}];
   # nq_ungated: the steps after ready that start without waiting for it. Once any step has a
   # depends_on ([] too), Woodpecker starts each step as soon as the steps it names are done, so one
   # that names none, or only such steps, runs even when ready fails.
@@ -3053,7 +3066,7 @@ NQ_EXPLAIN_JSON_JQ="${NQ_JQ}"'
     | {workflow: ($f | sub("\\.ya?ml$"; "")), file: "\($dir)/\($f)", clone: ($d | nq_clone), costs: $ns,
        clone_defaults: ($d | nq_clone_defaults),
        clone_step: ($d | nq_clone_step | if . == null then null else {name, image: (.image // null)} end),
-       steps: [$d | nq_all_steps[].name],
+       steps: [$d | nq_all_steps[].name], step_links: ($d | nq_step_links), depends_on: ($d | nq_depends),
        trigger: ($d | nq_trigger_of),
        stage: (if $ready then $s[0].settings.stage // null else null end),
        when: (($d | nq_when_items) as $w | if $w == [] then [{events: null, on_change: true, paths: null}]
@@ -3326,19 +3339,100 @@ nq_explain_costs() {
   if [[ $2 == true ]]; then printf '%s\n' "${view}"; else jq -r "${NQ_COSTS_JQ}" <<<"${view}"; fi
 }
 
-# nq_explain <dir> [--base <url>] [--checks | --costs] [--json]: the map: every workflow, its steps and their needs.
+# NQ_MERMAID_JQ: the map as a picture for people, a Mermaid flowchart, given what explain --json
+# prints and a workflow's name ($one, "" for all of them). Each box has an id of its own and its
+# name as a quoted label, so no name is read as Mermaid's own words. A picture of the workflows
+# stays readable in a large repo: one with more than $many links one way says how many in its box,
+# in place of the links, and the workflows of a group with no link to draw share a box.
+NQ_MERMAID_JQ='
+  8 as $many
+  | def esc: tostring | gsub("\\s+"; " ")
+      | gsub("(?<c>[#&<>\"`\\\\])"; "#" + (.c | explode[0] | tostring) + ";");
+  def box($id; $label): "\($id)[\"\($label)\"]";
+  def nq_place($x): [to_entries[] | select(.value == $x) | .key] | .[0];
+  def events: [.when[] | .events // ["every event"] | .[]] | unique;
+  def gone: "classDef gone stroke-dasharray: 5 5";
+  def steps_picture: . as $w | .steps as $s
+    | ([$w.step_links[].after[]] | unique | map(select(. as $n | any($s[]; . == $n) | not))) as $gone
+    | (.ready.before // null) as $gates
+    | [range($s | length) | select($gates != null and $s[.] == "ready")][0] as $ready
+    | def id($n): ($s | nq_place($n)) as $i | if $i != null then "s\($i)" else "x\($gone | nq_place($n))" end;
+      "flowchart LR",
+      "  start([\"\(events | map(esc) | join("<br/>"))\"])",
+      (if $ready != null and $w.ready.needs != [] then
+        (reduce $w.ready.needs[].path[0] as $k ([]; if any(.[]; .k == $k) then map(if .k == $k then .n += 1 else . end)
+          else . + [{k: $k, n: 1}] end) | map("\(.k | esc): \(.n)") | join("<br/>")) as $needs
+        | "  needs[/\"<b>needs</b><br/>\($needs)\"/]" else empty end),
+      "  subgraph flow[\"\($w.workflow | esc)\"]",
+      (range($s | length) | "    " + (if . == $ready then "s\(.){{\"ready\"}}" else box("s\(.)"; $s[.] | esc) end)),
+      "  end",
+      ($gone | to_entries[] | "  " + box("x\(.key)"; "\(.value | esc)<br/><i>not in this workflow</i>") + ":::gone"),
+      (range($s | length) as $i | $w.step_links[$i].after
+        | if . == [] then "  start --> s\($i)" else .[] | "  \(id(.)) --> s\($i)" end),
+      (if $ready != null then
+        (if $w.ready.needs != [] then "  needs -.-> s\($ready)" else empty end),
+        "  stop([\"stops here\"])", "  s\($ready) -. \"a need is missing\" .-> stop" else empty end),
+      (if $gone != [] then "  " + gone else empty end);
+  def workflows_picture: .workflows as $w | [$w[].workflow] as $names
+    | [$w[] | .workflow as $to | .depends_on | unique[] | {from: ., to: $to}] as $links
+    | ([$links[].from] | unique | map(select(. as $n | any($names[]; . == $n) | not))) as $gone
+    | (reduce $links[] as $l ({}; .[$l.from] += 1)) as $out
+    | (reduce $links[] as $l ({}; .[$l.to] += 1)) as $in
+    | [$links[] | select(($out[.from] <= $many) and ($in[.to] <= $many))] as $drawn
+    | def id($n): ($names | nq_place($n)) as $i | if $i != null then "w\($i)" else "x\($gone | nq_place($n))" end;
+      def counted($n): ($out[$n] // 0) > $many or ($in[$n] // 0) > $many;
+      def said($n): ($n | esc)
+        + (if ($out[$n] // 0) > $many then "<br/><i>\($out[$n]) workflows wait for it</i>" else "" end)
+        + (if ($in[$n] // 0) > $many then "<br/><i>waits for \($in[$n]) workflows</i>" else "" end);
+      "flowchart LR",
+      ([$w[] | {name: .workflow, events: events}] | group_by(.events) | to_entries[] | .key as $g
+        | (.value | map(.name)) as $in_group
+        | [$in_group[] | select(. as $n | (counted($n) or any($drawn[]; .from == $n or .to == $n)) | not)] as $alone
+        | "  subgraph g\($g)[\"starts on: \(.value[0].events | map(esc) | join(", "))\"]",
+          ($in_group[] | select(. as $n | any($alone[]; . == $n) | not)
+            | "    " + box(id(.); said(.)) + (if counted(.) then ":::many" else "" end)),
+          (if $alone != [] then "    " + box("l\($g)"; $alone | map(esc) | join("<br/>")) else empty end),
+          "  end"),
+      ($gone[] | "  " + box(id(.); said(.) + "<br/><i>not in this folder</i>") + ":::gone"),
+      ($drawn[] | "  \(id(.from)) --> \(id(.to))"),
+      (if any(($names + $gone)[]; counted(.)) then "  classDef many stroke-width: 3px" else empty end),
+      (if $gone != [] then "  " + gone else empty end);
+  if $one != "" then first(.workflows[] | select(.workflow == $one)) | steps_picture
+  elif (.workflows | length) == 1 and .unreadable == [] then .workflows[0] | steps_picture
+  else workflows_picture end'
+
+# nq_explain_mermaid <workflow> <map>: the map, as explain --json prints it, as a picture: of the
+# workflow named, else of them all. Exits 2, naming those there are, for a workflow it doesn't have.
+nq_explain_mermaid() {
+  local has
+  if [[ -n $1 ]] && ! jq -e --arg one "$1" 'any(.workflows[]; .workflow == $one)' <<<"$2" >/dev/null; then
+    has=$(jq -r '[.workflows[].workflow] | join(", ")' <<<"$2") || return
+    nq_fail "no workflow $1 on the map; it has: ${has:-none}"
+  fi
+  jq -r --arg one "$1" "${NQ_MERMAID_JQ}" <<<"$2"
+}
+
+# nq_explain <dir> [--base <url>] [--checks | --costs] [--json] | <dir> --mermaid [--workflow <name>]:
+# the map: every workflow, its steps and their needs.
 nq_explain() {
-  local dir=.woodpecker base="" based=false json=false checks=false costs=false root flows unread rc=0 kind text more ext listed cf made repo lfs
+  local dir=.woodpecker base="" based=false json=false checks=false costs=false mermaid=false workflow="" map root flows unread rc=0 kind text more ext listed cf made repo lfs
   while [[ $# -gt 0 ]]; do
     case $1 in
       --base) [[ $# -ge 2 ]] || nq_usage; base=$2 based=true; shift 2 ;;
       --json) json=true; shift ;;
       --checks) checks=true; shift ;;
       --costs) costs=true; shift ;;
+      --mermaid) mermaid=true; shift ;;
+      --workflow) [[ $# -ge 2 && -n $2 ]] || nq_usage; workflow=$2; shift 2 ;;
       -*) nq_usage ;;
       *) dir=${1%/}; shift ;;
     esac
   done
+  if ${mermaid}; then
+    if ${json} || ${checks} || ${costs}; then nq_usage; fi
+  elif [[ -n ${workflow} ]]; then
+    nq_usage
+  fi
   root=$(cd "${dir}/.." && pwd) || nq_fail "no folder ${dir}"
   ${based} || base=$(nq_base "${root}")
   [[ -z ${base} || ${base} == */ ]] || base+=/
@@ -3363,11 +3457,12 @@ nq_explain() {
     return "${rc}"
   fi
   nq_names_all "${root}" "${flows}"
-  if ${json}; then
+  if ${json} || ${mermaid}; then
     repo=$(nq_repo "${root}") || repo=null
     lfs=$(nq_lfs_files "${root}") || lfs=null
-    jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" \
-      --argjson repo "${repo}" --argjson lfs "${lfs}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}" || return
+    map=$(jq --arg dir "${dir##*/}" --arg base "${base}" --argjson names "${NQ_NAMES}" \
+      --argjson repo "${repo}" --argjson lfs "${lfs}" "${NQ_EXPLAIN_JSON_JQ}" <<<"${flows}") || return
+    if ${mermaid}; then nq_explain_mermaid "${workflow}" "${map}" || return; else printf '%s\n' "${map}"; fi
     return "${rc}"
   fi
   made=$(jq -c "${NQ_JQ}"' {things: nq_things, takers: nq_takers}' <<<"${flows}") || return
