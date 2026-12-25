@@ -6,6 +6,69 @@ For what each setting means and how to use a command, read `README.md`, the refe
 For the format itself, read `schema/settings.schema.json`.
 The decisions behind the parts are in `docs/adr/`.
 
+## Where the CI map comes from
+
+What a CI step needs is usually scattered: a secret in the workflow file, a tool's version in a script, the right machine in someone's head.
+So a missing need is found only when the step fails.
+The CI map puts these facts in one place, the `ready` step's settings, and checks them before the steps run.
+
+The map began in Neev, the project Naqsha was split out of.
+Neev's issue 5562 and its decision 5562 record where the first list of needs came from.
+Neev's repo is private, so this section says what they record.
+
+Three published formats were a guide to what a step can need.
+None was adopted whole: the needs stay in Woodpecker's own workflow files, as a plugin step's settings.
+The tables match what was taken from each format to the settings that hold it today.
+
+[CWL](https://www.commonwl.org/v1.2/CommandLineTool.html), the Common Workflow Language, describes command-line tools that declare what they need:
+
+| Taken from CWL | Setting today |
+| --- | --- |
+| The software a tool needs (`SoftwareRequirement`) | `programs` |
+| The image it runs in (`DockerRequirement`) | `images` |
+| The files it starts with (`InitialWorkDirRequirement`) | `files`, `history` |
+| Whether it uses the network (`NetworkAccess`) | None of its own: `services` and `programs` name the sites the steps call and download from |
+| The machine's resources (`ResourceRequirement`) | `machine`, which says the system and `awake`, not cores or memory |
+| A time limit (`ToolTimeLimit`) | `limits` |
+| Whether an earlier result may be used again (`WorkReuse`) | `reuses`, on a check under `checks` |
+| Requirements, which a tool must not run without, and hints, which it can | Every need, and `hints` |
+
+[Tekton's tasks](https://tekton.dev/docs/pipelines/tasks/) are the steps of a CI system for Kubernetes:
+
+| Taken from Tekton | Setting today |
+| --- | --- |
+| Values passed in (params) | None: Woodpecker hands the steps the branch, the commit and the rest |
+| Storage that steps share (workspaces) | `takes`, and the caches under `makes` |
+| What a task gives back (results) | `leaves`, `keeps` |
+| Containers that run beside the steps (sidecars) | `services`; sidecars were only the nearest match |
+
+[SLSA's provenance](https://slsa.dev/spec/v1.1/provenance) is a record of what a build used:
+
+| Taken from SLSA | Setting today |
+| --- | --- |
+| Values from outside the build (external parameters) | None, as for Tekton's params |
+| Values the build system sets itself (internal parameters) | `settings`, `configs`, `options` |
+| What the build fetched (resolved dependencies) | `programs` with its `pin`, `history`, and the `pin` under `reaches` |
+| What else the build wrote (byproducts) | `leaves`, `keeps` |
+
+Some kinds of need have no source in those formats:
+
+- `secrets` follows Woodpecker's own `from_secret`.
+- `reaches`, the access each token needs, and `alone`, what only one step may use at a time, are marked in Neev's record as its own.
+- `uses`, `once` and `cleans` were added later, and no record names a source for them.
+
+The settings that aren't needs have no recorded source either, apart from the parts of `makes` and `checks` named above.
+They say what the steps do and why: `does`, `why`, `rules`, `runs`, `moves`, `stage` and the others.
+Two more parts are Naqsha's own: the `ready` step that checks the needs before each workflow's steps, and the extension that adds a project's own kinds.
+
+These were looked at and not used:
+
+- [Semaphore's preflight checks](https://docs.semaphore.io/using-semaphore/org-preflight): they run once before a whole pipeline, so one bad check can stop everything.
+  A `ready` step stops only its own workflow.
+  Woodpecker has no such check of its own.
+- [Woodpecker's configuration extension](https://woodpecker-ci.org/docs/usage/extensions/configuration-extension), a service that rewrites pipelines: it is one more service to keep running, and the repo's files would no longer show the real steps.
+- [Woodpecker's secret extension](https://woodpecker-ci.org/docs/usage/extensions/secret-extension), a service that hands Woodpecker the secrets: checking each secret in `ready` covered the fault seen, with no service to run.
+
 ## One program, one format
 
 Naqsha is one bash file, `bin/naqsha`.
