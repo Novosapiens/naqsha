@@ -25,7 +25,7 @@ And a project that makes its CI faster does it in its own files, so the next pro
 - The program is bash, and runs under macOS's bash 3.2.
 - It needs only `bash`, `jq`, `git` and `curl`, plus `yq` and `jsonschema` for `explain` and `lint`.
 - `schema/settings.schema.json` is the one statement of the format.
-- The repo has no hosted CI: `tests/local-ci` is its CI, and releases are made by hand with `build/publish`.
+- The repo has no hosted CI: `tests/ci` is its CI, and releases are made by hand with `build/publish`.
 
 ## Scope
 

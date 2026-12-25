@@ -1794,10 +1794,10 @@ flowchart LR
   end
   start --> s0
   s0 --> s1
-  s1 --> s2
-  s2 --> s3
-  s3 --> s4
-  s4 --> s5
+  s0 --> s2
+  s0 --> s3
+  s0 --> s4
+  s0 --> s5
   needs -.-> s0
   stop(["stops here"])
   s0 -. "a need is missing" .-> stop
@@ -1865,21 +1865,35 @@ The step is the ready step when it is named `ready` and its image's name, withou
 ## Tests
 
 `tests/` holds the tests, run with [bats](https://github.com/bats-core/bats-core), [bats-support](https://github.com/bats-core/bats-support) and [bats-assert](https://github.com/bats-core/bats-assert) on `BATS_LIB_PATH`: `bats tests`.
-With `NAQSHA_TEST_BASH` set to a bash (`/bin/bash` on macOS, 3.2), the program runs under that bash; `tests/local-ci` runs them so on macOS.
+With `NAQSHA_TEST_BASH` set to a bash, the program runs under that bash; `tests/local-ci` runs them so under bash 3.2, the one macOS has.
 With `NAQSHA_TEST_JQ` set to a `jq`, the program runs on that `jq`; `tests/local-ci` runs them so on jq 1.7.1.
 `tests/local-ci` runs them on `bin/naqsha` and again on a release's one file (`NAQSHA=<file> bats tests`).
 `tests/woodpecker.bats` runs Naqsha in Woodpecker itself, with `woodpecker-cli exec` on the local backend. Woodpecker compiles each workflow, hands the `ready` step its settings and secrets as it does in production, and starts no step after a failed one. Without `woodpecker-cli` on `PATH`, these tests are skipped.
 
 This repo has no hosted CI: GitHub Actions doesn't run for it, so a pull request's checks on GitHub are none.
-`tests/local-ci` is its CI, run before a merge and before a release.
 This repo's own CI is a Woodpecker workflow, [`.woodpecker/test.yml`](.woodpecker/test.yml), and it starts with a `ready` step.
 `tests/local-ci` runs it on this machine:
 1. `naqsha lint` and `woodpecker-cli lint` check `.woodpecker/`.
 2. `woodpecker-cli exec` runs the pipeline, with this checkout's `bin/` first on `PATH`, so `image: naqsha` is `bin/naqsha`.
-3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, again under macOS's `/bin/bash` (`tests/bash-3.2`), and again on jq 1.7.1 (`tests/jq-1.7.1`).
+3. The pipeline runs ShellCheck, then the tests under the bash on `PATH`, again on a release's one file, again under bash 3.2 (`tests/bash-3.2`), and again on jq 1.7.1 (`tests/jq-1.7.1`), all side by side.
 
 The first time it runs, `tests/local-ci` fetches or builds its tools, pinned, into `.cache/local-ci`; building `woodpecker-cli` needs Go.
-`tests/local-ci --install` runs it before each `git push` from your clone.
+Where `/bin/bash` isn't bash 3, it builds bash 3.2 too, which needs a C compiler, `make` and `bison`.
+
+`tests/ci` runs the same CI on a commit in a pod, a small Linux machine in a Kubernetes cluster, so that no test runs on your machine.
+Your clone's git config names the pod:
+
+```bash
+git config naqsha.ciPod my-pod
+git config naqsha.ciKubeconfig ~/.kube/my-cluster   # else kubectl's own
+tests/ci --install                                  # before each git push from this clone
+```
+
+`tests/ci` runs it on `HEAD`, and `tests/ci <commit>` on another commit; what isn't committed isn't tested.
+With a pod named, nothing falls back to your machine: when the pod can't be reached, or the run doesn't finish, `tests/ci` fails and says so.
+With none named, or with `NAQSHA_CI_LOCAL=1`, it runs `tests/local-ci`.
+In a Linux pod the tests don't meet macOS's own tools (`sed`, `date`): `NAQSHA_CI_LOCAL=1 tests/ci` on a Mac does.
+What the pod needs is at the top of [`tests/ci`](tests/ci).
 
 What the tests found Woodpecker does:
 - Once a step has `depends_on`, a step that names none starts at once, even when `ready` fails.
@@ -1893,7 +1907,7 @@ What the tests found Woodpecker does:
 `build/release <version> <out>` writes a release's one file: `bin/naqsha` with its version set and the schema after its last line.
 
 A release is made from this machine, with `build/publish <version> [--image] [--dry-run]`, from a clean checkout of `main` as `origin` has it:
-1. It writes the release's one file to `dist/naqsha` and runs `tests/local-ci`; when a test fails, nothing is published.
+1. It writes the release's one file to `dist/naqsha` and runs [`tests/ci`](#tests), in the pod when your clone names one; when a test fails, nothing is published.
 2. It tags `v<version>` and pushes the tag.
 3. It makes the GitHub release (`gh release create`) with the file, `naqsha`, at a stable URL: `https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha`.
 4. With `--image`, it builds the plugin's image (`Dockerfile`) for `linux/amd64` and `linux/arm64`, and pushes it as `ghcr.io/novosapiens/naqsha:v<version>` and `:latest`, with this machine's `docker`, logged in to `ghcr.io`.

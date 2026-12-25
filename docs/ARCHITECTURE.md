@@ -246,7 +246,7 @@ A release is one file, so it can be fetched and run alone.
 The program's last line is `exit`, so the schema after it never runs.
 
 `build/publish` makes a release from a clean checkout of `main`.
-It writes the file to `dist/naqsha` with `build/release` and runs `tests/local-ci`.
+It writes the file to `dist/naqsha` with `build/release` and runs `tests/ci`.
 Then it tags the version and makes the GitHub release with the file.
 With `--image`, it builds the plugin's image from the `Dockerfile` (Alpine, with `bash`, `jq`, `git`, `curl` and `dist/naqsha`) for two platforms, and pushes it.
 GitHub Actions doesn't run for this repo, so this runs on a person's machine.
@@ -257,4 +257,6 @@ The tests are bats tests in `tests/`.
 `tests/naqsha.bats` plays Woodpecker: it hands the program its settings as Woodpecker does, in a checkout of its own.
 `tests/fake-curl` stands in for the network.
 `tests/woodpecker.bats` runs Naqsha in Woodpecker itself.
-`tests/local-ci` runs this repo's own Woodpecker workflow, `.woodpecker/test.yml`, which runs the tests on `bin/naqsha` and on a release's one file.
+`tests/local-ci` runs this repo's own Woodpecker workflow, `.woodpecker/test.yml`, which runs the tests on `bin/naqsha`, on a release's one file, under bash 3.2 and on jq 1.7.1, side by side.
+`tests/ci` runs `tests/local-ci` on a commit in a pod: it sends the commit's files with `git archive` and `kubectl exec`, and reads how the run ended from its last line, so a run that was cut short never counts as passed.
+The clone's git config names the pod, as this repo is public and the pod isn't.

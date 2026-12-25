@@ -20,6 +20,18 @@ sh_library(
 )
 
 bats_test(
+    name = "ci",
+    srcs = ["ci.bats"],
+    data = [":helpers"],
+)
+
+sh_library(
+    name = "ci_bin",
+    srcs = ["ci"],
+    visibility = ["//:__subpackages__"],
+)
+
+bats_test(
     name = "naqsha",
     srcs = ["naqsha.bats"],
     data = [":helpers"],

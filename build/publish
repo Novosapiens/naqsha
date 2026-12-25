@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # build/publish <version> [--image] [--dry-run]: makes release v<version> from this machine, as
 # GitHub Actions never runs for this repo. From a clean checkout of main, as origin has it:
-#   1. writes the release's one file to dist/naqsha (build/release) and runs tests/local-ci, which
-#      tests the program, a release's one file, and the program under macOS's bash 3.2
+#   1. writes the release's one file to dist/naqsha (build/release) and runs tests/ci, this repo's
+#      CI, in the pod this clone's git config names, else here
 #   2. tags v<version> and pushes the tag
 #   3. makes the GitHub release with the file, naqsha, at a stable URL:
 #        https://github.com/Novosapiens/naqsha/releases/download/v<version>/naqsha
@@ -48,7 +48,7 @@ mkdir -p dist
 build/release "${version}" dist/naqsha
 built=$(dist/naqsha version)
 [[ ${built} == "${version}" ]] || fail "dist/naqsha doesn't say it is ${version}"
-tests/local-ci || fail "tests/local-ci failed: nothing is published"
+tests/ci || fail "tests/ci failed: nothing is published"
 
 if ${dry}; then
   also=""
