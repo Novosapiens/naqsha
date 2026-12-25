@@ -12,6 +12,8 @@ When one is missing, the step fails and names each one, and Woodpecker starts no
 So a missing key or an unset service is found in seconds, with its fix, not at the end of a long step.
 And when a system goes, the map still says what the steps did with it.
 
+`naqsha explain --mermaid` draws the map as [a picture](#the-map-as-a-picture).
+
 The one statement of the format is [`schema/settings.schema.json`](schema/settings.schema.json).
 The formats it was modelled on are in [Where the CI map comes from](docs/ARCHITECTURE.md#where-the-ci-map-comes-from).
 
@@ -1764,12 +1766,67 @@ A pipeline with a task no agent can take, whose pull request on GitHub is closed
 A cancelled pipeline's tasks no longer count, so `--fix` exits 0 when they were all it found.
 It asks GitHub with `GITHUB_TOKEN` when it is set (a private repo needs one).
 
+## The map as a picture
+
+The map comes in three forms, each for its own reader:
+
+| Form | For |
+| --- | --- |
+| `naqsha explain --mermaid` | A person who wants to see at a glance what starts the CI, and what waits for what |
+| `naqsha explain` | A person who wants the detail: each need, its reason and what the work costs |
+| `naqsha explain --json` | A program or an agent |
+
+`--mermaid` prints a [Mermaid](https://mermaid.js.org) flowchart, as text.
+GitHub draws it in a Markdown file, an issue or a pull request when it is in a code block marked `mermaid`.
+This is the picture of this repo's own CI:
+
+```mermaid
+flowchart LR
+  start(["manual<br/>pull_request<br/>push"])
+  needs[/"<b>needs</b><br/>configs: 1<br/>files: 6"/]
+  subgraph flow["test"]
+    s0{{"ready"}}
+    s1["shellcheck"]
+    s2["tests"]
+    s3["tests-release"]
+    s4["tests-bash-3.2"]
+    s5["tests-jq-1.7.1"]
+  end
+  start --> s0
+  s0 --> s1
+  s1 --> s2
+  s2 --> s3
+  s3 --> s4
+  s4 --> s5
+  needs -.-> s0
+  stop(["stops here"])
+  s0 -. "a need is missing" .-> stop
+```
+
+With one workflow in the folder, the picture is of its steps, as here:
+- What starts the workflow, and the needs `ready` checks, counted by [setting](#settings).
+- The steps, in the order Woodpecker starts them: one after the other, or, [with `depends_on`](#steps-with-depends_on), each after the steps it names, so steps that run side by side are drawn side by side.
+- Where the workflow stops when a need is missing.
+
+With more than one, the picture is of the workflows, grouped by the events that start them, with an arrow to each from the workflows it waits for.
+`naqsha explain --mermaid --workflow <name>` then draws one workflow's steps.
+
+The picture of a large repo stays readable:
+- A workflow with more than 8 links one way says how many in its box ("32 workflows wait for it"), and those links aren't drawn.
+- The workflows of a group with no link to draw share one box.
+
+A dashed box is a name in a `depends_on` that isn't in the folder, or in the workflow.
+The picture doesn't say branches, paths, reasons or costs; the other two forms do.
+
+In `explain --json`, each workflow has `depends_on`, the workflows it waits for, and `step_links`, a list of `{step, after}`: the steps each step waits for, `[]` for one that starts at once.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `naqsha` | The plugin, as Woodpecker runs it: checks the needs in the checkout (`CI_WORKSPACE`), and exits 1 when one is missing, 2 for settings it can't read |
 | `naqsha explain [<dir>] [--base <url>] [--checks \| --costs] [--json]` | The map: every workflow in `<dir>` (default `.woodpecker`), what it does, when it runs, its steps and their needs with each one's reason, each config and file as a link under `<url>`, else the `origin` remote's GitHub page, else a path, and under each line that says a cost, [its note](#what-explain-says-of-each-cost); with `--json`, as one JSON object, for a program or an agent. A file it can't read is named (under `unreadable` with `--json`), the rest are mapped, and it exits 2. With `--checks`, only the table of [every check](#what-a-workflow-checks) and where it runs. With `--costs`, only [the map by kind of cost](#what-explain-says-of-each-cost), a part per kind |
+| `naqsha explain [<dir>] --mermaid [--workflow <name>]` | [The map as a picture](#the-map-as-a-picture), a Mermaid flowchart: the workflows, or with `--workflow` (or when there is only one) that workflow's steps. Exits 2 for a workflow that isn't there |
 | `naqsha lint [<dir>] [--strict] [--agents]` | Fails on a workflow whose first step isn't `ready` (one with no clone too), a [clone step](#a-workflow-that-clones-with-its-own-program) that isn't first, is no plugin step, or is in a workflow without `skip_clone: true`, a need in a workflow with no clone that reads the checkout, a `ready` step with commands, settings the schema (with the extension's kinds) doesn't allow, a step that doesn't wait for `ready` in a workflow with `depends_on`, a `ready` step without `does`, a need with no reason under `why` or a reason with no need, a secret a later step gets (`from_secret`) that the `ready` step's `secrets` don't list, a `ready` step without `leaves`, a thing left that no workflow cleans on a cron or itself, a thing cleaned that none leaves, a thing cleaned or left that a workflow `keeps`, a [`reaches`](#where-the-steps-reach) token that `secrets` doesn't list, a `<file>#<NAME>` place whose file isn't in the checkout or has no `NAME=` line, a place's [`pin`](#a-repo-the-steps-read-at-a-pin) that isn't in the checkout, a `trigger: ci-changes` workflow whose `when` isn't the CI process's paths, a `trigger: own-changes` one whose `when` isn't the paths its own needs name, a program's `from` that names no program on the list, a `pin` that isn't in the checkout, a program from an image or cache whose `holds` doesn't list it, a name [taken](#files-and-caches-a-workflow-makes) or a program's cache that no workflow makes, a file or cache made by more than one workflow, a file's `step` that isn't there, a cache made that no workflow cleans, a [service container](#service-containers) that `services` doesn't list, a [service's secret](#a-service-named-by-its-secret) that `secrets` doesn't list, a bare service name that is no container where there's no extension, a [`step:<name>` builder](#which-tool-builds-it) that is no plugin step after ready or builds another `dockerfile`, an [`only`](#running-only-when-a-condition-holds) with no extension, and a short name an extension doesn't [declare](#the-names-it-knows) (an extension that doesn't say its names is noted once); warns on a hand-written `path.include` in a workflow with no `trigger`, a [program](#programs-the-steps-run) with no `pin`, an image reference with no fixed tag or digest (a service container's image too), on a [check that repeats](#what-a-workflow-checks) another before a merge, on a place's `pin` that doesn't name its repo, on a [`stage` that doesn't match the `when`'s events](#stages-and-events), on a check's [`paths` or `label` its step's `when` doesn't say](#when-a-check-runs), on a check's [program whose source the map doesn't say](#where-a-checks-programs-come-from), and on a [practice](#practices-the-same-work-for-less) a workflow breaks with no exception; it fails on an exception with no reason, or one that names no practice; with `--strict`, a warning fails it too; with `--agents`, it fails on a workflow [no agent can take](#tasks-no-agent-can-take) too |
 | `naqsha paths [<dir>] [<workflow>] [--write]` | Prints the paths the CI process depends on, as globs, or with a workflow, the paths its own needs name; with `--write`, sets them as each `trigger: ci-changes` (or `own-changes`) workflow's `path.include` on push and pull request |
 | `naqsha touches [<dir>] [<path>...]` | Exits 0 when one of the changed paths (else `CI_PIPELINE_FILES`) is the CI process's, naming it, else 1 |

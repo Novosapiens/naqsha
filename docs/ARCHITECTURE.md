@@ -96,7 +96,7 @@ Among them are `nq_steps` (a workflow's steps, as a list), `nq_is_ready` (whethe
 The plugin and the map read the settings through the same definitions, so they can't disagree about them.
 
 Other commands add their own jq to it:
-`NQ_EXPLAIN_JQ` and `NQ_EXPLAIN_JSON_JQ` for `explain`, `NQ_CHECKS_JSON_JQ` and `NQ_CHECKS_JQ` for `explain --checks`, `NQ_RAN_JQ` for `ran`, `NQ_PRACTICE_JQ` and the rules for `practices`, and `NQ_SETTINGS_JQ` for the `settings` need.
+`NQ_EXPLAIN_JQ` and `NQ_EXPLAIN_JSON_JQ` for `explain`, `NQ_MERMAID_JQ` for `explain --mermaid`, `NQ_CHECKS_JSON_JQ` and `NQ_CHECKS_JQ` for `explain --checks`, `NQ_RAN_JQ` for `ran`, `NQ_PRACTICE_JQ` and the rules for `practices`, and `NQ_SETTINGS_JQ` for the `settings` need.
 
 The commands that read the workflow files do it through `nq_read`.
 It turns each file in `.woodpecker/` into JSON with `yq`, as one list of `{file, doc}`.
@@ -187,6 +187,7 @@ So `explain --json` says what they need that the settings don't: the repo's name
 It reads the files with `nq_read`, and `nq_base` gives the links' start, the origin remote's GitHub page.
 The extension explains its own kinds (`<extension> explain`), and its lines are put in their place.
 With `--json` it prints the map as one object, for a program or an agent.
+With `--mermaid` it draws the map for people (`nq_explain_mermaid`): `NQ_MERMAID_JQ` reads only the `--json` object, so the picture and the data can't differ.
 With `--checks` it prints only the checks, by tool, with where each one's program comes from (`nq_check_programs`, `nq_check_files`).
 
 `nq_lint` checks the same files and changes nothing.
