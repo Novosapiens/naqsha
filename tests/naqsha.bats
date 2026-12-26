@@ -122,6 +122,18 @@ workflow() {
   assert_output '{"ci.engine":"ssh://box","ci.fast":false,"ci.jobs":4}'
 }
 
+@test "settings reads a schema longer than one command-line argument may be, and still takes its defaults" {
+  printf '%s' '{"ci": {"engine": "ssh://box"}}' >"${WS}/config.json"
+  # Linux refuses an argument of 131,072 bytes or more.
+  jq -nc '{properties: {ci: {properties: {engine: {description: ("x" * 200000)}, jobs: {default: 4}}}}}' >"${WS}/schema.json"
+  plugin '{"settings": {"file": "config.json", "schema": "schema.json", "keys": ["ci.engine", "ci.jobs"]}}'
+  assert_success
+  assert_line 'ready: setting ci.engine: from config.json'
+  assert_line 'ready: setting ci.jobs: the default schema.json gives'
+  run jq -c . "${WS}/.naqsha/settings.json"
+  assert_output '{"ci.engine":"ssh://box","ci.jobs":4}'
+}
+
 @test "settings writes to the file its to names" {
   printf '%s' '{"repo": "o/r"}' >"${WS}/config.json"
   plugin '{"settings": {"file": "config.json", "keys": ["repo"], "to": "out/run.json"}}'
