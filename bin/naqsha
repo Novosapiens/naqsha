@@ -956,7 +956,7 @@ NQ_SETTINGS_JQ='
 # its schema's default; when each does, they are written to its to file (default
 # .naqsha/settings.json) in the workspace, one JSON object by key, for the steps after ready.
 nq_settings() {
-  local root=$1 spec file schema to keys got key from count dir missing=0 s_arg=null
+  local root=$1 spec file schema to keys got key from count dir missing=0 schema_file=/dev/null
   spec=$(jq -c '.settings // empty' <<<"$2")
   [[ -n ${spec} ]] || return 0
   file=$(jq -r '.file // ""' <<<"${spec}")
@@ -976,9 +976,11 @@ nq_settings() {
       nq_missing "settings schema ${schema}" "the checkout has no ${schema} that is a JSON object" "Add ${schema}, or take it off the settings."
       return 0
     fi
-    s_arg=$(jq -c . "${root}/${schema}") || s_arg=null
+    schema_file="${root}/${schema}"
   fi
-  got=$(jq -c --argjson keys "${keys}" --argjson s "${s_arg}" '. as $c | '"${NQ_SETTINGS_JQ}" "${root}/${file}") \
+  # The schema is read from its file, as Linux refuses an argument of 131,072 bytes or more.
+  got=$(jq -c --argjson keys "${keys}" --slurpfile schemas "${schema_file}" \
+    '. as $c | $schemas[0] as $s | '"${NQ_SETTINGS_JQ}" "${root}/${file}") \
     || { nq_missing "settings ${file}" "its keys couldn't be read" "Check ${file} is JSON."; return 0; }
   while IFS=$'\t' read -r key from; do
     [[ -n ${key} ]] || continue
