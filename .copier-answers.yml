@@ -1,0 +1,7 @@
+# Written by Copier for Neev (files.sh): change the switches in .kit/config.json, not here
+_commit: v14.52.0
+_src_path: neev-project-template
+github_workflow: true
+release: false
+woodpecker: false
+woodpecker_own: ''
