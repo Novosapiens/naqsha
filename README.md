@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" width="96" alt="Naqsha logo"></p>
+
 # Naqsha: CI Map
 
 Naqsha (نقشہ, नक़्शा: "map") is a [Woodpecker CI](https://woodpecker-ci.org) plugin.
