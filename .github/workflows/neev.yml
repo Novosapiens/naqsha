@@ -1,0 +1,56 @@
+name: Neev
+
+# The logic lives in Neev (Novosapiens/neev, .github/workflows/neev.yml); this caller changes only
+# when a job needs a new event or permission (the release job, #3249; Mergify's scopes, #3984), and `gh-board migrate` adds it. It subscribes to every event Neev's jobs use, and each job decides whether to act:
+# - sync keeps the board true without a session: an issue closed (a PR merged closes its issue)
+#   runs `gh-board sync` (Done, cleared fields, unblocked issues, finished epics); an issue opened,
+#   labelled or unlabelled `proposed` keeps the Proposed column following the label; Mergify's queue
+#   check run sends a PR that left the queue back to Todo; the schedule is a backstop for what fires
+#   no event, such as a PR opened by hand or closed without merging. PR events never run sync
+#   (#2648), so a sync GitHub cancels never shows as a failed check on a PR.
+# - release: a push to main of a project with `release: true` in .kit/config.json
+#   tags v<version> from the PR titles and publishes the GitHub Release.
+# - adr-check: an `arch-change` PR must add an ADR (docs/adr/<issue>-<slug>.md) and update the
+#   architecture doc; `neev-adr check` also lints the ADR folder.
+# Needs the KIT_PROJECT_TOKEN secret; without it the board jobs are skipped.
+# This file is written only while github_workflow.enabled is on in .kit/config.json, which setup
+# leaves off (#6413): then the runner syncs the board from GitHub's events, Woodpecker's
+# adr-check.yml runs the ADR check, and neev-doctor names the jobs that run nowhere
+# (plugin/docs/settings.md, github_workflow).
+on:
+  # A backstop for what fires no event, such as a card dragged on the board (#291), once an hour
+  # (#4195; every 10 min before, #311); a run does nothing unless an issue is In Progress or In
+  # Testing, or when another synced in the last 10 min.
+  schedule:
+    - cron: "3 * * * *"
+  issues:
+    types: [closed, assigned, opened, labeled, unlabeled]
+  pull_request:
+    types: [opened, closed, synchronize, reopened, labeled, unlabeled]
+  # Mergify's queue check run: a PR that left the queue goes back to Todo (#286).
+  check_run:
+    types: [completed]
+  # A push to main: the release job tags a release from the PR titles, when
+  # .kit/config.json has release on (#3249).
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the release job's tag and GitHub Release; the rest read
+  pull-requests: read
+  id-token: write   # the mergify-scopes job's ID token, which Mergify takes in place of a key (#3984)
+
+jobs:
+  neev:
+    # Only the events a job of Neev's acts on start its jobs (#4195): of check runs, Mergify's queue
+    # check (#286); of labels added to or removed from a PR, arch-change (adr-check). `on:` can't
+    # filter by name, so the rest stop here, with no job started.
+    if: >-
+      (github.event_name != 'check_run'
+      || github.event.check_run.name == 'Mergify Merge Queue')
+      && (github.event_name != 'pull_request'
+      || (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+      || github.event.label.name == 'arch-change')
+    uses: Novosapiens/neev/.github/workflows/neev.yml@v1
+    secrets: inherit

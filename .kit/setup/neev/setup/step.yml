@@ -1,0 +1,59 @@
+# step: one setup step, stated once (#6960, epic #4017). A Taskfile includes this file once per step,
+# named <part>:step:<n>-<name>, with the step as vars:
+#   includes:
+#     box:step:1-key:
+#       taskfile: neev/setup/step.yml
+#       vars: {WHO: terminal, DESC: <instructions>, LINK: <where>, CHECK: <shell check>, DO: <command>}
+# WHO    who does it: neev, or a person in a terminal or a browser. Must be set.
+# DESC   its instructions. Must be set.
+# CHECK  a shell command that passes once the step is done. Must be set.
+# LINK   where the person does it.
+# DO     what does it: for neev, the command; for a person, a command that asks them itself. With
+#        none, the step is only its check: person-step waits for the person until it passes.
+# SUMMARY  more lines of the step's summary, such as secret: or limit:.
+# Each may use {{.TARGET}} and the Taskfile's own variables. Its commands run in the folder of the
+# Taskfile that includes it.
+# The label gives the step its plain name; Task would list it as <part>:step:<n>-<name>:default.
+# Task fills in an include's vars before it reads the ones a calling task gives. So a step called
+# with a TARGET that its vars were not filled in with runs Task again with that TARGET (STEP_AGAIN).
+# Reference: plugin/docs/moving-parts/recipe-steps.md.
+version: '3'
+
+includes:
+  person:
+    taskfile: ./person-step.yml
+    flatten: true
+
+vars:
+  # The TARGET the step's vars were filled in with.
+  STEP_TARGET: '{{.TARGET}}'
+
+tasks:
+  default:
+    label: '{{trimSuffix ":default" .TASK}}'
+    desc: '{{.DESC}}'
+    summary: |
+      who: {{.WHO}}
+      link: {{.LINK}}
+      {{.SUMMARY}}
+    requires:
+      vars:
+        - name: WHO
+          enum: [neev, terminal, browser]
+        - DESC
+        - CHECK
+    vars:
+      STEP_AGAIN: '{{if ne (.TARGET | default "") .STEP_TARGET}}{{shellQuote .TASK_EXE}} --taskfile {{shellQuote .ROOT_TASKFILE}} {{shellQuote .TASK}} TARGET={{shellQuote .TARGET}}{{end}}'
+    status:
+      - '{{if .STEP_AGAIN}}{{.STEP_AGAIN}} --status{{else}}{{.CHECK}}{{end}}'
+    cmds:
+      - cmd: '{{if .STEP_AGAIN}}{{.STEP_AGAIN}}{{else if and .DO (eq .WHO "neev")}}{{.DO}}{{end}}'
+        silent: true
+      - task: person-step
+        if: '{{if or .STEP_AGAIN (and .DO (eq .WHO "neev"))}}false{{else}}true{{end}}'
+        vars:
+          CHECK: '{{.CHECK}}'
+          DESC: '{{.DESC}}'
+          LINK: '{{.LINK}}'
+          DO: '{{.DO}}'
+          STEP_DIR: '{{.TASK_DIR}}'

@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# step-limit: a setup step's command, stopped when it runs too long (#6877), so a step that hangs
+# ends saying why instead of waiting for ever. setup-status stops a check that never ends with it too.
+#   step-limit <seconds> <name> <command>
+#            Runs <command> (a line for bash) with a temporary folder of its own as TMPDIR, and
+#            shows what it prints as it comes. Once it has run <seconds>, it and every process it
+#            started get TERM, then KILL 5 seconds later, and step-limit says, on stderr:
+#              <name> hung: stopped after <seconds>s; the last thing it printed: <line>
+#            and exits 124. It never tries again: the cause has to be seen and fixed.
+#            The temporary folder goes at the end, whatever the end, also when step-limit is stopped.
+#            Otherwise it exits as <command> does. Its output and errors come out together, on stdout.
+#   step-limit --bare <seconds> <command> [<arg>...]
+#            Only the limit: the program and its arguments, as they are, with no folder and no
+#            words; exits 124 once stopped.
+# NEEV_STEP_SECONDS (for tests only) replaces <seconds> in the first form.
+# The limit is perl's alarm, as lib/gh.sh's gh_call stops gh; without perl, timeout(1), which stops
+# the whole group too; without either, the command with no limit.
+# Exits 2 on a wrong call.
+# Reference: plugin/docs/moving-parts/recipe-steps.md.
+set -uo pipefail
+
+usage() { sed -n '2,/^# Reference:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# limit <seconds> <command>...: the command in a process group of its own, which gets TERM once it
+# has run <seconds>, and KILL 5 seconds later; it then exits 124.
+limit() {
+  local secs=$1
+  shift
+  if command -v perl >/dev/null 2>&1; then
+    # shellcheck disable=SC2016 # the $ are perl's
+    perl -e '
+      my $t = shift; my $p = fork(); exit 127 unless defined $p;
+      if (!$p) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV or exit 127 }
+      $SIG{TERM} = sub { kill "TERM", -$p }; $SIG{HUP} = sub { kill "HUP", -$p };
+      $SIG{INT} = sub { kill "INT", -$p };
+      my $to = 0;
+      $SIG{ALRM} = sub { kill($to++ ? "KILL" : "TERM", -$p); alarm 5 };
+      alarm $t;
+      my $r; do { $r = waitpid($p, 0) } while ($r == -1 && $!{EINTR});
+      my $st = $?;
+      if ($to) { kill "KILL", -$p; exit 124 }
+      exit($st & 127 ? 128 + ($st & 127) : $st >> 8)' "${secs}" "$@"
+  elif command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "${secs}" "$@"
+  else
+    "$@"
+  fi
+}
+
+if [[ ${1:-} == --bare ]]; then
+  [[ $# -ge 3 && $2 =~ ^[1-9][0-9]*$ ]] || usage
+  shift
+  limit "$@"
+  exit
+fi
+
+[[ $# -eq 3 && $1 =~ ^[1-9][0-9]*$ && -n $2 ]] || usage
+secs=${NEEV_STEP_SECONDS:-$1} name=$2 command=$3
+[[ ${secs} =~ ^[1-9][0-9]*$ ]] || secs=$1
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/neev-step.XXXXXX") || { echo "step-limit: couldn't make a temporary folder for ${name}" >&2; exit 1; }
+mkdir -p "${tmp}/tmp" || exit 1
+# shellcheck disable=SC2064 # tmp is fixed now
+trap "rm -rf '${tmp}'" EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+start=${SECONDS} rc=0
+TMPDIR="${tmp}/tmp" limit "${secs}" bash -c "${command}" 2>&1 | tee "${tmp}/out"
+rc=${PIPESTATUS[0]}
+if [[ ${rc} == 124 ]] && (( SECONDS - start >= secs )); then
+  last=$(awk 'NF { l = $0 } END { print l }' "${tmp}/out" 2>/dev/null) || last=""
+  echo "${name} hung: stopped after ${secs}s; the last thing it printed: ${last:-nothing}" >&2
+fi
+exit "${rc}"
