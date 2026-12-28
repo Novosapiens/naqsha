@@ -1,0 +1,49 @@
+# person-step: the shared task for a setup step only a person can do (#4058, epic #4017).
+# A recipe includes this file flattened, and a step calls it in place of Task's prompt:
+#   includes: {person: {taskfile: ../../setup/person-step.yml, flatten: true}}
+#   - task: person-step
+#     vars: {CHECK: <shell check>, DESC: <the step's desc>, LINK: <where to do it>, DO: <optional command>}
+# It runs CHECK. When that passes, the step is done. When it fails, it prints DESC and LINK.
+# In a terminal it runs DO (a command that asks the person itself, such as storing a token), or else
+# waits for Enter, and then checks again, until CHECK passes. With no terminal, or once standard
+# input ends, it stops as Needs setup, and the next run finds the step done once the person has done it.
+# With STEP_DIR, a folder, CHECK and DO run there (setup/step.yml gives it, #6960).
+# A step it finds done after asking leaves <git common dir>/neev/setup-step.ran, so the runner's
+# neev-doctor --fix --if-changed checks every part again (#6874).
+# NEEV_RECIPE_TERMINAL=1 treats standard input as a terminal (for tests, which feed it).
+# Reference: plugin/docs/moving-parts/recipe-steps.md.
+version: '3'
+
+tasks:
+  person-step:
+    internal: true
+    silent: true
+    requires:
+      vars: [CHECK, DESC]
+    cmds:
+      - cmd: |
+          {{if .STEP_DIR}}cd {{shellQuote .STEP_DIR}} || exit 1{{end}}
+          check() { {{.CHECK}} ; }
+          stop() {
+            echo "Needs setup: do the step above, then run setup again." >&2
+            exit 1
+          }
+          if check >/dev/null 2>&1; then exit 0; fi
+          printf '%s\n' {{shellQuote .DESC}}
+          {{if .LINK}}printf '  %s\n' {{shellQuote .LINK}}{{end}}
+          while :; do
+            [ -t 0 ] || [ "${NEEV_RECIPE_TERMINAL:-}" = 1 ] || stop
+            {{if .DO}}{{.DO}} || true{{else}}printf 'Press Enter once it is done. '
+            read -r _ || stop{{end}}
+            if check >/dev/null 2>&1; then
+              echo "Done."
+              # A step ran (#6874): the runner's next neev-doctor --fix --if-changed checks again.
+              if d=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+                mkdir -p "$d/neev" && : > "$d/neev/setup-step.ran"
+              fi
+              exit 0
+            fi
+            echo "Not done yet."
+            {{if .DO}}printf 'Press Enter to try again. '
+            read -r _ || stop{{end}}
+          done

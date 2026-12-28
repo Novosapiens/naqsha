@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# setup-package: gets the release file of Neev's Setup Package that a repo's copy of it pins, so a
+# project's release needs no installed Neev (#6959). It runs from the copy, .kit/setup/neev/, whose
+# package.json is the pin: the file's version, address and sha256.
+#   setup-package fetch <folder> [<file>]
+#            Downloads the pinned file with gh (Neev's repo is private, so gh must be logged in), or
+#            takes <file>, one already downloaded; checks its sha256 against the pin; unpacks it into
+#            <folder>, which must not be there yet; and prints <folder>. A file whose sha256 isn't
+#            the pin's is refused, saying so, and nothing is unpacked.
+# Then <folder>/lib/homebrew-setup.sh dir <repo> <out> <project> builds the project's setup folder.
+# Needs jq, tar and shasum or sha256sum. Exits 1 when it can't get or refuses the file, 2 on a wrong
+# call. Must parse under bash 3.2, macOS's own bash.
+# Reference: plugin/docs/setup-package.md.
+set -uo pipefail
+
+usage() { sed -n '2,/^# Reference:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+fail() { echo "setup-package: $*" >&2; exit 1; }
+
+[[ ${1:-} == fetch && -n ${2:-} && $# -le 3 ]] || usage
+out=$2 file=${3:-}
+root=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+pin="${root}/package.json"
+[[ -f ${pin} ]] || fail "no pin at ${pin}: run it from a repo's copy, .kit/setup/neev/"
+sum=$(jq -r '.sha256 // empty' "${pin}") || fail "can't read ${pin}"
+url=$(jq -r '.url // empty' "${pin}") || fail "can't read ${pin}"
+[[ -n ${sum} && -n ${url} ]] || fail "${pin} pins no release file yet: Neev's next files PR (branch neev/files) brings one"
+[[ ! -e ${out} ]] || fail "${out} is there already: name a new folder"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/neev-setup-package.XXXXXX") || exit 1
+trap 'rm -rf "${tmp}"' EXIT
+if [[ -z ${file} ]]; then
+  # The address is https://github.com/<owner>/<repo>/releases/download/<tag>/<name>.
+  name=${url##*/} rest=${url%/*}
+  tag=${rest##*/} rest=${rest%/releases/download/*}
+  file="${tmp}/${name}"
+  gh release download "${tag}" --repo "${rest#https://github.com/}" --pattern "${name}" --dir "${tmp}" >&2 \
+    || fail "couldn't download ${url}: gh must be installed, and logged in with access to that repo"
+fi
+[[ -f ${file} ]] || fail "no file ${file}"
+if command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 "${file}") || got=""
+else got=$(sha256sum "${file}") || got=""; fi
+got=${got%% *}
+[[ ${got} == "${sum}" ]] || fail "refused ${file}: its sha256 is ${got:-unknown}, not the pin's ${sum}"
+
+# The file's one folder, neev-setup-package-<version>/, becomes <folder>. The pin goes where the
+# plugin has its own, so the setup folder built from <folder> has the same pin as the repo's copy.
+new="${tmp}/new"
+mkdir "${new}" || exit 1
+tar -xzf "${file}" -C "${new}" --strip-components 1 || fail "couldn't unpack ${file}"
+mkdir -p "${new}/.claude-plugin" || exit 1
+cp "${pin}" "${new}/.claude-plugin/setup-package.json" || exit 1
+parent=$(dirname "${out}")
+mkdir -p "${parent}" || fail "couldn't make ${parent}"
+mv "${new}" "${out}" || fail "couldn't write ${out}"
+printf '%s\n' "${out}"

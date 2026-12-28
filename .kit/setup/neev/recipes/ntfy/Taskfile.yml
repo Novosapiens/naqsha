@@ -1,0 +1,238 @@
+# The ntfy recipe (#4058, epic #4017): sets up ntfy (https://ntfy.sh), the service that sends
+# notifications to a phone, on a user's machine, and checks that it keeps working.
+# A project includes it with its options, and names the part by the include's name:
+#   includes:
+#     ntfy:
+#       taskfile: <this file>
+#       vars: {SERVER: https://ntfy.sh, TOPICS: my-alerts, NEEDS_TOKEN: 'false', ON: 'true'}
+# Options (each has a default, so the include's value wins):
+#   SERVER       the ntfy server's address, https://ntfy.sh by default
+#   TOPICS       the topics to send to, comma-separated; must be set
+#   NEEDS_TOKEN  'true' when the server needs an access token for these topics
+#   ON           the switch: a shell command that passes when the part is on ('true' by default)
+#   DESKTOP      the menu-bar viewer's switch, a shell command like ON ('false' by default)
+#   KEYCHAIN     security (macOS) or secret-tool (Linux), from the system by default
+# The access token is kept in the system keychain only, as service "ntfy" and account the server's
+# address (the menu-bar viewer reads it the same way), and never in a file.
+# The checks (the state is read from them, with no saved history):
+#   ntfy:on          the switch is on            (fails: Off)
+#   ntfy:configured  the topic is set, and the token is in the keychain when the server needs one
+#                                                (fails: Needs setup)
+#   ntfy:works       a test message reaches the server      (fails: Broken; all pass: Working)
+# The menu-bar viewer (#4041, desktop.sh) is a part of its own, ntfy:desktop, with its checks:
+#   ntfy:desktop:on          both switches are on          (fails: Off)
+#   ntfy:desktop:configured  the viewer is linked into a menu-bar app, and its settings name the
+#                            server and topics             (fails: Needs setup)
+#   ntfy:desktop:works       one run of the viewer reaches the server   (fails: Broken)
+# Its steps are one task each too, ntfy:desktop:step:<n>-<name>:
+#   ntfy:desktop:step:1-app     a person installs a menu-bar app
+#   ntfy:desktop:step:2-link    Neev copies the viewer, writes its settings and links it in
+#   ntfy:desktop:step:3-kargos  a person points Kargos at the copy; done with SwiftBar or Argos
+# The ntfy part's steps are one task each, ntfy:step:<n>-<name> (decision 4201): its desc is the
+# step's instructions, its summary says who does it and the link, its status is its check:
+#   ntfy:step:1-topic  a person names the topic (TOPICS)
+#   ntfy:step:2-token  a person stores the access token in the keychain, when the server needs one
+#   ntfy:step:3-test   Neev sends a test message
+# `task ntfy:setup` runs the steps; plugin/setup/setup-status reads them.
+# Reference: plugin/docs/moving-parts/recipe-ntfy.md.
+version: '3'
+
+includes:
+  person:
+    taskfile: ../../setup/person-step.yml
+    flatten: true
+
+vars:
+  SERVER: '{{.SERVER | default "https://ntfy.sh" | trimSuffix "/"}}'
+  TOPICS: '{{.TOPICS | default ""}}'
+  NEEDS_TOKEN: '{{.NEEDS_TOKEN | default "false"}}'
+  ON: '{{.ON | default "true"}}'
+  DESKTOP: '{{.DESKTOP | default "false"}}'
+  DESKTOP_ON: '( {{.ON}} ) && ( {{.DESKTOP}} )'
+  DESKTOP_SH: '{{shellQuote (joinPath .TASKFILE_DIR "desktop.sh")}}'
+  # The viewer reads the keychain the system's way; KEYCHAIN names the system for it too.
+  VIEWER_OS: '{{if eq .KEYCHAIN "security"}}Darwin{{else}}Linux{{end}}'
+  KEYCHAIN: '{{if .KEYCHAIN}}{{.KEYCHAIN}}{{else if eq OS "darwin"}}security{{else}}secret-tool{{end}}'
+  # LOOKUP prints the token, STORE asks the person for it and stores it.
+  LOOKUP: >-
+    {{if eq .KEYCHAIN "security"}}security find-generic-password -s ntfy -a {{shellQuote .SERVER}} -w{{else}}secret-tool lookup service ntfy server {{shellQuote .SERVER}}{{end}}
+  STORE: >-
+    {{if eq .KEYCHAIN "security"}}security add-generic-password -U -s ntfy -a {{shellQuote .SERVER}} -w{{else}}secret-tool store --label=ntfy service ntfy server {{shellQuote .SERVER}}{{end}}
+  # SEND sends one quiet test message to each topic, with the token from the keychain if it is there.
+  # The token goes to curl on its standard input (-H @-), so it is in no file and no command line.
+  SEND: >-
+    token=$({{.LOOKUP}} 2>/dev/null || true);
+    for topic in $(printf '%s' {{shellQuote .TOPICS}} | tr ',' ' '); do
+    { [ -z "$token" ] || printf 'Authorization: Bearer %s\n' "$token"; } |
+    curl -fsS -o /dev/null -H @- -H 'Title: Setup check' -H 'Priority: min' -H 'Tags: white_check_mark'
+    -d 'ntfy works: this test message was sent by setup.' {{shellQuote .SERVER}}/"$topic" || exit 1;
+    done
+
+tasks:
+  on:
+    desc: The switch for ntfy is on.
+    status:
+      - '{{.ON}}'
+
+  configured:
+    desc: 'ntfy is set up: the topic is set{{if eq .NEEDS_TOKEN "true"}}, and the access token for {{.SERVER}} is in the keychain{{end}}.'
+    if: '{{.ON}}'
+    status:
+      - test -n {{shellQuote .TOPICS}}
+      - '{{if eq .NEEDS_TOKEN "true"}}{{.LOOKUP}} >/dev/null 2>&1{{else}}true{{end}}'
+    cmds:
+      - task: step:1-topic
+      - task: step:2-token
+
+  works:
+    desc: 'ntfy works: a test message reaches {{.SERVER}}.'
+    if: '{{.ON}}'
+    status:
+      - '{{.SEND}}'
+    cmds:
+      - cmd: |
+          echo "Broken: a test message to {{.TOPICS}} on {{.SERVER}} didn't get through." >&2
+          exit 1
+        silent: true
+
+  setup:
+    desc: Set up ntfy, then check it works.
+    if: '{{.ON}}'
+    cmds:
+      - task: step:1-topic
+      - task: step:2-token
+      - task: step:3-test
+      - task: desktop
+      - task: phone
+
+  # The steps, in order (decision 4201). Each status passes on its own, as `task --status` runs
+  # no `if:`: the token step passes when the server needs no token.
+  step:1-topic:
+    desc: "Name the topic ntfy sends to: the TOPICS option of the project's include of the recipe."
+    summary: |
+      who: terminal
+      link:
+    status:
+      - test -n {{shellQuote .TOPICS}}
+    cmds:
+      - cmd: |
+          echo "Needs setup: the project names no ntfy topic (the TOPICS option of its include)." >&2
+          exit 1
+        silent: true
+
+  # The token is a secret the served Setup page takes too (#4287): stored in the keychain where
+  # LOOKUP reads it, as service ntfy and the server's address (secret-tool's attribute server).
+  step:2-token:
+    desc: &token-desc 'Make an access token for {{.SERVER}} (Account, then Access tokens) and paste it here to store it in the keychain.'
+    summary: |
+      who: terminal
+      link: {{.SERVER}}/account
+      {{- if eq .NEEDS_TOKEN "true"}}
+      secret: ntfy-token
+      store: keychain
+      service: ntfy
+      account: {{.SERVER}}
+      attribute: server
+      {{- end}}
+    if: '[ {{shellQuote .NEEDS_TOKEN}} = true ]'
+    status:
+      - '{{if eq .NEEDS_TOKEN "true"}}{{.LOOKUP}} >/dev/null 2>&1{{else}}true{{end}}'
+    cmds:
+      - task: person-step
+        vars:
+          CHECK: '{{.LOOKUP}} >/dev/null 2>&1'
+          DESC: *token-desc
+          LINK: '{{.SERVER}}/account'
+          DO: '{{.STORE}}'
+
+  step:3-test:
+    desc: 'Neev sends a test message to {{.TOPICS}} on {{.SERVER}}, to check it gets through.'
+    summary: |
+      who: neev
+      link:
+    status:
+      - '{{.SEND}}'
+    cmds:
+      - task: works
+
+  # A step nothing can check, so it is no step:<n> task: works stands in for it, and setup only
+  # reminds the person of it.
+  phone:
+    desc: 'Subscribe to {{.TOPICS}} on {{.SERVER}} in the ntfy app on your phone (https://ntfy.sh/app): the test message shows there.'
+    cmds:
+      - cmd: 'echo {{shellQuote (printf "Last step, which nothing can check: subscribe to %s on %s in the ntfy app on your phone (https://ntfy.sh/app). The test message shows there." .TOPICS .SERVER)}}'
+        silent: true
+
+  desktop:on:
+    desc: The switch for ntfy's menu-bar viewer is on.
+    status:
+      - '{{.DESKTOP_ON}}'
+
+  desktop:configured:
+    desc: 'The menu bar shows ntfy: the viewer is linked into SwiftBar, Argos or Kargos, and its settings name {{.TOPICS}} on {{.SERVER}}.'
+    if: '{{.DESKTOP_ON}}'
+    status:
+      - '{{.DESKTOP_SH}} configured {{shellQuote .SERVER}} {{shellQuote .TOPICS}}'
+    cmds:
+      - task: desktop
+
+  desktop:works:
+    desc: "The menu bar's viewer works: one run of it reaches {{.SERVER}}."
+    if: '{{.DESKTOP_ON}}'
+    status:
+      - 'NTFY_MENUBAR_OS={{.VIEWER_OS}} {{.DESKTOP_SH}} works'
+    cmds:
+      - cmd: |
+          echo "Broken: the menu-bar viewer can't read {{.TOPICS}} on {{.SERVER}}." >&2
+          exit 1
+        silent: true
+
+  desktop:
+    desc: Set up ntfy's menu-bar viewer.
+    if: '{{.DESKTOP_ON}}'
+    cmds:
+      - task: step:1-topic
+      - task: desktop:step:1-app
+      - task: desktop:step:2-link
+      - task: desktop:step:3-kargos
+
+  # The viewer's steps, in order (decision 4201). Each status passes on its own, as `task --status`
+  # runs no `if:`: the Kargos step passes when SwiftBar or Argos has a folder the viewer is linked into.
+  desktop:step:1-app:
+    desc: &app-desc 'Install a menu-bar app, then run it once: SwiftBar on macOS (brew install --cask swiftbar), the Argos extension on GNOME, or the Kargos widget on KDE.'
+    summary: |
+      who: terminal
+      link: https://extensions.gnome.org/extension/1176/argos/
+    status:
+      - '{{.DESKTOP_SH}} app'
+    cmds:
+      - task: person-step
+        vars:
+          CHECK: '{{.DESKTOP_SH}} app'
+          DESC: *app-desc
+          LINK: https://extensions.gnome.org/extension/1176/argos/
+
+  desktop:step:2-link:
+    desc: "Neev copies the viewer to ~/.local/share/ntfy-menubar/, writes its settings for {{.TOPICS}} on {{.SERVER}}, and links it into SwiftBar's or Argos's plugin folder."
+    summary: |
+      who: neev
+      link:
+    status:
+      - '{{.DESKTOP_SH}} linked {{shellQuote .SERVER}} {{shellQuote .TOPICS}}'
+    cmds:
+      - cmd: '{{.DESKTOP_SH}} install {{shellQuote .SERVER}} {{shellQuote .TOPICS}}'
+        silent: true
+
+  # Kargos has no plugin folder: the person points its widget at the viewer's copy.
+  desktop:step:3-kargos:
+    desc: &kargos-desc "In the Kargos widget's settings, set the command to the viewer's copy: ~/.local/share/ntfy-menubar/ntfy.1m.sh."
+    summary: |
+      who: terminal
+      link:
+    status:
+      - '{{.DESKTOP_SH}} folder || {{.DESKTOP_SH}} kargos'
+    cmds:
+      - task: person-step
+        vars:
+          CHECK: '{{.DESKTOP_SH}} kargos'
+          DESC: *kargos-desc
