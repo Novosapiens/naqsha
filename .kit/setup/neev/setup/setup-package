@@ -33,6 +33,8 @@ if [[ -z ${file} ]]; then
   name=${url##*/} rest=${url%/*}
   tag=${rest##*/} rest=${rest%/releases/download/*}
   file="${tmp}/${name}"
+  # gh itself, not lib/gh.sh: this runs from a repo's copy, with no Neev to load that from, so
+  # Neev's quality.gateways lists this file too (#7793).
   gh release download "${tag}" --repo "${rest#https://github.com/}" --pattern "${name}" --dir "${tmp}" >&2 \
     || fail "couldn't download ${url}: gh must be installed, and logged in with access to that repo"
 fi
