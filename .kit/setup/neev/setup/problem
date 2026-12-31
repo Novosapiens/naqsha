@@ -1,0 +1,103 @@
+#!/bin/sh
+# problem: says what went wrong, on which machine and how to fix it, in one fixed form for people
+# and agents (#7989). Any program or setup check calls it, from a checkout through the copy
+# (.kit/setup/neev/setup/problem) or, installed, at the path in NEEV_PROBLEM. It is plain sh and
+# needs only awk, as it runs on machines that have nothing set up yet.
+#
+#   problem --title <text> [--detail <text>] [--where <machine>] [--why <text>] [--fix <command>]
+#           [--who neev|terminal|browser] [--retry <command>] [--cant-check]
+#   --title       what is wrong, in one plain line
+#   --detail      the original error, as it was printed
+#   --where       the machine it is wrong on, when it can be more than one
+#   --why         what needs it
+#   --fix         the exact command (or, for a browser, the page) that fixes it
+#   --who         who does the fix, in a setup step's words: neev, terminal or browser
+#   --retry       what to run again once it is fixed
+#   --cant-check  for a setup check: it couldn't find out, which isn't the same as "not done"
+#
+# It prints plain lines on standard error or, with NEEV_PROBLEM_FORMAT=json, one line of JSON with
+# the same names (title and detail are RFC 9457's; cant_check is true or left out). With
+# NEEV_PROBLEM_FILE set, it also adds the JSON line to that file, which is how `<project>` and
+# setup-status read it. What isn't given is left out. It exits 0, or 2 on a wrong call.
+# Never put a secret in it: a problem is shown, and all but its detail and retry can be logged.
+# Reference: plugin/docs/moving-parts/project-setup.md.
+set -u
+
+usage() {
+  echo "problem: $1" >&2
+  echo "usage: problem --title <text> [--detail <text>] [--where <machine>] [--why <text>] [--fix <command>] [--who neev|terminal|browser] [--retry <command>] [--cant-check]" >&2
+  exit 2
+}
+
+p_title="" p_detail="" p_where="" p_why="" p_fix="" p_who="" p_retry="" p_cant=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --cant-check) p_cant=true; shift; continue ;;
+    --title | --detail | --where | --why | --fix | --who | --retry) [ $# -ge 2 ] || usage "$1 needs a value" ;;
+    *) usage "unknown option $1" ;;
+  esac
+  case $1 in
+    --title) p_title=$2 ;;
+    --detail) p_detail=$2 ;;
+    --where) p_where=$2 ;;
+    --why) p_why=$2 ;;
+    --fix) p_fix=$2 ;;
+    --who) p_who=$2 ;;
+    *) p_retry=$2 ;;
+  esac
+  shift 2
+done
+[ -n "${p_title}" ] || usage "needs --title"
+case ${p_who} in "" | neev | terminal | browser) ;; *) usage "--who is neev, terminal or browser, not ${p_who}" ;; esac
+export p_title p_detail p_where p_why p_fix p_who p_retry p_cant
+
+# as_json: the problem as one line of JSON. The values come through the environment, as awk
+# reads backslashes in a -v value as escapes.
+as_json() {
+  LC_ALL=C awk '
+    function quoted(s,   out, i, c) {
+      out = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        out = out ((c in escape) ? escape[c] : c)
+      }
+      return "\"" out "\""
+    }
+    BEGIN {
+      for (i = 1; i < 32; i++) escape[sprintf("%c", i)] = sprintf("\\u%04x", i)
+      escape["\""] = "\\\""; escape["\\"] = "\\\\"
+      escape["\n"] = "\\n"; escape["\t"] = "\\t"; escape["\r"] = "\\r"
+      n = split("title detail where why fix who retry", names, " ")
+      line = ""
+      for (i = 1; i <= n; i++) {
+        value = ENVIRON["p_" names[i]]
+        if (value != "") line = line (line == "" ? "" : ",") "\"" names[i] "\":" quoted(value)
+      }
+      if (ENVIRON["p_cant"] != "") line = line ",\"cant_check\":true"
+      print "{" line "}"
+    }'
+}
+
+# as_text: the problem as plain lines, a value of several lines indented under its name.
+as_text() {
+  LC_ALL=C awk '
+    function show(name, value) {
+      if (value == "") return
+      gsub(/\n/, "\n    ", value)
+      print "  " name ": " value
+    }
+    BEGIN {
+      who["neev"] = "Neev"; who["terminal"] = "you, in a terminal"; who["browser"] = "you, in a browser"
+      print (ENVIRON["p_cant"] != "" ? "Couldn\047t check: " : "Problem: ") ENVIRON["p_title"]
+      show("Where", ENVIRON["p_where"])
+      show("Why it matters", ENVIRON["p_why"])
+      show("Error", ENVIRON["p_detail"])
+      show("Fix", ENVIRON["p_fix"])
+      if (ENVIRON["p_who"] != "") show("Who fixes it", who[ENVIRON["p_who"]])
+      show("Then run again", ENVIRON["p_retry"])
+    }'
+}
+
+if [ -n "${NEEV_PROBLEM_FILE:-}" ]; then as_json >> "${NEEV_PROBLEM_FILE}" || true; fi
+if [ "${NEEV_PROBLEM_FORMAT:-}" = json ]; then as_json >&2; else as_text >&2; fi
+exit 0
