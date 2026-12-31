@@ -1,0 +1,39 @@
+# needs-tool: one setup step that gets another tool the project needs, at its basic version (#7988):
+# installed with Homebrew, new enough, and set up. A Taskfile includes this file once per tool, named
+# <part>:step:<n>-<name>, and the part's setup calls it, as it does step.yml:
+#   includes:
+#     events:step:1-daaqiya:
+#       taskfile: neev/setup/needs-tool.yml
+#       vars: {TOOL: daaqiya, MIN: 0.12.0, FORMULA: novosapiens/tap/daaqiya}
+# TOOL     the tool's command. Must be set.
+# MIN      the oldest version that will do, x.y.z. Must be set.
+# FORMULA  its Homebrew formula, by its full name when its tap isn't Homebrew's own. Must be set.
+# SETUP    the command that sets it up (default: <TOOL> setup).
+# READY    a command that changes nothing and passes once it is set up (default: <TOOL> setup --check).
+# WHY      what the project needs it for, in a few words, shown with the step.
+# The step asks only for the tool's basic setup, never for one of its optional parts.
+# Turning the part off leaves the tool installed: another project may use it.
+# setup/needs-tool, beside this file, does the work. The Setup page reads tool: and min: to say what a
+# part needs before it is turned on.
+# Reference: plugin/docs/moving-parts/recipe-steps.md.
+version: '3'
+
+vars:
+  NEEDS_TOOL: '{{shellQuote (joinPath .TASKFILE_DIR "needs-tool")}}'
+
+tasks:
+  default:
+    label: '{{trimSuffix ":default" .TASK}}'
+    desc: 'Install {{.TOOL}} {{.MIN}} or later with Homebrew, and set it up.{{if .WHY}} {{.WHY}}{{end}}'
+    summary: |
+      who: neev
+      link:
+      tool: {{.TOOL}}
+      min: {{.MIN}}
+    requires:
+      vars: [TOOL, MIN, FORMULA]
+    status:
+      - 'bash {{.NEEDS_TOOL}} check {{shellQuote .TOOL}} {{shellQuote .MIN}} {{shellQuote (.READY | default "")}}'
+    cmds:
+      - cmd: 'bash {{.NEEDS_TOOL}} install {{shellQuote .TOOL}} {{shellQuote .MIN}} {{shellQuote .FORMULA}} {{shellQuote (.SETUP | default "")}} {{shellQuote (.READY | default "")}}'
+        silent: true

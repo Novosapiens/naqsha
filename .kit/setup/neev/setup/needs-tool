@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# needs-tool: another tool a project's setup needs, at its basic version (#7988): installed, new
+# enough and set up. The kit's step setup/needs-tool.yml runs it; a Taskfile calls that step.
+#
+# Usage: needs-tool check   <tool> <min> [<ready>]
+#            Passes when the <tool> on PATH says a version of at least <min> (x.y.z) and the command
+#            <ready> passes. It changes nothing.
+#        needs-tool install <tool> <min> <formula> [<setup> [<ready>]]
+#            Makes check pass: installs <formula> with Homebrew when there is no <tool>, or upgrades
+#            it when Homebrew's copy is too old, then runs the command <setup>. What is done already
+#            isn't done again. A copy that Homebrew didn't install is never replaced.
+# <setup> is by default "<tool> setup", and <ready> "<tool> setup --check", which the kit's setup
+# command has (setup/project-setup).
+# What only a person can do (trust a tap, sign in to GitHub, update a copy of their own) is said as
+# "Your turn: ..." with its command; in a terminal, it then waits for Enter and tries again.
+# NEEV_RECIPE_TERMINAL=1 treats standard input as a terminal (for tests, which feed it).
+# Exits 1 when it isn't done, 2 on a wrong call, 3 when it waits on the person, else 0.
+# Reference: plugin/docs/moving-parts/recipe-steps.md.
+set -uo pipefail
+# shellcheck disable=SC2310  # a function's status is the test here
+
+usage() { sed -n '2,/^# Reference:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd) || { echo "needs-tool: can't find its own folder" >&2; exit 2; }
+NEEV_ROOT=$(cd "${here}/.." && pwd) || { echo "needs-tool: can't find the kit's folder" >&2; exit 2; }
+# shellcheck source=SCRIPTDIR/../lib/machine-tool.sh
+. "${NEEV_ROOT}/lib/machine-tool.sh"   # machine_tool, machine_tool_version
+# shellcheck source=SCRIPTDIR/../lib/brew-tool.sh
+. "${NEEV_ROOT}/lib/brew-tool.sh"   # brew_tool_find, brew_tool_has, brew_tool_run, brew_tool_yours, BREW_TOOL_FORMULA_RE
+
+what=${1:-} tool=${2:-} min=${3:-}
+[[ ${tool} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && ${min} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+case ${what} in
+  check) [[ $# -le 4 ]] || usage; ready=${4:-} ;;
+  install)
+    [[ $# -ge 4 && $# -le 6 ]] || usage
+    formula=$4 setup=${5:-} ready=${6:-}
+    [[ ${formula} =~ ${BREW_TOOL_FORMULA_RE} ]] || usage
+    [[ -n ${setup} ]] || setup="${tool} setup" ;;
+  *) usage ;;
+esac
+[[ -n ${ready} ]] || ready="${tool} setup --check"
+
+# Homebrew's programs last on PATH, so a tool it installs is found by a server started without them.
+brew=$(brew_tool_find) || brew=""
+if [[ -n ${brew} ]]; then PATH="${PATH}:${brew%/*}"; export PATH; fi
+
+new_enough() { machine_tool "${tool}" "${min}" >/dev/null; }
+is_ready() { bash -c "${ready}" </dev/null >/dev/null 2>&1; }
+
+if [[ ${what} == check ]]; then new_enough && is_ready; exit; fi
+
+# get_tool: the tool installed or upgraded, when it isn't new enough yet.
+get_tool() {
+  local prog have
+  new_enough && return 0
+  if [[ -z ${brew} ]]; then
+    brew_tool_yours "${tool} is installed with Homebrew, which isn't on this machine. Install Homebrew as its page says, then set up again:" "https://brew.sh"
+    return 3
+  fi
+  if brew_tool_has "${brew}" "${formula}"; then
+    brew_tool_run "${brew}" upgrade "${formula}" || return
+  elif prog=$(type -P "${tool}"); then
+    have=$(machine_tool_version "${prog}") || have="a version it doesn't say"
+    brew_tool_yours "this setup needs ${tool} ${min} or later, and ${prog} is ${have}. Homebrew didn't install that copy, so it was left alone: update it the way you installed it, then set up again."
+    return 3
+  else
+    brew_tool_run "${brew}" install "${formula}" || return
+  fi
+  hash -r
+  new_enough && return 0
+  if prog=$(type -P "${tool}"); then
+    have=$(machine_tool_version "${prog}") || have="a version it doesn't say"
+    echo "needs-tool: ${prog} is ${have} and not ${min} or later, after Homebrew's ${formula} was installed" >&2
+  else
+    echo "needs-tool: ${formula} is installed, but there is no ${tool} on PATH" >&2
+  fi
+  return 1
+}
+
+# set_up: the tool's own basic setup, when it isn't done yet.
+set_up() {
+  is_ready && return 0
+  echo "${setup}"
+  bash -c "${setup}" || true
+  is_ready && return 0
+  brew_tool_yours "${tool} is installed, but its own setup isn't finished. Finish it in a terminal, then set up again:" "${setup}"
+  return 3
+}
+
+while :; do
+  rc=0
+  { get_tool && set_up; } || rc=$?
+  (( rc == 3 )) || exit "${rc}"
+  [[ -t 0 || ${NEEV_RECIPE_TERMINAL:-} == 1 ]] || exit 3
+  printf 'Press Enter once it is done. '
+  read -r _ || { echo; exit 3; }
+done
